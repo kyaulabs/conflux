@@ -20,7 +20,7 @@ import sys
 RATE, CHANNELS, MAX_FRAMES = 48000, 2, 33554432
 WINDOW, FFT, HOP = 192000, 32768, 16384
 MAX_OUTPUT = 128*1024
-RECIPE = "local-chroma-krumhansl-v2"
+RECIPE = "local-chroma-krumhansl-v3"
 # C-relative semitone order. These are raw profile weights, not probabilities.
 MAJOR = (6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88)
 MINOR = (6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17)
@@ -41,6 +41,39 @@ def read_exact(stream,count):
     return raw
 
 
+def periodic_pitch(power, frequencies):
+    """Recognize one harmonic series without treating its overtones as notes."""
+    import numpy as np
+
+    peaks = np.flatnonzero((power[1:-1] > power[:-2]) & (power[1:-1] >= power[2:])) + 1
+    if len(peaks) < 3:
+        return None
+    strengths = power[peaks]
+    total = strengths.sum()
+    significant = strengths >= .03 * total
+    if significant.sum() < 3:
+        return None
+    left, middle, right = np.log(np.maximum(
+        power[np.column_stack((peaks-1, peaks, peaks+1))], 1e-300)).T
+    curvature = left - 2 * middle + right
+    offset = np.divide(.5 * (left - right), curvature,
+                       out=np.zeros_like(curvature), where=curvature < 0)
+    centers = frequencies[peaks] + (frequencies[1] - frequencies[0]) * offset
+    lowest = centers[np.flatnonzero(significant)[0]]
+    tolerance = np.maximum(.6, centers * .0035)
+    # A bass fundamental may sit below the chroma band, leaving its
+    # second or third partial as the lowest significant peak in the band.
+    for order in (1, 2, 3):
+        fundamental = lowest / order
+        if fundamental < 25 or (order == 3 and fundamental >= 55):
+            continue
+        harmonic = np.rint(centers / fundamental)
+        explained = (harmonic >= 1) & (np.abs(centers - harmonic * fundamental) <= tolerance)
+        if (explained & significant).sum() >= 3 and strengths[explained].sum() >= .97 * total:
+            return round(69 + 12 * math.log2(fundamental / 440)) % 12
+    return None
+
+
 def window_result(raw,first,end):
     import numpy as np
     samples=np.frombuffer(raw,dtype='<f4').reshape(-1,CHANNELS)
@@ -53,7 +86,8 @@ def window_result(raw,first,end):
     hann=np.hanning(FFT)
     frequencies=np.fft.rfftfreq(FFT,1/RATE)
     selected=(frequencies>=55)&(frequencies<=3520)
-    pitch=np.rint(69+12*np.log2(frequencies[selected]/440)).astype(np.int64)%12
+    band_frequencies=frequencies[selected]
+    pitch=np.rint(69+12*np.log2(band_frequencies/440)).astype(np.int64)%12
     starts=list(range(0,len(samples)-FFT+1,HOP))
     if starts[-1]!=len(samples)-FFT:starts.append(len(samples)-FFT)
     evidence=[]
@@ -62,19 +96,22 @@ def window_result(raw,first,end):
         block-=block.mean(axis=0)
         left=np.abs(np.fft.rfft(block[:,0]*hann))**2
         right=np.abs(np.fft.rfft(block[:,1]*hann))**2
-        values=np.bincount(pitch,weights=((left+right)*.5)[selected],minlength=12)
+        power=((left+right)*.5)[selected]
+        values=np.bincount(pitch,weights=power,minlength=12)
         total=float(values.sum())
         if total>0:
-            evidence.append((values/total,total))
+            evidence.append((values/total,total,periodic_pitch(power,band_frequencies)))
     chroma=np.zeros(12,dtype=np.float64)
+    pitches=set()
     if evidence:
         # Preserve equal weighting for the audible blocks. A near-silent
         # region 60 dB below this window's strongest band power must not
         # be promoted to the same weight by unit normalization.
-        floor=max(power for _,power in evidence)*1e-6
-        for contribution,power in evidence:
+        floor=max(power for _,power,_ in evidence)*1e-6
+        for contribution,power,tonic in evidence:
             if power>=floor:
                 chroma+=contribution
+                pitches.add(tonic)
     total=float(chroma.sum())
     if not math.isfinite(total) or total<=0:
         result['reason']='silence';return result
@@ -99,7 +136,10 @@ def window_result(raw,first,end):
     if int(np.count_nonzero(chroma>=chroma.max()*.1))<3:
         result.update(status='Ambiguous',reason='insufficient-key-context')
     elif candidates[0]['correlation']>=.6 and candidates[0]['correlation']-candidates[1]['correlation']>=.1:
-        result.update(status='Estimated',reason='profile-match')
+        if len(pitches)==1 and None not in pitches:
+            result.update(status='Ambiguous',reason='single-pitch-evidence')
+        else:
+            result.update(status='Estimated',reason='profile-match')
     else:result.update(status='Ambiguous',reason='competing-keys')
     return result
 

@@ -788,24 +788,31 @@ bool RenderCore::renderBuses(std::span<float> master, std::span<float> cue) noex
     return renderInternal(master, cue);
 }
 
-bool RenderCore::captureBuses(std::span<float> master, std::span<float> cue, CueBlock& held) noexcept
+bool RenderCore::captureBuses(std::span<float> master, std::span<float> cue, CueBlock& held,
+                             std::size_t offset) noexcept
 {
+    if (offset && (held.frames != offset || !cueBlockCurrent(held)))
+        return false;
     held.owner = nullptr;
-    if (cueCapture_ || master.empty() || master.size() / channels > CueBlock::maxFrames ||
+    if (cueCapture_ || master.empty() || offset >= CueBlock::maxFrames ||
+        master.size() / channels > CueBlock::maxFrames - offset ||
         (!decks_[0].source.frames && !decks_[1].source.frames))
         return false;
-    held.frames = master.size() / channels;
-    held.gainBefore = cueRamp_;
-    held.cueGain = cueGain_;
-    held.overrangeBefore = meters_.cue.overrangeSamples;
-    for (std::size_t i = 0; i < deckCount; ++i) {
-        const auto& deck = decks_[i];
-        held.rampBefore[i] = deck.cueRamp;
-        held.sourceFrames[i] = deck.source.frames;
-        held.memory[i] = deck.source.memory;
-        held.contexts[i] = deck.source.context;
-        held.selected[i] = deck.cueSelected;
+    if (!offset) {
+        held.gainBefore = cueRamp_;
+        held.cueGain = cueGain_;
+        held.overrangeBefore = meters_.cue.overrangeSamples;
+        for (std::size_t i = 0; i < deckCount; ++i) {
+            const auto& deck = decks_[i];
+            held.rampBefore[i] = deck.cueRamp;
+            held.sourceFrames[i] = deck.source.frames;
+            held.memory[i] = deck.source.memory;
+            held.contexts[i] = deck.source.context;
+            held.selected[i] = deck.cueSelected;
+        }
     }
+    held.frames = offset + master.size() / channels;
+    cueCaptureOffset_ = offset;
     cueCapture_ = &held;
     const bool rendered = renderBuses(master, cue);
     cueCapture_ = nullptr;
@@ -823,10 +830,10 @@ bool RenderCore::captureBuses(std::span<float> master, std::span<float> cue, Cue
     return true;
 }
 
-bool RenderCore::remixCue(CueBlock& held, std::span<const Command> commands, std::span<float> cue) noexcept
+bool RenderCore::cueBlockCurrent(const CueBlock& held) const noexcept
 {
-    if (held.owner != this || frameClock_ != held.expectedEnd || cue.size() != held.frames * channels ||
-        cueGain_ != held.cueGain || cueRamp_ != held.gainAfter || meters_.cue.overrangeSamples != held.overrangeAfter)
+    if (held.owner != this || frameClock_ != held.expectedEnd || cueGain_ != held.cueGain ||
+        cueRamp_ != held.gainAfter || meters_.cue.overrangeSamples != held.overrangeAfter)
         return false;
     for (std::size_t i = 0; i < deckCount; ++i) {
         const auto& deck = decks_[i];
@@ -836,6 +843,13 @@ bool RenderCore::remixCue(CueBlock& held, std::span<const Command> commands, std
             deck.cueRamp != held.rampAfter[i])
             return false;
     }
+    return true;
+}
+
+bool RenderCore::remixCue(CueBlock& held, std::span<const Command> commands, std::span<float> cue) noexcept
+{
+    if (cue.size() != held.frames * channels || !cueBlockCurrent(held))
+        return false;
     using Type = Command::Type;
     for (const auto& command : commands) {
         if (command.type == Type::CueGain) {
@@ -972,7 +986,8 @@ void RenderCore::mixDeck(std::size_t index, std::size_t frame, bool available, f
     }
     deck.last = samples;
     if (cueCapture_)
-        cueCapture_->taps[index][frame] = {samples, available || samples[0] != 0.F || samples[1] != 0.F};
+        cueCapture_->taps[index][cueCaptureOffset_ + frame] =
+            {samples, available || samples[0] != 0.F || samples[1] != 0.F};
     const double gain = deck.gainRamp.next(rampFrames_);
     const double crossfaderGain = crossfaderRamps_[index].next(rampFrames_);
     const double cueSend = deck.cueRamp.next(rampFrames_);

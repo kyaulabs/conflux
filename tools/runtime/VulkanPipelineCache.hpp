@@ -52,35 +52,37 @@ public:
                 info.pInitialData = nullptr;
                 status = vkCreatePipelineCache(device, &info, nullptr, &created);
             }
-            if (status == VK_SUCCESS) {
+            if (status == VK_SUCCESS)
                 cache_ = created;
-                acceptedSeed_ = info.initialDataSize != 0;
-            }
         });
         return cache_;
     }
 
     // Called after inference and pipeline creation are finished, while the device is still live.
-    void save(VkDevice device, const VkPhysicalDeviceProperties& properties) const noexcept
+    bool save(VkDevice device, const VkPhysicalDeviceProperties& properties) const noexcept
     {
         if (!cache_ || flock(directory_, LOCK_EX | LOCK_NB) != 0)
-            return;
+            return false;
+        bool saved = false;
         try {
             // Other workers can publish while this device is active. Merge
             // their additions while holding the same lock as publication.
-            const auto current = load(properties, &opened_);
-            if (current.data.empty() || merge(device, current.data))
-                saveLocked(device, properties);
+            const auto current = load(properties);
+            if (current.data.empty() || current.record == opened_ || merge(device, current.data))
+                saved = saveLocked(device, properties, current.record);
         } catch (const std::bad_alloc&) {
             // Leave the existing cache in place if the optional save failed.
         }
         (void)flock(directory_, LOCK_UN);
+        return saved;
     }
 
-    void checkpointIfCold(VkDevice device, const VkPhysicalDeviceProperties& properties) const noexcept
+    bool checkpoint(VkDevice device, const VkPhysicalDeviceProperties& properties) noexcept
     {
-        if (!acceptedSeed_)
-            save(device, properties);
+        if (!cache_ || checkpointComplete_)
+            return true;
+        checkpointComplete_ = save(device, properties);
+        return checkpointComplete_;
     }
 
     void destroy(VkDevice device) noexcept
@@ -164,7 +166,7 @@ private:
             std::memcmp(data.data() + 16, properties.pipelineCacheUUID, VK_UUID_SIZE) == 0;
     }
 
-    Seed load(const VkPhysicalDeviceProperties& properties, const Record* alreadyRead = nullptr) const
+    Seed load(const VkPhysicalDeviceProperties& properties) const
     {
         const int fd = openat(directory_, name_, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0)
@@ -183,8 +185,7 @@ private:
                 info.st_size >= static_cast<off_t>(sizeof(Record) + vulkanHeaderSize) &&
                 info.st_size <= static_cast<off_t>(sizeof(Record) + payloadLimit) &&
                 std::fread(&record, sizeof(record), 1, file) == 1 &&
-                record.size == static_cast<std::uint64_t>(info.st_size) - sizeof(Record) &&
-                (!alreadyRead || !(record == *alreadyRead))) {
+                record.size == static_cast<std::uint64_t>(info.st_size) - sizeof(Record)) {
                 seed.data.resize(record.size);
                 if (std::fread(seed.data.data(), 1, seed.data.size(), file) == seed.data.size() &&
                     matchesDevice(seed.data, properties) && fingerprint(seed.data) == record.fingerprint) {
@@ -216,21 +217,24 @@ private:
         return status == VK_SUCCESS;
     }
 
-    void saveLocked(VkDevice device, const VkPhysicalDeviceProperties& properties) const
+    bool saveLocked(VkDevice device, const VkPhysicalDeviceProperties& properties,
+                    const Record& current) const
     {
         std::size_t size = 0;
         if (vkGetPipelineCacheData(device, cache_, &size, nullptr) != VK_SUCCESS ||
             size <= vulkanHeaderSize || size > payloadLimit)
-            return;
+            return false;
         std::vector<unsigned char> data(size);
         if (vkGetPipelineCacheData(device, cache_, &size, data.data()) != VK_SUCCESS || size > data.size())
-            return;
+            return false;
         data.resize(size);
-        if (matchesDevice(data, properties))
-            publish({size, fingerprint(data)}, data);
+        if (!matchesDevice(data, properties))
+            return false;
+        const Record record{size, fingerprint(data)};
+        return record == current || publish(record, data);
     }
 
-    void publish(const Record& record, const std::vector<unsigned char>& data) const noexcept
+    bool publish(const Record& record, const std::vector<unsigned char>& data) const noexcept
     {
         char temporary[sizeof(name_) + 4]{};
         std::snprintf(temporary, sizeof(temporary), "%s.tmp", name_);
@@ -238,23 +242,25 @@ private:
         (void)unlinkat(directory_, temporary, 0);
         const int fd = openat(directory_, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0)
-            return;
+            return false;
         auto* file = fdopen(fd, "wb");
         if (!file) {
             close(fd);
             unlinkat(directory_, temporary, 0);
-            return;
+            return false;
         }
         const bool wrote = std::fwrite(&record, sizeof(record), 1, file) == 1 &&
             std::fwrite(data.data(), 1, data.size(), file) == data.size();
         const bool closed = std::fclose(file) == 0;
-        if (!wrote || !closed || renameat(directory_, temporary, directory_, name_) < 0)
-            unlinkat(directory_, temporary, 0);
+        if (wrote && closed && renameat(directory_, temporary, directory_, name_) == 0)
+            return true;
+        unlinkat(directory_, temporary, 0);
+        return false;
     }
 
     std::once_flag initialize_;
     Record opened_{};
-    bool acceptedSeed_ = false;
+    bool checkpointComplete_ = false;
     VkPipelineCache cache_ = VK_NULL_HANDLE;
     int directory_ = -1;
     char name_[64]{};

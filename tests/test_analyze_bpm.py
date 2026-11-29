@@ -296,6 +296,62 @@ class AnalyzeBpmTest(unittest.TestCase):
         self.assertTrue(all(type(event["frame"]) is int and type(event["downbeat"]) is bool for event in events))
         self.assertTrue(all(len(line) + 1 <= 64 for line in lines[1:]))
 
+    def test_only_detected_pair_spanning_confirmed_silence_has_no_tempo(self):
+        import numpy as np
+
+        rate = bpm.RATE
+        stereo = np.full((4 * rate, 2), .1, dtype="<f4")
+        stereo[rate // 5: rate * 27 // 10] = 0
+        cores = bpm.interior_silence_cores(stereo, 0, len(stereo) - 1, bpm.MIN_LOCAL_SILENCE)
+        self.assertEqual(cores, [(rate // 5 + bpm.SILENCE_MARGIN_FRAMES,
+                                  rate * 27 // 10 - bpm.SILENCE_MARGIN_FRAMES)])
+        beats = [.14, 2.8]
+        for label, times, gaps, expected, withheld in (
+            ("confirmed break", beats, cores, None, [False, True]),
+            ("same timestamps without a confirmed break", beats, [], 22.6, [False, False]),
+            ("break begins at the second beat", [0., .27], cores, 222.2, [False, False]),
+            ("supported slow pulse train", [index * 2.5 for index in range(8)],
+             [(int((index * 2.5 + .27) * rate), int(((index + 1) * 2.5 - .07) * rate))
+              for index in range(7)], 24., [False] * 8),
+        ):
+            with self.subTest(label=label):
+                frames = max(len(stereo), round((times[-1] + .1) * rate))
+                tempo, count = bpm.summarize_beats(times, frames, silent_cores=gaps)
+                self.assertEqual((tempo, count), (expected, len(times)))
+                wire = bpm.encode_result(frames, "a" * 64, tempo, times, [times[0]], gaps)
+                header, *events = map(json.loads, wire.splitlines())
+                self.assertEqual(header["bpm"], expected)
+                self.assertEqual([row["frame"] for row in events], bpm.source_beat_frames(times, frames))
+                self.assertEqual([row["downbeat"] for row in events], [True] + [False] * (len(times) - 1))
+                self.assertEqual([row["unmeasured_before"] for row in events], withheld)
+
+    def test_wholly_silent_interval_ending_at_out_is_unmeasured(self):
+        import numpy as np
+
+        rate = bpm.RATE
+        stereo = np.full((6 * rate, 2), .1, dtype="<f4")
+        inside, beyond = 48480, 192480
+        stereo[inside:beyond] = 0
+        cores = bpm.interior_silence_cores(stereo, 0, len(stereo) - 1, bpm.MIN_LOCAL_SILENCE)
+        self.assertEqual(cores, [(51840, 189120)])
+        pcm_sha = hashlib.sha256(stereo.tobytes()).hexdigest()
+        cases = (
+            ("wholly silent up to OUT", [1.14, 3.94], None, [False, True]),
+            ("audible interval starting at OUT", [3.94, 4.44], 120., [False, False]),
+            ("interval ending at IN", [.58, 1.08], 120., [False, False]),
+            ("two sparse flanks", [.58, 1.08, 1.14, 3.94, 4.44], 120.,
+             [False, False, True, True, False]),
+        )
+        for name, beats, expected_bpm, missing in cases:
+            with self.subTest(case=name):
+                summary, count = bpm.summarize_beats(beats, len(stereo), silent_cores=cores)
+                self.assertEqual((summary, count), (expected_bpm, len(beats)))
+                wire = bpm.encode_result(len(stereo), pcm_sha, summary, beats, beats[:1], cores)
+                header, *events = map(json.loads, wire.splitlines())
+                self.assertEqual(header["bpm"], expected_bpm)
+                self.assertEqual([event["frame"] for event in events], bpm.source_beat_frames(beats, len(stereo)))
+                self.assertEqual([event["unmeasured_before"] for event in events], missing)
+
     def test_confirmed_short_silence_withholds_intervals_and_keeps_beats(self):
         import numpy as np
 
@@ -356,13 +412,43 @@ class AnalyzeBpmTest(unittest.TestCase):
                     for index, t in enumerate(seconds)
                 ])
 
+    def test_neighbouring_silence_cores_bound_audible_flank_clocks(self):
+        import numpy as np
+
+        rate, duration = bpm.RATE, 14
+        stereo = np.full((duration * rate, 2), .1, dtype="<f4")
+        for begin, end in ((2., 4.58), (4.8, 7.3)):
+            stereo[round(begin * rate):round(end * rate)] = 0
+        beats = [.2, .7, 1.2, 1.7, 4.6, 7.4, 8.9, 10.4, 11.9]
+        downbeats = [beats[0], beats[4], beats[5]]
+        # The middle audible passage has one beat. Its flank must not use
+        # intervals from across the next gap to claim a 40 BPM clock.
+        for name, pcm, events, anchors, withheld in (
+            ("fast to slow", stereo, beats, downbeats, 4.6),
+            ("slow to fast", stereo[::-1], [duration - b for b in reversed(beats)],
+             [duration - b for b in reversed(downbeats)], duration - 1.7),
+        ):
+            with self.subTest(direction=name):
+                cores = bpm.interior_silence_cores(pcm, 0, len(pcm) - 1, bpm.MIN_LOCAL_SILENCE)
+                self.assertEqual(len(cores), 2)
+                tempo, count = bpm.summarize_beats(events, len(pcm), silent_cores=cores)
+                digest = hashlib.sha256(pcm.tobytes()).hexdigest()
+                header, *rows = map(json.loads, bpm.encode_result(
+                    len(pcm), digest, tempo, events, anchors, cores).splitlines())
+                self.assertEqual(header["beat_count"], count)
+                self.assertEqual([row["frame"] for row in rows], bpm.source_beat_frames(events, len(pcm)))
+                self.assertEqual([row["frame"] for row in rows if row["downbeat"]],
+                                 bpm.source_beat_frames(anchors, len(pcm)))
+                self.assertEqual([row["frame"] for row in rows if row["unmeasured_before"]],
+                                 [round(withheld * rate)])
+
     def test_wholly_silent_intervals_need_no_flank_clock(self):
         import numpy as np
 
         rate = bpm.RATE
         begin, end = 33600, 158400
         beats = [.15, .65, 1.05, 1.35, 1.65, 1.95, 2.25, 2.55, 2.85, 3.15, 3.5, 4., 4.5]
-        inside = [round(beat * rate) for beat in beats[3:10]]
+        crossing = [round(beat * rate) for beat in beats[2:11]]
         for gap in ("exact", "dither", "quiet"):
             with self.subTest(gap=gap):
                 stereo = np.full((5 * rate, 2), .1, dtype="<f4")
@@ -386,7 +472,20 @@ class AnalyzeBpmTest(unittest.TestCase):
                 self.assertEqual([e["frame"] for e in events], bpm.source_beat_frames(beats, len(stereo)))
                 self.assertEqual([e["frame"] for e in events if e["downbeat"]], [7200, 168000])
                 self.assertEqual([e["frame"] for e in events if e["unmeasured_before"]],
-                                 [] if gap == "quiet" else inside)
+                                 [] if gap == "quiet" else crossing)
+
+    def test_only_intervals_overlapping_the_silent_core_are_withheld(self):
+        rate = bpm.RATE
+        beats = [i / 2 for i in range(13)]
+        # The first beat inside the core is exactly at IN. Its preceding
+        # interval ends at IN, so that interval still has audible support.
+        cores = [(2 * rate, 17 * rate // 4)]
+        wire = bpm.encode_result(7 * rate, "a" * 64, 120., beats, [0., 2., 4.], cores)
+        _, *events = map(json.loads, wire.splitlines())
+        self.assertEqual([row["frame"] for row in events], bpm.source_beat_frames(beats, 7 * rate))
+        self.assertEqual([row["frame"] for row in events if row["downbeat"]], [0, 2 * rate, 4 * rate])
+        self.assertEqual([row["frame"] for row in events if row["unmeasured_before"]],
+                         [i * rate // 2 for i in range(5, 10)])
 
     def test_summary_excludes_intervals_withheld_from_local_tempo(self):
         # Both audible passages are 120 BPM. The 200 BPM pulses in the rest

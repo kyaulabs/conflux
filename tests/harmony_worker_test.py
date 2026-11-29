@@ -70,6 +70,35 @@ class HarmonyWorkerTest(unittest.TestCase):
         _,rows,_=records(np.column_stack((mono,mono)).astype('<f4'))
         self.assertIn(rows[0]['status'],('Ambiguous','Unknown'))
 
+    def test_sustained_note_overtones_do_not_supply_a_musical_key(self):
+        time = np.arange(h.WINDOW) / h.RATE
+        for midi, harmonics, exponent in ((60, range(1, 17), .5), (48, range(2, 9), 1.)):
+            with self.subTest(midi=midi, harmonics=harmonics):
+                frequency = 440 * 2 ** ((midi - 69) / 12)
+                tone = sum(np.sin(2 * np.pi * frequency * order * time) / order ** exponent
+                           for order in harmonics) * .03
+                _, rows, _ = records(np.column_stack((tone, -.7 * tone)).astype("<f4"))
+                self.assertEqual((rows[0]["status"], rows[0]["reason"]),
+                                 ("Ambiguous", "single-pitch-evidence"))
+                self.assertEqual(rows[0]["confidence"], "Unknown")
+                self.assertEqual(len(rows[0]["candidates"]), 2)
+
+    def test_strong_low_bass_overtones_do_not_supply_a_musical_key(self):
+        time = np.arange(h.WINDOW) / h.RATE
+        for midi, first, weights in ((21, 2, (1., .92, .8, .66, .55)),
+                                     (28, 1, (1., .92, .8, .69, .65, .45))):
+            with self.subTest(midi=midi, first=first):
+                fundamental = 440 * 2 ** ((midi - 69) / 12)
+                bass = .06 * sum(amp * np.sin(2 * np.pi * fundamental * harmonic * time + .19 * harmonic)
+                                 for harmonic, amp in enumerate(weights, first))
+                _, rows, _ = records(np.column_stack((bass, -.63 * bass)).astype("<f4"))
+                result, = rows
+                self.assertEqual((result["status"], result["reason"]),
+                                 ("Ambiguous", "single-pitch-evidence"))
+                self.assertEqual(result["confidence"], "Unknown")
+                self.assertEqual((result["first_frame"], result["end_frame"]), (0, h.WINDOW))
+                self.assertEqual(len(result["candidates"]), 2)
+
     def test_channel_sign_and_gain_do_not_cancel_tonal_evidence(self):
         pcm=cadence();_,baseline,_=records(pcm)
         for changed in (pcm*np.array([1,-1],dtype='<f4'),pcm*.25):

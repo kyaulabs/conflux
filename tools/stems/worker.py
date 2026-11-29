@@ -500,16 +500,13 @@ class StemWorker:
             if action != "cancel" and self._path is None:
                 raise RuntimeError("load a source before seeking")
             self._generation += 1
+            # A completed target can still serve a return seek within this source.
             if action != "seek":
                 self._source_generation = self._generation
                 self._opening_weighted_window = None
                 self._weighted_windows.clear()
                 self._weighted_overlaps.clear()
                 self._retained_target = None
-            elif self._retained_target is not None:
-                retained_window = self._retained_target.event["window_start_frame"] // HOP
-                if not _window_contributes_to_seek(retained_window, start):
-                    self._retained_target = None
             if action == "cancel":
                 self._cancelled += 1
             now = time.monotonic()
@@ -1033,7 +1030,13 @@ class StemWorker:
                                 or latest.start >= source.frames
                                 or not _window_contributes_to_seek(target_window, latest.start)):
                             raise _Superseded
+                        previous_target = self._retained_target
                         self._retained_target = pending
+                    if previous_target is not None and previous_target is not pending:
+                        # Keep a displaced result within the normal bounded seek cache.
+                        self._remember_superseded_seek_window(
+                            command, previous_target, previous_target.future.result()[0])
+                    del previous_target
                 output, metrics, elapsed, request_id, source_read_ms = self._inference_for_window(
                     command, source, start, preroll)
                 if output.shape != (len(STEMS), WINDOW, CHANNELS) or not np.isfinite(output).all():

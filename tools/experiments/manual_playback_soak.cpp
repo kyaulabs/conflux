@@ -151,8 +151,16 @@ QJsonObject controlSnapshot(const State& s)
 // host qualification and requires the same isolated daemon ownership checks.
 int livePlayback(QGuiApplication& app, int argc, char** argv)
 {
-    if (argc != 13) { std::cerr << "Usage: --live-stems|--live-stems-controls|--live-stems-controls-normal-redraw|--private-live-stems-controls|--private-live-stems-controls-normal-redraw|--live-stems-hour|--live-stems-hour-screen|--live-stems-background|--live-stems-hour-background|--live-stems-hour-screen-background|--live-stems-hidden|--live-stems-hidden-one-thread SOURCE PEER OUTPUT SECONDS STOP PYTHON EXPORTER WORKER SERVICE RUNTIME MODEL\n"; return 2; }
+    if (argc != 13 && argc != 14) { std::cerr << "Usage: --live-stems|--live-stems-controls|--live-stems-controls-normal-redraw|--private-live-stems-controls|--private-live-stems-controls-normal-redraw|--live-stems-hour|--live-stems-hour-screen|--live-stems-background|--live-stems-hour-background|--live-stems-hour-screen-background|--live-stems-hidden|--live-stems-hidden-one-thread SOURCE PEER OUTPUT SECONDS STOP PYTHON EXPORTER WORKER SERVICE RUNTIME MODEL [MASTER_SINK]\n"; return 2; }
     const auto mode = QString::fromLocal8Bit(argv[1]);
+    const auto requestedMaster = argc == 14 ? QString::fromUtf8(argv[13]) : QString{};
+    if (argc == 14 && (requestedMaster.isEmpty() || requestedMaster.size() > 255 ||
+            !std::ranges::all_of(requestedMaster, [](QChar c) {
+                return c.unicode() < 128 && (c.isLetterOrNumber() || c == '_' || c == '-' || c == '.');
+            }))) {
+        std::cerr << "Master sink must be an exact PipeWire node name\n";
+        return 2;
+    }
     const bool privateControls = mode == "--private-live-stems-controls" ||
         mode == "--private-live-stems-controls-normal-redraw";
     const bool normalRedraw = mode == "--live-stems-controls-normal-redraw" ||
@@ -373,13 +381,14 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
             {"output_ready", controller.outputReady()}, {"output_frame", qint64(state.outputFrame)}, {"callbacks", qint64(state.callbacks)},
             {"recording", QJsonObject::fromVariantMap(controller.recording())}});
     };
-    auto wait = [&](const std::function<bool()>& predicate, int timeout = 10000) {
+    auto wait = [&](const std::function<bool()>& predicate, int timeout = 10000,
+                    const char* timeoutReason = "Live controller acknowledgement timed out") {
         QElapsedTimer deadline; deadline.start();
         for (;;) {
             checkStop(); drain(); checkHidden();
             if (predicate()) return;
             if (!controller.error().isEmpty()) throw std::runtime_error(controller.error().toStdString());
-            require(deadline.elapsed() < timeout, "Live controller acknowledgement timed out");
+            require(deadline.elapsed() < timeout, timeoutReason);
             QTest::qWait(10);
         }
     };
@@ -387,6 +396,16 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
         const auto target = controller.submittedCommands() + 1; action();
         wait([&] { return controller.completedApplied() + controller.audioState().applied >= target; }, 5000);
         require(controller.error().isEmpty(), "Live transport submission failed");
+    };
+    std::array<QString, 2> masterPorts;
+    auto verifyMaster = [&] {
+        if (requestedMaster.isEmpty()) return;
+        const auto route = controller.audioRouting();
+        require(route["masterReady"].toBool() && route["masterLeft"] == masterPorts[0] &&
+            route["masterRight"] == masterPorts[1], "Explicit master sink lost its active stereo route");
+        const auto checks = result["master_route"].toObject()["checks"].toInt();
+        result["master_route"] = QJsonObject{{"node_name", requestedMaster}, {"left_port", masterPorts[0]},
+            {"right_port", masterPorts[1]}, {"checks", checks + 1}};
     };
     auto appendMeasuredInterval = [&](const State& state, bool aborted = false) {
         auto value = interval(boundary, state, phase.toUtf8().constData());
@@ -443,22 +462,38 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
         });
         framePump.setInterval(normalRedraw ? 50 : 16); QObject::connect(&framePump, &QTimer::timeout, window, [window] { if (window) window->update(); }); framePump.start();
         if (uiPolicy.requiresStartupPresentation(functional)) wait([&] { return window->isExposed() && presented >= 10; }, 5000);
-        if (functional) {
-            QString left, right;
+        const auto masterName = requestedMaster.isEmpty() && functional
+            ? QStringLiteral("conflux-short-live-test-sink") : requestedMaster;
+        if (!masterName.isEmpty()) {
             controller.refreshAudioRouting();
             wait([&] {
+                std::array<QString, 2> ports;
+                QString sink;
                 for (const auto& entry : controller.audioRouting()["ports"].toList()) {
                     const auto port = entry.toMap();
-                    if (port["nodeName"].toString() != "conflux-short-live-test-sink") continue;
-                    if (port["portName"] == "input_0" && port["channel"] == "FL") left = port["key"].toString();
-                    if (port["portName"] == "input_1" && port["channel"] == "FR") right = port["key"].toString();
+                    if (port["nodeName"] != masterName) continue;
+                    const auto channel = port["channel"].toString();
+                    if (channel != "FL" && channel != "FR") continue;
+                    const auto key = port["sinkKey"].toString();
+                    auto& selected = ports[channel == "FL" ? 0 : 1];
+                    require(selected.isEmpty() && (sink.isEmpty() || sink == key),
+                        "Explicit master sink has an ambiguous stereo pair");
+                    selected = port["key"].toString();
+                    sink = key;
                 }
-                return !left.isEmpty() && !right.isEmpty();
-            });
-            controller.configureAudioRouting(left, right, {}, {});
+                if (ports[0].isEmpty() || ports[1].isEmpty()) {
+                    controller.refreshAudioRouting();
+                    return false;
+                }
+                masterPorts = std::move(ports);
+                return true;
+            }, 5000, "Requested PipeWire master sink has no available FL/FR pair");
+            controller.configureAudioRouting(masterPorts[0], masterPorts[1], {}, {});
+            require(controller.error().isEmpty(), "Could not select the explicit master sink");
         }
         phase = "loading_peer"; pulse(); controller.loadDeck(1, QUrl::fromLocalFile(QString::fromLocal8Bit(argv[3])));
         wait([&] { return !controller.busy() && controller.outputReady(); }, 30000);
+        verifyMaster();
         command([&] { controller.setMasterGain(.25); });
         command([&] { controller.setPlaying(1, true); });
         controller.startRecording(QUrl::fromLocalFile(recordingPath));
@@ -492,6 +527,7 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
         }
         require(context.outputFrames48000 == controller.audioState().sourceFrames[0],
             "Live source context differs from the installed deck");
+        verifyMaster();
         write({{"type", "setup"}, {"context", setup}}); drain();
         command([&] { controller.setDeckGain(0, .25); }); command([&] { controller.setPlaying(0, true); });
         const auto route = controller.audioRouting();
@@ -640,9 +676,14 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
                 if (hourWorkload) nextSample = measure.elapsed() + 10000;
                 else nextSample += 1000;
             }
-            if (measure.elapsed() >= nextPulse) { pulse(); nextPulse += 2000; }
+            if (measure.elapsed() >= nextPulse) {
+                verifyMaster();
+                pulse();
+                nextPulse += 2000;
+            }
             last = state;
         }
+        verifyMaster();
         measuredWallMs = measure.elapsed();
         closeMeasurement(false);
         drain();

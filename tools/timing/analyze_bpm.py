@@ -331,35 +331,51 @@ def summarize_beats(seconds, frames, gap_starts=(), *, silent_cores=()):
 
 def unmeasured_intervals(beat_frames, silent_cores):
     """Identify adjacent predicted intervals without source-local tempo support."""
+    if len(beat_frames) == 2:
+        silent_cores = tuple(silent_cores)
+        first, last = beat_frames
+        if any(first <= begin < end <= last for begin, end in silent_cores):
+            # The only interval spans a confirmed break. Neither passage
+            # supplies a period that can support a tempo estimate.
+            return [False, True]
     unmeasured = [False] * len(beat_frames)
-    for begin, end in silent_cores:
+    silent_cores = tuple(silent_cores)
+    for core, (begin, end) in enumerate(silent_cores):
         first = bisect_left(beat_frames, begin)
         last = bisect_left(beat_frames, end)
-        # Intervals entirely inside confirmed silence have no audible
-        # support, even when one flank is too short to assess its clock.
-        for index in range(first + 1, last):
+        # A beat exactly at OUT has no audible samples before it when
+        # its preceding beat is also inside the confirmed silence.
+        for index in range(first + 1, bisect_right(beat_frames, end, lo=last)):
             unmeasured[index] = True
-        left = beat_frames[max(0, first - 4):first]
-        right = beat_frames[last:last + 4]
+        # A nearby break bounds each audible flank. Beats on the far
+        # side of another break cannot establish this passage's clock.
+        left_start = max(0, first - 4)
+        if core:
+            left_start = bisect_left(beat_frames, silent_cores[core - 1][1], left_start, first)
+        right_end = min(len(beat_frames), last + 4)
+        if core + 1 < len(silent_cores):
+            right_end = bisect_left(beat_frames, silent_cores[core + 1][0], last, right_end)
+        left = beat_frames[left_start:first]
+        right = beat_frames[last:right_end]
         if len(left) < 3 or len(right) < 3:
-            # A single interval spanning the whole break can be unsupported
-            # even if one audible passage has too few beats to fit a clock.
-            # Require at least two intervals on one side, one model tick of
-            # agreement across all available intervals, and two periods of silence.
-            if first == last and left and right and max(len(left), len(right)) >= 3:
-                periods = [b - a for side in (left, right) for a, b in zip(side, side[1:])]
-                shortest, longest = min(periods), max(periods)
-                if (7200 <= shortest <= longest <= 144000 and
-                        longest - shortest <= RATE // FPS and end - begin >= 2 * longest):
-                    unmeasured[first] = True
-            continue
-        periods = [statistics.median(b - a for a, b in zip(side, side[1:]))
-                   for side in (left, right)]
-        # Sparse material can have near-silence between actual beats. Require
-        # at least two periods at the slower side before withholding estimates.
-        if not all(7200 <= period <= 144000 for period in periods) or end - begin < 2 * max(periods):
-            continue
-        for index in range(first, min(last + 1, len(beat_frames))):
+            # One longer flank can establish the clock when all available
+            # audible intervals agree within one model tick.
+            if not left or not right or max(len(left), len(right)) < 3:
+                continue
+            periods = [b - a for side in (left, right) for a, b in zip(side, side[1:])]
+            shortest, longest = min(periods), max(periods)
+            if not (7200 <= shortest <= longest <= 144000 and
+                    longest - shortest <= RATE // FPS and end - begin >= 2 * longest):
+                continue
+        else:
+            periods = [statistics.median(b - a for a, b in zip(side, side[1:]))
+                       for side in (left, right)]
+            # Require at least two periods of silence at the slower side.
+            if not all(7200 <= period <= 144000 for period in periods) or end - begin < 2 * max(periods):
+                continue
+        # An interval ending exactly at IN does not overlap the silent core.
+        for index in range(bisect_right(beat_frames, begin, first),
+                           min(last + 1, len(beat_frames))):
             unmeasured[index] = True
     return unmeasured
 

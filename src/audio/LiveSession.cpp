@@ -35,7 +35,8 @@
 namespace conflux::audio {
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr std::size_t scratchFrames = RenderCore::CueBlock::maxFrames;
+constexpr std::size_t scratchFrames = 1024;
+constexpr std::size_t publicationFrames = RenderCore::CueBlock::maxFrames;
 using OutputPointers = std::array<float*, 4>;
 
 bool callbackExpired(const spa_io_clock& current, const CallbackTiming::DriverClock& original) noexcept
@@ -87,6 +88,18 @@ CallbackTiming::ClockCapabilities clockCapabilities() noexcept
     result.xrunRecoveryFlag = SPA_IO_CLOCK_FLAG_XRUN_RECOVER;
 #endif
     return result;
+}
+
+bool sameGraphBlock(const CallbackTiming::DriverClock& expected,
+                    const CallbackTiming::DriverClock& observed) noexcept
+{
+    // PipeWire clears this per-node indication when its process callback
+    // returns. Preserve it in timing observations but ignore it for PCM identity.
+    const auto recoveryFlag = clockCapabilities().xrunRecoveryFlag;
+    return expected.id == observed.id && expected.cycle == observed.cycle &&
+        expected.position == observed.position && expected.duration == observed.duration &&
+        expected.rateNum == observed.rateNum && expected.rateDenom == observed.rateDenom &&
+        expected.nsec == observed.nsec && ((expected.flags ^ observed.flags) & ~recoveryFlag) == 0;
 }
 
 // Render owner writes fixed POD snapshots; GUI delay drops snapshots only.
@@ -642,7 +655,7 @@ public:
     {
         if (!buffer->buffer || buffer->buffer->n_datas != 1) return;
         const auto capacity = buffer->buffer->datas[0].maxsize / sizeof(float);
-        if (capacity <= scratchFrames) return;
+        if (capacity <= publicationFrames) return;
         try {
             buffer->user_data = new std::vector<float>(capacity);
         } catch (const std::bad_alloc&) {
@@ -982,10 +995,10 @@ public:
     }
 
     struct RetainedOutput {
-        std::array<std::array<float, scratchFrames>, 4> samples{};
+        std::array<std::array<float, publicationFrames>, 4> samples{};
         RenderCore::CueBlock cueBlock;
         CallbackTiming::DriverClock clock;
-        bool valid = false, includesCue = false;
+        bool valid = false, includesCue = false, cueRemixable = false;
 
         bool matches(const CallbackTiming::DriverClock& now) const noexcept
         {
@@ -1015,19 +1028,19 @@ public:
         std::array<RenderCore::Command, TransportQueue::capacity> pending;
         const auto queued = std::span(pending).first(commands_.pending(pending));
         const bool sendCue = cue && retained_.includesCue;
-        const bool remixCue = sendCue && !queued.empty();
+        const bool remixCue = sendCue && retained_.cueRemixable && !queued.empty();
         const auto fullCue = std::span(cueScratch_).first(frames * 2U);
         if (remixCue && !renderer_.remixCue(retained_.cueBlock, queued, fullCue))
             return false;
-        if (!sendCue && std::ranges::any_of(queued, [](const auto& command) {
+        if (!remixCue && std::ranges::any_of(queued, [](const auto& command) {
             using Type = RenderCore::Command::Type;
             return command.type != Type::CueOn && command.type != Type::CueOff && command.type != Type::CueGain;
         }))
             return false;
 
-        // A cue-only adjustment cannot change these master samples. With no
-        // retained cue to remix, deliver master now and apply the queued
-        // adjustment with the next fresh render.
+        // A source handoff can split the render into two owners. Its final
+        // cue samples are valid, but their taps cannot be remixed against one
+        // owner. Apply queued cue adjustments with the next fresh render.
         for (std::size_t channel = 0; channel < 2; ++channel)
             std::copy_n(retained_.samples[channel].data(), frames, outputs[channel]);
         if (sendCue) {
@@ -1074,7 +1087,7 @@ public:
         const auto frames = durationValid ? static_cast<std::uint32_t>(clock.duration) : 0;
         const bool rateValid = position && clock.rateNum &&
             std::uint64_t(clock.rateDenom) == std::uint64_t(clock.rateNum) * RenderCore::sampleRate;
-        const bool canRetain = rateValid && frames && frames <= scratchFrames;
+        const bool canReplay = rateValid && frames && frames <= publicationFrames;
         if (durationValid && callbackExpired(position->clock, clock)) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began).count();
             self.timing_.observe(static_cast<std::uint64_t>(elapsed), 0, &clock);
@@ -1082,8 +1095,8 @@ public:
         }
         // A second invocation for an already published graph cycle owns the
         // same output. Keep its staged PCM and leave transport at its next frame.
-        const bool repeated = canRetain && clock.nsec && self.lastPublication_ &&
-            self.lastPublication_->clock == clock;
+        const bool repeated = canReplay && clock.nsec && self.lastPublication_ &&
+            sameGraphBlock(self.lastPublication_->clock, clock);
         if (!repeated) self.lastPublication_.reset();
 
         self.tap_.beginBlock();
@@ -1100,7 +1113,7 @@ public:
             auto& plane = buffer->buffer->datas[0];
             if (frames && plane.data && plane.chunk && frames <= plane.maxsize / sizeof(float) &&
                 reinterpret_cast<std::uintptr_t>(plane.data) % alignof(float) == 0) {
-                if (frames <= scratchFrames) {
+                if (frames <= publicationFrames) {
                     outputs[index] = self.publishScratch_[index].data();
                 } else {
                     auto* staged = static_cast<std::vector<float>*>(buffer->user_data);
@@ -1125,13 +1138,18 @@ public:
         const bool readyForQuantum = !expiredDuringAcquire && durationValid && rateValid && self.ready();
         const bool changingQuantum = readyForQuantum &&
             self.lastUsableQuantum_ && self.lastUsableQuantum_ != frames;
-        // An established master route can miss one dequeue at a steady quantum.
-        // Keep the miss counted and require a complete pair on the next callback.
-        const bool retryMaster = readyForQuantum && !masterValid && !self.masterMissedBlock_ &&
+        // Count missing buffers by graph block. A callback can retry a block
+        // that was already published or one that is still missing its pair.
+        const bool sameMasterMiss = canReplay && clock.nsec && self.masterMissedBlock_ &&
+            sameGraphBlock(*self.masterMissedBlock_, clock);
+        const bool retryMaster = readyForQuantum && !masterValid &&
+            (!self.masterMissedBlock_ || repeated || sameMasterMiss) &&
             self.playbackInitialized_.load(std::memory_order_acquire) &&
             (!buffers[0] || valid[0]) && (!buffers[1] || valid[1]);
-        if (readyForQuantum) {
-            self.masterMissedBlock_ = !masterValid;
+        const bool duplicateMasterMiss = retryMaster && (repeated || sameMasterMiss);
+        if (readyForQuantum && !repeated) {
+            if (masterValid) self.masterMissedBlock_.reset();
+            else self.masterMissedBlock_ = clock;
             self.lastUsableQuantum_ = masterValid && (!cue || cueValid) ? frames : 0;
         }
         if (cue && self.ready() && rateValid && masterValid && !cueValid) {
@@ -1142,28 +1160,41 @@ public:
             // pair on the next callback. A returned invalid buffer still
             // faults immediately at a steady quantum.
             const bool onlyMissing = (!buffers[2] || valid[2]) && (!buffers[3] || valid[3]);
-            if (!changingQuantum && (!onlyMissing || self.cueMissedBlock_) &&
+            const bool missedPreviousBlock = !repeated && self.cueMissedBlock_;
+            if (!changingQuantum && (!onlyMissing || missedPreviousBlock) &&
                 self.cueBuffersSeen_) {
                 self.cueGate_.store(CueGate::BufferFault, std::memory_order_release);
             }
-            self.cueMissedBlock_ = true;
+            // A repeated callback can only replay this block's existing audio.
+            if (!repeated) self.cueMissedBlock_ = true;
             cue = false;
         }
-        if (cue && cueValid) {
+        if (cue && cueValid && !repeated) {
             self.cueMissedBlock_ = false;
             self.cueBuffersSeen_ = true;
         }
+        // A recoverable cue miss may be followed by a complete retry of
+        // this stamp. Stage its full stereo PCM even without mapped ports.
+        bool stageCue = canReplay && (cue || self.cueRouteOpen());
+        if (stageCue && !cueValid) {
+            for (std::size_t channel = 2; channel < outputs.size(); ++channel)
+                outputs[channel] = self.publishScratch_[channel].data();
+        }
         std::uint64_t rendered = 0;
         bool capturedCue = false;
-        bool retainRenderedOutput = !replacementPending;
-        const bool resumed = !repeated && canRetain && self.ready() && masterValid &&
-            self.restoreOutput(clock, frames, outputs, cue, replacementPending);
+        // A continuation preserves the output timeline while it waits for
+        // resident OUT. Publish already rendered audio before advancing it.
+        const bool replacing = replacementPending && replacement.kind == SourceHandoff::Kind::Replacement;
+        bool retainRenderedOutput = !replacing;
+        const bool resumed = !repeated && canReplay && self.ready() && masterValid &&
+            self.restoreOutput(clock, frames, outputs, cue || stageCue, replacing);
         // A single master miss did not advance the renderer. Keep its previous
         // unpublished block only while the graph is still in the same sequence.
-        const bool awaitingMaster = retryMaster && !replacementPending && self.retained_.valid &&
+        const bool awaitingMaster = retryMaster && !replacing && self.retained_.valid &&
             self.retained_.matches(clock);
         if (!repeated && !expiredDuringAcquire && !resumed && !awaitingMaster) self.retained_.valid = false;
-        if (!durationValid || (!expiredDuringAcquire && self.ready() && !masterValid && !changingQuantum)) {
+        if (!durationValid || (!expiredDuringAcquire && self.ready() && !masterValid &&
+                               !changingQuantum && !duplicateMasterMiss)) {
             ++self.invalidBuffers_;
             if (!retryMaster) self.bufferFault_.store(true, std::memory_order_relaxed);
         } else if (!repeated && !resumed && self.ready() && rateValid && masterValid) {
@@ -1235,10 +1266,12 @@ public:
                 }
                 auto master = std::span(self.masterScratch_).first(count * 2U);
                 auto cuePcm = std::span(self.cueScratch_).first(count * 2U);
-                capturedCue = canRetain && self.cueRouteOpen() && retainRenderedOutput && count == frames &&
+                // Never append cue state across an in-block source handoff.
+                const bool wholeCue = count == frames || (!replacementPending && (!offset || capturedCue));
+                capturedCue = stageCue && self.cueRouteOpen() && retainRenderedOutput && wholeCue &&
                     (self.renderer_.sourceFrames(0) || self.renderer_.sourceFrames(1));
                 const bool produced = capturedCue ?
-                    self.renderer_.captureBuses(master, cuePcm, self.retained_.cueBlock) :
+                    self.renderer_.captureBuses(master, cuePcm, self.retained_.cueBlock, offset) :
                     self.renderer_.renderBuses(master, cuePcm);
                 if (!produced) {
                     ++self.invalidBuffers_; self.bufferFault_.store(true, std::memory_order_relaxed); break;
@@ -1257,11 +1290,13 @@ public:
                 }
                 self.accumulateMeters(self.renderer_.meters());
                 self.tap_.push(master);
-                cue = cue && self.cueRouteOpen();
+                const bool cueOpen = self.cueRouteOpen();
+                cue = cue && cueOpen;
+                stageCue = stageCue && cueOpen;
                 for (std::size_t frame = 0; frame < count; ++frame) {
                     outputs[0][offset + frame] = master[frame * 2];
                     outputs[1][offset + frame] = master[frame * 2 + 1];
-                    if (cue) {
+                    if (cue || stageCue) {
                         outputs[2][offset + frame] = cuePcm[frame * 2];
                         outputs[3][offset + frame] = cuePcm[frame * 2 + 1];
                     }
@@ -1275,17 +1310,19 @@ public:
         }
         // A control-loop link notification may close the cue gate while this
         // block is rendered. Recheck before handing either cue buffer back.
-        cue = cue && self.cueRouteOpen();
-        if (!cue || (repeated && !self.lastPublication_->includesCue)) {
-            for (std::size_t index = 2; index < 4; ++index)
-                if (valid[index]) std::fill_n(outputs[index], frames, 0.F);
-            if (repeated) self.lastPublication_->includesCue = false;
-        }
+        const bool cueOpen = self.cueRouteOpen();
+        cue = cue && cueOpen;
+        if (repeated && !cueOpen) self.lastPublication_->hasCueSamples = false;
+        const bool copyCue = cue && (!repeated || self.lastPublication_->hasCueSamples);
 
         bool expired = expiredDuringAcquire || (durationValid && callbackExpired(position->clock, clock));
         if (!expired) {
-            for (std::size_t index = 0; index < outputs.size(); ++index)
-                if (valid[index]) std::copy_n(outputs[index], frames, mapped[index]);
+            for (std::size_t index = 0; index < outputs.size(); ++index) {
+                if (!valid[index]) continue;
+                // A retry can mute cue without changing the saved publication.
+                if (index >= 2 && !copyCue) std::fill_n(mapped[index], frames, 0.F);
+                else std::copy_n(outputs[index], frames, mapped[index]);
+            }
             // The graph can advance during those copies. Only publish extents
             // once the mapped samples are ready and the clock is still current.
             expired = durationValid && callbackExpired(position->clock, clock);
@@ -1339,36 +1376,38 @@ public:
             }
         }
         // Initial readiness requires a complete cue block that survived the final graph-clock check.
-        if (cue && !expired && !self.cueBlockPublished_.load(std::memory_order_relaxed) &&
-            (rendered == frames || (resumed && self.retained_.includesCue)) &&
+        const bool establishingCue = !self.cueBlockPublished_.load(std::memory_order_relaxed) &&
+            (rendered == frames || (resumed && self.retained_.includesCue));
+        if (copyCue && !expired && (repeated || establishingCue) &&
             std::ranges::all_of(queuedChunks, [](const auto* chunk) { return chunk && chunk->size; })) {
+            if (repeated) {
+                self.cueMissedBlock_ = false;
+                self.cueBuffersSeen_ = true;
+            }
             self.cueBlockPublished_.store(true, std::memory_order_release);
         }
-        if (!repeated && !expired && canRetain && clock.nsec && (resumed || rendered == frames) &&
+        if (!repeated && !expired && canReplay && clock.nsec && (resumed || rendered == frames) &&
             publishedSamples && queuedChunks[0] && queuedChunks[0]->size && queuedChunks[1] && queuedChunks[1]->size) {
-            const bool includesCue = cue && queuedChunks[2] && queuedChunks[2]->size &&
-                queuedChunks[3] && queuedChunks[3]->size;
-            self.lastPublication_ = PublishedOutput{clock, includesCue};
+            const bool hasCueSamples = stageCue && self.cueRouteOpen() &&
+                (!resumed || self.retained_.includesCue);
+            self.lastPublication_ = PublishedOutput{clock, hasCueSamples};
         }
         // Replay is safe only if no channel received a nonempty chunk from
         // this block before the clock changed.
-        if (expired && !publishedSamples && canRetain && self.ready() && masterValid &&
+        if (expired && !publishedSamples && canReplay && self.ready() && masterValid &&
             retainRenderedOutput && (resumed || rendered == frames)) {
             // The recorder and source clocks already own this render. Reuse
             // its samples at the next valid callback without advancing them.
             self.retained_.clock = clock;
-            self.retained_.includesCue = self.cueRouteOpen() &&
-                (resumed ? self.retained_.includesCue : capturedCue);
+            self.retained_.includesCue = stageCue && self.cueRouteOpen() &&
+                (!resumed || self.retained_.includesCue);
+            self.retained_.cueRemixable = self.retained_.includesCue &&
+                (resumed ? self.retained_.cueRemixable : capturedCue);
             for (std::size_t channel = 0; channel < 2; ++channel)
                 std::copy_n(outputs[channel], frames, self.retained_.samples[channel].data());
             // Cue can be rendered even when PipeWire is temporarily missing a
             // cue buffer. Keep that PCM with its matching master block.
-            if (self.retained_.includesCue && !resumed) {
-                for (std::uint32_t frame = 0; frame < frames; ++frame) {
-                    self.retained_.samples[2][frame] = self.cueScratch_[frame * 2];
-                    self.retained_.samples[3][frame] = self.cueScratch_[frame * 2 + 1];
-                }
-            } else if (self.retained_.includesCue && cue) {
+            if (self.retained_.includesCue) {
                 for (std::size_t channel = 2; channel < outputs.size(); ++channel)
                     std::copy_n(outputs[channel], frames, self.retained_.samples[channel].data());
             }
@@ -1403,7 +1442,8 @@ public:
         discoveryRound_=0; discoverySequence_=linksSequence_=cueCleanupSequence_=-1; filterState_=PW_FILTER_STATE_UNCONNECTED;
         ready_.store(false); masterGate_.store(false); cueGate_.store(CueGate::Closed); graphValid_.store(false);
         masterBuffersReady_.store(false); cueBlockPublished_.store(false);
-        masterMissedBlock_ = cueMissedBlock_ = cueBuffersSeen_ = false;
+        masterMissedBlock_.reset();
+        cueMissedBlock_ = cueBuffersSeen_ = false;
         playbackInitialized_.store(false);
         bufferFault_.store(false); graphFault_.store(false); graphRate_.store(0);
         cueStatus_.store(config.cue ? CueRouteStatus::Pending : CueRouteStatus::Disabled);
@@ -1553,15 +1593,17 @@ public:
     RecorderTap tap_;
     CallbackTiming timing_{clockCapabilities()};
     RenderCore::Meters meters_{};
-    std::array<float,scratchFrames*2> masterScratch_{},cueScratch_{};
+    std::array<float, scratchFrames * 2> masterScratch_{};
+    std::array<float, publicationFrames * 2> cueScratch_{};
     RetainedOutput retained_;
     std::uint32_t lastUsableQuantum_ = 0; // Real-time callback owned.
-    bool masterMissedBlock_ = false, cueMissedBlock_ = false, cueBuffersSeen_ = false; // Real-time callback owned.
+    std::optional<CallbackTiming::DriverClock> masterMissedBlock_; // Real-time callback owned.
+    bool cueMissedBlock_ = false, cueBuffersSeen_ = false; // Real-time callback owned.
     // Keep the previous mapped payload intact until the new PCM is ready.
-    std::array<std::array<float, scratchFrames>, 4> publishScratch_{};
+    std::array<std::array<float, publicationFrames>, 4> publishScratch_{};
     struct PublishedOutput {
         CallbackTiming::DriverClock clock;
-        bool includesCue;
+        bool hasCueSamples;
     };
     std::optional<PublishedOutput> lastPublication_;
     bool readersStopped_=false, detached_=false, startFailed_=false;

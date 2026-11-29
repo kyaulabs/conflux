@@ -81,7 +81,9 @@ public:
     // Keep the post-EQ signals needed to update a rendered headphone block
     // without advancing either deck or writing the master a second time. Only
     // the owning session may reuse it, within the same route and graph format.
-    bool captureBuses(std::span<float> master, std::span<float> cue, CueBlock&) noexcept;
+    // Append contiguous slices using their frame offset within the block.
+    bool captureBuses(std::span<float> master, std::span<float> cue, CueBlock&,
+                      std::size_t offset = 0) noexcept;
     bool remixCue(CueBlock&, std::span<const Command>, std::span<float> cue) noexcept;
     // Only the render owner may seek, between render calls or before streaming.
     // The output frame clock remains monotonic across source seeks and EOF.
@@ -225,7 +227,7 @@ private:
     };
 public:
     struct CueBlock {
-        static constexpr std::size_t maxFrames = 1024;
+        static constexpr std::size_t maxFrames = 2048;
     private:
         friend class RenderCore;
         struct Tap {
@@ -291,7 +293,9 @@ private:
     std::array<float, sampleRate> tone_{};
     std::array<Deck, deckCount> decks_{};
     std::array<std::array<float, sourceBlockFrames * channels>, deckCount> sourceScratch_{};
+    [[nodiscard]] bool cueBlockCurrent(const CueBlock&) const noexcept;
     CueBlock* cueCapture_ = nullptr;
+    std::size_t cueCaptureOffset_ = 0;
     Meters meters_{};
     std::uint64_t frameClock_ = 0;
     std::uint32_t phase_ = 0;

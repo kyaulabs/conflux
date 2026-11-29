@@ -781,8 +781,6 @@ class WorkerTest(unittest.TestCase):
         first_pass = [self.event(worker, "chunk", first) for _ in forward]
         self.assertEqual([chunk["request_id"] for chunk in first_pass],
                          [chunk["request_id"] for chunk in forward])
-        np.testing.assert_array_equal(np.concatenate([c["samples"] for c in first_pass], axis=1),
-                                      expected[:, HOP + 17:suffix_frame])
         self.assertTrue(fake.wait_call(capacity + 3))
 
         repeat = worker.seek(HOP + 37)
@@ -790,13 +788,17 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual([chunk["request_id"] for chunk in replay],
                          [chunk["request_id"] for chunk in forward])
         self.assertTrue(all(chunk["inference_reused"] for chunk in replay))
-        np.testing.assert_array_equal(np.concatenate([c["samples"] for c in replay], axis=1),
-                                      expected[:, HOP + 37:suffix_frame])
         self.assertEqual(fake.calls, capacity + 3)
 
         fake.release()
         tail, = self.collect(worker, repeat)
         self.assertEqual(tail["request_id"], capacity + 3)
+        # Comparing these large PCM arrays can outlast the fake runtime's gate.
+        # Release the in-flight request before checking the samples.
+        np.testing.assert_array_equal(np.concatenate([c["samples"] for c in first_pass], axis=1),
+                                      expected[:, HOP + 17:suffix_frame])
+        np.testing.assert_array_equal(np.concatenate([c["samples"] for c in replay], axis=1),
+                                      expected[:, HOP + 37:suffix_frame])
         np.testing.assert_array_equal(tail["samples"], expected[:, suffix_frame:])
         self.assertEqual(fake.calls, capacity + 3)
 
@@ -1138,9 +1140,16 @@ class WorkerTest(unittest.TestCase):
         reference, _ = self.worker()
         expected = np.concatenate([chunk["samples"] for chunk in
                                    self.collect(reference, reference.load_f32(raw))], axis=1)
+        replacement = self.root / "replacement-cold-target.f32"
+        (-self.audio).astype("<f4").tofile(replacement)
+        replacement_expected = np.concatenate([chunk["samples"] for chunk in
+                                               self.collect(reference, reference.load_f32(replacement))], axis=1)
+
         cases = (("needs overlap", HOP + 37, 1, 3),
                  ("past overlap", HOP + OVERLAP + 37, 1, 3),
-                 ("after cancellation", HOP + 37, 4, 5))
+                 ("after opening seek", HOP + OVERLAP + 37, 1, 3),
+                 ("after cancellation", HOP + 37, 4, 5),
+                 ("after replacement", HOP + 37, 4, 5))
         for description, frame, expected_request, expected_calls in cases:
             with self.subTest(description=description):
                 worker, fake = self.worker(FakeRuntime(blocked=True), max_ready=1)
@@ -1160,11 +1169,17 @@ class WorkerTest(unittest.TestCase):
 
                 if description == "after cancellation":
                     worker.cancel()
-                final_seek = worker.seek(frame)
-                if description == "past overlap":
-                    # The parked target is complete, and this seek no longer
-                    # needs the in-flight preroll. Require exact audio before
-                    # the obsolete native request is allowed to finish.
+                elif description == "after opening seek":
+                    worker.seek(0)
+                if description == "after replacement":
+                    final_seek = worker.load_f32(replacement, start_frame=frame)
+                    final_expected = replacement_expected
+                else:
+                    final_seek = worker.seek(frame)
+                    final_expected = expected
+                if frame > HOP + OVERLAP:
+                    # The parked target is complete. Require exact audio
+                    # before the obsolete preroll is allowed to finish.
                     first = self.event(worker, "chunk", final_seek, timeout=1)
                     self.assertEqual(fake.calls, 2)
                     fake.release(4)
@@ -1178,8 +1193,50 @@ class WorkerTest(unittest.TestCase):
                 self.assertFalse(first.get("inference_reused", False))
                 self.assertEqual((tail["request_id"], fake.calls), (expected_calls, expected_calls))
                 np.testing.assert_array_equal(np.concatenate([first["samples"], tail["samples"]], axis=1),
-                                              expected[:, frame:])
+                                              final_expected[:, frame:])
                 worker.close()
+
+    def test_return_seek_reuses_target_displaced_by_second_preroll(self):
+        raw = self.root / "two-parked-targets.f32"
+        frame = 2 * HOP + OVERLAP + 37
+        audio = fixture(self.root / "three-model-windows.wav", frame + 2048)
+        audio.astype("<f4").tofile(raw)
+        reference, _ = self.worker()
+        expected = np.concatenate([chunk["samples"] for chunk in
+                                   self.collect(reference, reference.load_f32(raw))], axis=1)
+
+        worker, native = self.worker(FakeRuntime(blocked=True), max_ready=1)
+        original = worker.load_f32(raw, start_frame=frame)
+        target = self.event(worker, "started", original)
+        self.assertEqual((target["request_id"], target["window_start_frame"]), (1, 2 * HOP))
+        self.assertTrue(native.wait_call(1))
+
+        first_seek = worker.seek(2 * HOP + 37)
+        native.release()
+        overlap = self.event(worker, "started", first_seek)
+        self.assertEqual((overlap["request_id"], overlap["window_start_frame"], overlap["preroll"]),
+                         (2, HOP, True))
+        self.assertTrue(native.wait_call(2))
+
+        second_seek = worker.seek(HOP + 37)
+        native.release()
+        opening = self.event(worker, "started", second_seek)
+        self.assertEqual((opening["request_id"], opening["window_start_frame"], opening["preroll"]),
+                         (3, 0, True))
+        self.assertTrue(native.wait_call(3))
+
+        latest = worker.seek(frame)
+        # The two later seeks must not make the already completed target
+        # wait for unrelated work on the only native inference transport.
+        try:
+            first = self.event(worker, "chunk", latest, timeout=1)
+            self.assertEqual((first["request_id"], first["frame_start"], native.calls), (1, frame, 3))
+            self.assertTrue(first["inference_reused"])
+            np.testing.assert_array_equal(first["samples"], expected[:, frame:])
+        finally:
+            native.release(4)
+        self.assertEqual(self.collect(worker, latest), [])
+        worker.close()
 
     def test_adjacent_seek_reuses_parked_window_as_overlap(self):
         raw = self.root / "adjacent-parked-overlap.f32"

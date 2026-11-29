@@ -26,6 +26,7 @@ P = pathlib.Path(__file__)
 ROLES = ['drums', 'bass', 'other', 'vocals']
 HOP, WINDOW = 257985, 343980
 wire_bytes = 0
+first_lease_wire = None
 def marker(suffix): return P.with_suffix(suffix)
 def identity(path):
     h = hashlib.sha256(); size = 0
@@ -36,10 +37,21 @@ def trace(value):
     value = dict(value, fixture_pid=os.getpid(), fixture_start_ticks=start_ticks, fixture_job=str(job))
     with marker('.trace').open('a') as f: f.write(json.dumps(value, separators=(',', ':')) + '\n')
 def emit(value):
-    global wire_bytes
+    global wire_bytes, first_lease_wire
     value = dict(v=1, **value)
     data = (json.dumps(value, separators=(',', ':'), allow_nan=MODE.startswith('timing-bad:')) + '\n').encode()
     assert len(data) <= 16384
+    opening_pair = MODE.startswith('coalesced-reserve')
+    seek_pair = MODE.startswith('coalesced-seek') and value.get('generation') == 2
+    if (opening_pair or seek_pair) and value.get('event') == 'chunk':
+        first_sequence = 2 if seek_pair else 1
+        if value['sequence'] == first_sequence:
+            first_lease_wire = data
+            return
+        if value['sequence'] == first_sequence + 1:
+            assert first_lease_wire and len(first_lease_wire) + len(data) <= 4096
+            data = first_lease_wire + data
+            first_lease_wire = None
     sys.stdout.buffer.write(data); sys.stdout.buffer.flush()
     wire_bytes += len(data)
 def describe():
@@ -132,7 +144,9 @@ def publish():
                     values = struct.unpack('<%df' % (count * 2), raw)
                     result = [value * (role + 1) / 4 for value in values]
                     if MODE == 'nonfinite' and role == 2: result[0] = float('nan')
-                    if MODE == 'late-nonfinite' and role == 2 and remaining == count: result[-1] = float('nan')
+                    bad_tail = (MODE == 'late-nonfinite' or (MODE == 'coalesced-reserve-corrupt' and sequence == 1)
+                        or (MODE == 'coalesced-seek-corrupt' and generation == 2 and sequence == 2))
+                    if bad_tail and role == 2 and remaining == count: result[-1] = float('nan')
                     out.write(struct.pack('<%df' % len(result), *result)); remaining -= count
     value = identity(leaf); sequence += 1
     event = {'event': 'chunk', 'slot': slot, 'sequence': sequence, 'generation': generation,
@@ -296,6 +310,9 @@ try:
             emit({'event': 'surprise'}); break
         gated = (MODE in ['gate-after-first', 'stale-after-first-reserve']
                  and chunks >= 1 and not marker('.release').exists())
+        if MODE.startswith('coalesced-seek'):
+            gated = ((generation == 1 and chunks >= 1)
+                     or (generation == 2 and not marker('.second-generation-release').exists()))
         if not gated and cursor < n and None in leases: publish()
         if cursor == n and not complete and any(lease is None for lease in leases):
             complete = True

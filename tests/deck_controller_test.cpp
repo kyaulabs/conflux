@@ -120,7 +120,7 @@ if MODE in ('sleep','await-invalid'):
 if MODE=='flood':sys.stdout.write('x'*200000);sys.stdout.flush();raise SystemExit(0)
 if MODE in ('invalid','await-invalid'):print('invalid');raise SystemExit(0)
 count=(a.frames+191999)//192000
-head=dict(schema=1,recipe='local-chroma-krumhansl-v2',frames=a.frames,sample_rate=48000,channels=2,
+head=dict(schema=1,recipe='local-chroma-krumhansl-v3',frames=a.frames,sample_rate=48000,channels=2,
           pcm_sha256=hashlib.sha256(b).hexdigest(),window_frames=192000,window_count=count)
 if MODE=='hash':head['pcm_sha256']='0'*64
 if MODE=='bool-schema':head['schema']=True
@@ -148,6 +148,10 @@ for i in range(count):
             row.update(status='Unknown',reason='non-tonal',candidates=[])
         if MODE=='competing-good':row['candidates'][0]['correlation']=.55
         if MODE=='weak-estimated':row['candidates'][0]['correlation']=.55
+        if MODE in ('single-pitch-ambiguous','single-pitch-weak'):
+            row.update(status='Ambiguous',reason='single-pitch-evidence')
+        if MODE=='single-pitch-estimated':row['reason']='single-pitch-evidence'
+        if MODE=='single-pitch-weak':row['candidates'][0]['correlation']=.55
     if MODE=='overlap':row['first_frame']=1
     if MODE=='confidence':row['confidence']='High'
     if MODE=='nan' and row['candidates']:row['candidates'][0]['correlation']=float('nan')
@@ -2368,12 +2372,13 @@ private slots:
         // Status/reason must follow observable frozen chroma admission,
         // including when callers pass an in-memory map directly to the query.
         for (const auto* mode : {"sparse-estimated", "flat-estimated", "sparse-competing", "wrong-context",
-                                 "flat-ambiguous", "matched-competing", "wrong-non-tonal", "weak-estimated"}) {
+                                 "flat-ambiguous", "matched-competing", "wrong-non-tonal", "weak-estimated",
+                                 "single-pitch-weak", "single-pitch-estimated"}) {
             fixture.setMode(mode);
             const auto failed = conflux::library::analyzeHarmony(*fixture.pcm, fixture.engine);
             QCOMPARE(failed.status, QString("Failed")); QVERIFY(failed.windows.empty());
         }
-        for (const auto* mode : {"sparse-ambiguous", "flat-unknown", "competing-good"}) {
+        for (const auto* mode : {"sparse-ambiguous", "flat-unknown", "competing-good", "single-pitch-ambiguous"}) {
             fixture.setMode(mode);
             const auto accepted = conflux::library::analyzeHarmony(*fixture.pcm, fixture.engine);
             QCOMPARE(accepted.status, QString("Estimated"));

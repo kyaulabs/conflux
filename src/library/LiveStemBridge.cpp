@@ -660,6 +660,7 @@ private:
                 integer(value.value("frame")) == pending_.frame, "Stem accepted generation or anchor differs");
             generation_ = returnedGeneration; loaded_ = active_ = true; sourceSeen_ = rawComplete_ = false;
             rawNext_ = pending_.frame; acceptedEpoch_ = pending_.epoch; convertedInput_ = pending_.frame;
+            publishedEnd_ = pending_.target;
             auto record = observation(Kind::CommandAccepted);
             record.commandId = pending_.id; record.inputFirst44100 = pending_.frame;
             record.outputFirst48000 = pending_.target;
@@ -728,6 +729,15 @@ private:
             !value.contains("native_timings") && !value.contains("request_ms") && !value.contains("source_read_ms") &&
             value.contains("overlap_ms") && value.contains("hop_service_ms")), "Invalid cached stem timing");
         const auto expected = digest(value.value("sha256"));
+        if (!closing_ && acceptedEpoch_ == latest_.epoch && convertedInput_ < rawNext_) {
+            // An arriving lease need not interrupt conversion of the raw data
+            // already verified for this recovery reserve. Never feed this new
+            // lease to the converter until its whole payload passes validation.
+            const auto target = latest_.firstFrame;
+            const auto reserveEnd = target + std::min(audio::PreparedPlayback::liveReserveFrames,
+                                                       plan_.outputFrames() - target);
+            while (publishedEnd_ < reserveEnd && convert(reserveEnd)) {}
+        }
         const auto receiptNs = stamp();
         auto& lease = leases_[slot];
         lease.occupied = true; lease.generation = generation_; lease.sequence = ++lastSequence_;
@@ -893,6 +903,7 @@ private:
         const auto endNs = stamp();
         switch (result) {
         case Buffer::PublishResult::Accepted: {
+            publishedEnd_ = end;
             auto record = observation(Kind::PacketAccepted);
             record.observedNs = endNs; record.outputFirst48000 = pendingFirst_;
             record.outputFrames48000 = pendingFrames_; record.final = packet.final;
@@ -949,15 +960,15 @@ private:
         require(unchanged(lease.before, statusOf(lease.fd->get())), "Live lease changed after validation");
         inputSlot_ = next; inputFrames_ = count; inputOffset_ = 0;
     }
-    bool convert()
+    bool convert(std::uint64_t through = std::numeric_limits<std::uint64_t>::max())
     {
         if (!converter_ || acceptedEpoch_ != latest_.epoch || !active_ || !sourceSeen_ || !refresh()) return false;
         // A fixed number of bounded steps per pipe/control turn. Scratch and
         // pending output survive the next turn, including Full and raw gaps.
         for (unsigned work = 0; work < 8; ++work) {
-            if (!refresh() || !converter_) return false;
+            if (publishedEnd_ >= through || !refresh() || !converter_) return false;
             if (pendingFrames_ == 4096 && pendingFirst_ + pendingFrames_ < plan_.outputFrames()) {
-                if (!publish()) return false;
+                if (!publish() || publishedEnd_ >= through) return false;
             }
             if (finished_) { (void)publish(); return false; }
             fillInput();
@@ -1022,7 +1033,7 @@ private:
     std::size_t pendingFrames_ = 0, inputFrames_ = 0, inputOffset_ = 0;
     int inputSlot_ = -1;
     std::uint64_t pendingFirst_ = 0, convertedInput_ = 0, nextCommand_ = 0,
-        acceptedEpoch_ = 0, generation_ = 0, runtimeGeneration_ = 0, lastSequence_ = 0, rawNext_ = 0;
+        acceptedEpoch_ = 0, generation_ = 0, runtimeGeneration_ = 0, lastSequence_ = 0, rawNext_ = 0, publishedEnd_ = 0;
     QJsonObject runtimeReady_;
     bool ready_ = false, loaded_ = false, active_ = false, sourceSeen_ = false,
         rawComplete_ = false, finished_ = false, closing_ = false, closed_ = false;

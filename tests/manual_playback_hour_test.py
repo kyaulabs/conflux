@@ -103,6 +103,18 @@ class HourPlaybackTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.cli("--expected-runtime-sha256", digest, live_paths=False)
 
+    def test_explicit_master_sink_cli_requires_a_live_mode_and_valid_node_name(self):
+        sink = "alsa_output.pci-0000_00_1f.3.HiFi__Speaker__sink"
+        _, explicit = self.cli("--live-stems-hour-screen", "--master-sink", sink)
+        _, legacy = self.cli("--live-stems-hour-screen")
+        self.assertEqual(explicit.master_sink, sink)
+        self.assertIsNone(legacy.master_sink)
+        for name in ("", "sink with spaces", "/dev/snd", "x" * 256, "sink-é"):
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                self.cli("--live-stems-hour-screen", "--master-sink", name)
+        with self.assertRaises(SystemExit):
+            self.cli("--master-sink", sink, live_paths=False)
+
     def test_normal_redraw_requires_explicit_short_visible_controls(self):
         _, args = self.cli("--live-stems", "--active-controls", "--normal-redraw")
         self.assertTrue(args.normal_redraw)
@@ -212,7 +224,8 @@ class HourPlaybackTest(unittest.TestCase):
 
     def live_watchdog_run(self, readiness_seconds, child_ages, progress=False, completed_controls=None, hour=False,
                           *, runtime_bytes=b"generated fixture", expected_runtime_sha256=None, expect_launch=True,
-                          screen=False, native_ui_root=None):
+                          screen=False, native_ui_root=None, master_sink=None, completed_exit=0,
+                          master_sink_present=True):
         # Run the actual launch/watchdog/cleanup path with generated files and a
         # fake child. No host commands, audio, native process or real wait runs.
         clock = [0.0]; launched = []; polls = []; ready_calls = []
@@ -234,7 +247,7 @@ class HourPlaybackTest(unittest.TestCase):
             seconds = 3600 if hour else soak.HOUR_SCREEN_SECONDS if screen else 120
             args = SimpleNamespace(**assets, output=root / "run", seconds=seconds, live_stems_hour=hour,
                 live_stems_hour_screen=screen, background=completed_controls is None, active_controls=completed_controls is not None,
-                expected_runtime_sha256=expected_runtime_sha256)
+                expected_runtime_sha256=expected_runtime_sha256, master_sink=master_sink)
             proc = root / "proc"; task = proc / "101/task/101"; task.mkdir(parents=True)
             fields = ["S", "1", "101", "101"] + ["0"] * 15 + ["1001"]
             (proc / "101/stat").write_text("101 (fixture) " + " ".join(fields))
@@ -254,7 +267,7 @@ class HourPlaybackTest(unittest.TestCase):
                 def poll(self):
                     polls.append(clock[0] - launched[0])
                     if self.returncode is None and (exhausted[0] or (args.output / "stop").exists()):
-                        self.returncode = 0 if completed_controls is not None else 1
+                        self.returncode = completed_exit if completed_controls is not None else 1
                         (proc / "101/stat").unlink()
                         (args.output / "observations.jsonl").write_text("")
                         native = {
@@ -284,7 +297,17 @@ class HourPlaybackTest(unittest.TestCase):
                 return {"pin": {"sha256": "offline-only"}}
             def read_command(command, **options):
                 if command[0] == "systemctl": return "ActiveState=active\nMainPID=42\nInvocationID=" + "a" * 32
-                self.assertEqual(command, ["pw-dump", "-N"]); return "[]"
+                self.assertEqual(command, ["pw-dump", "-N"])
+                if master_sink is not None and master_sink_present:
+                    return json.dumps([
+                        {"id": 17, "type": "PipeWire:Interface:Node",
+                         "info": {"props": {"media.class": "Audio/Sink", "node.name": master_sink}}},
+                        *({"id": port, "type": "PipeWire:Interface:Port",
+                           "info": {"direction": "input", "props": {"node.id": 17, "audio.channel": channel,
+                                    "format.dsp": "32 bit float mono audio"}}}
+                          for port, channel in ((18, "FL"), (19, "FR"))),
+                    ])
+                return "[]"
             summarize = soak.summarize_live_observations
             thermal_summary = soak.thermal_summary
             popen = Mock(side_effect=Child)
@@ -323,7 +346,7 @@ class HourPlaybackTest(unittest.TestCase):
                 self.assertEqual(len(ready_calls), 2)
             else:
                 popen.assert_not_called()
-                self.assertEqual(len(ready_calls), 1)
+                self.assertEqual(len(ready_calls), 2 if master_sink is not None and not master_sink_present else 1)
             self.assertFalse(result["passed"]); self.assertFalse(result["qualified"])
             return code, result, stop, launched[0] if launched else None, polls
 
@@ -387,6 +410,44 @@ class HourPlaybackTest(unittest.TestCase):
                 self.assertIsNone(stop)
                 self.assertNotIn("command", result)
                 self.assertEqual(result["error"], "Actual-model host check runtime does not match the expected SHA-256")
+
+    def test_explicit_master_sink_reaches_host_timing_gate_only_with_matching_receipt(self):
+        sink = "alsa_output.pci-0000_00_1f.3.HiFi__Speaker__sink"
+        native, observations = self.controls_fixture()
+        observations["service_hops"]["nearest_rank_p99_ms"] = 4095
+        missing_receipt = "Native result did not verify the requested stereo master sink"
+        route = {"node_name": sink, "checks": 9, "left_port": "2:4:1:2", "right_port": "3:5:1:2"}
+        for reported, error in (
+            (route, "Active controls: strict service p99/loss/thirteen-phase gate failed"),
+            (None, missing_receipt),
+            (route | {"node_name": "default_speaker"}, missing_receipt),
+            (route | {"checks": 2}, missing_receipt),
+            (route | {"right_port": route["left_port"]}, missing_receipt),
+        ):
+            with self.subTest(reported=reported):
+                code, result, _, _, _ = self.live_watchdog_run(0, [.1],
+                    completed_controls=(native | {"master_route": reported}, observations), master_sink=sink)
+                self.assertEqual(code, 1)
+                self.assertEqual(result["command"][-1], sink)
+                self.assertEqual(result["error"], error)
+
+        error = "Requested PipeWire master sink has no available FL/FR pair"
+        code, result, _, _, _ = self.live_watchdog_run(0, [.1],
+            completed_controls=(native | {"passed": False, "error": error}, observations),
+            master_sink=sink, completed_exit=1)
+        self.assertEqual(code, 1)
+        self.assertEqual(result["native_exit"], 1)
+        self.assertEqual(result["error"], error)
+        # A sink disappearing after preflight still uses the established owner cleanup rules.
+        self.assertFalse(result["cleanup_proven"])
+
+        code, result, _, _, _ = self.live_watchdog_run(0, [], expect_launch=False,
+            master_sink=sink, master_sink_present=False)
+        self.assertEqual(code, 1)
+        self.assertNotIn("command", result)
+        self.assertEqual(result["error"], error)
+        self.assertTrue(result["cleanup_proven"])
+        self.assertTrue(result["owned_cache_removed"])
 
     def test_packaged_ui_alias_reaches_host_timing_gate(self):
         def compiled_alias(root):

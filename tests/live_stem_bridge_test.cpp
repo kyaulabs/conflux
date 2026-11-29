@@ -1289,6 +1289,149 @@ private slots:
         });
     }
 
+    void reserveFromVerifiedLeasePrecedesNextValidation_data()
+    {
+        QTest::addColumn<bool>("corruptNext");
+        QTest::newRow("valid-next") << false;
+        QTest::newRow("corrupt-next") << true;
+    }
+
+    void reserveFromVerifiedLeasePrecedesNextValidation()
+    {
+        QFETCH(bool, corruptNext);
+        checked([&] {
+            QTemporaryDir directory;
+            const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
+            writeSource(source, 2 * hop + 211);
+            auto fixture = conflux::test::makeStemServiceFixture(directory.path(),
+                corruptNext ? "coalesced-reserve-corrupt" : "coalesced-reserve");
+            auto live = PreparedTrackStore(root, limits(true)).prepareLiveStem(
+                source, fixture.engine, fixture.service, nextToken());
+            const auto handle = live.observations;
+            require(bool(handle), "Coalesced lease test requires observations");
+            const bool primed = live.playback->prime(0, std::chrono::seconds(20));
+            if (!corruptNext) require(primed, "Valid pair failed to prime");
+            std::vector<Observations::Record> rows;
+            using Kind = Observations::Kind;
+            const auto findNext = [&] {
+                return std::ranges::find_if(rows, [](const auto& row) {
+                    return row.kind == Kind::ChunkValidated && row.leaseSequence == 2;
+                });
+            };
+            require(await([&] {
+                drainObservations(handle, rows);
+                return corruptNext ? live.playback->errorCode() != 0 : findNext() != rows.end();
+            }), "Second lease did not complete its validation path");
+            drainObservations(handle, rows);
+            const auto first = std::ranges::find_if(rows, [](const auto& row) {
+                return row.kind == Kind::ChunkValidated && row.leaseSequence == 1;
+            });
+            require(first != rows.end(), "First lease was never fully validated");
+            const auto reserve = conflux::audio::PreparedPlayback::liveReserveFrames;
+            const auto cutoff = corruptNext ? rows.end() : findNext();
+            std::uint64_t supplied = 0;
+            for (auto row = first + 1; row != cutoff; ++row) {
+                if (row->kind != Kind::PacketAccepted) continue;
+                require(row->outputFirst48000 == supplied, "Published reserve is not contiguous");
+                supplied += row->outputFrames48000;
+            }
+            if (corruptNext) {
+                require(findNext() == rows.end() &&
+                    handle->failureDetail().find("Live lease contains non-finite PCM") != std::string::npos,
+                    "Corrupt next lease passed validation or lost its causal error");
+                require(supplied <= reserve, "Corrupt next lease contributed output");
+            }
+            require(supplied == reserve, "Second lease validation overtook the verified reserve");
+            if (!corruptNext) {
+                const auto reference = references(directory.path(), 2 * hop + 211);
+                RenderCore core(live.playback->sourceRef(), peer());
+                selectRole(core, 0);
+                require(compareBlock(core, reference[0], 113) == 113, "Priority changed the expected PCM");
+            }
+            stop(live);
+            assertGone(fixture.marker(".started"));
+            require(rootNames(root).isEmpty(), "Coalesced lease test leaked the owned job");
+        });
+    }
+
+    void activeSeekPublishesVerifiedReserveBeforeNextLease_data()
+    {
+        QTest::addColumn<bool>("corruptNext");
+        QTest::newRow("valid-next") << false;
+        QTest::newRow("corrupt-next") << true;
+    }
+
+    void activeSeekPublishesVerifiedReserveBeforeNextLease()
+    {
+        QFETCH(bool, corruptNext);
+        checked([&] {
+            QTemporaryDir directory;
+            const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
+            constexpr std::uint64_t frames = 3 * hop + 211;
+            constexpr std::uint64_t target = 280800 + 32 * 160; // Seek's raw anchor is exactly HOP.
+            writeSource(source, frames);
+            const auto reference = references(directory.path(), frames);
+            const auto fixture = conflux::test::makeStemServiceFixture(directory.path(),
+                corruptNext ? "coalesced-seek-corrupt" : "coalesced-seek");
+            auto live = PreparedTrackStore(root, limits(true)).prepareLiveStem(
+                source, fixture.engine, fixture.service, nextToken());
+            const auto handle = live.observations;
+            require(bool(handle), "Active seek test requires observations");
+            require(live.playback->configureStemRamps(0) && live.playback->prime(0, std::chrono::seconds(20)),
+                    "Cannot prime previous live generation");
+            RenderCore core(live.playback->sourceRef(), peer());
+            selectRole(core, 0);
+            require(compareBlock(core, reference[0], 113) == 113, "Original deck did not begin playback");
+            require(core.seek(0, target) && core.sourceFrame(0) == target, "Active seek missed its exact target");
+            std::vector<Observation> rows;
+            const auto refresh = [&] { drainObservations(handle, rows); };
+            const auto findSequence = [&](std::uint64_t sequence) {
+                return std::ranges::find_if(rows, [sequence](const auto& row) {
+                    return row.kind == ObservationKind::ChunkValidated && row.leaseSequence == sequence;
+                });
+            };
+            require(await([&] {
+                refresh();
+                require(compareBlock(core, reference[0], 64) == 0, "Stale deck samples leaked before seek release");
+                return count(fixture, "command", "seek") == 1;
+            }), "Active deck's seek was not acknowledged");
+            for (unsigned block = 0; block < 4; ++block)
+                require(compareBlock(core, reference[0], 64) == 0, "Stopped transport or stale data affected the peer");
+            touch(fixture.marker(".second-generation-release"));
+            if (corruptNext) {
+                require(await([&] { refresh(); return live.playback->errorCode() != 0; }),
+                        "Corrupt seek successor was not rejected");
+                require(handle->failureDetail().find("Live lease contains non-finite PCM") != std::string::npos &&
+                    findSequence(3) == rows.end(), "Corrupt seek successor became visible or lost its causal error");
+            } else {
+                require(await([&] { refresh(); return findSequence(3) != rows.end(); }),
+                        "Valid seek successor was not validated");
+                require(await([&] { return compareBlock(core, reference[0], 113) == 113; }),
+                        "Verified seek did not return exact independent PCM at the target");
+            }
+            refresh();
+            const auto first = findSequence(2);
+            require(first != rows.end() && first->inputFirst44100 == hop && first->workerGeneration == 2,
+                    "Seek did not rebase to the expected verified lease");
+            const auto newEpoch = first->providerEpoch;
+            auto next = target;
+            const auto limit = corruptNext ? rows.end() : findSequence(3);
+            for (auto row = first + 1; row != limit; ++row) {
+                if (row->kind != ObservationKind::PacketAccepted) continue;
+                require(row->providerEpoch == newEpoch && row->workerGeneration == 2 &&
+                    row->outputFirst48000 == next, "An old or discontinuous packet crossed the seek");
+                next += row->outputFrames48000;
+            }
+            require(next-target == PreparedPlayback::liveReserveFrames,
+                    "Successor validation overtook the active seek reserve");
+            require(count(fixture, "command", "load") == 1 && count(fixture, "command", "seek") == 1,
+                    "Active seek duplicated its worker request");
+            stop(live);
+            assertGone(fixture.marker(".started"));
+            require(rootNames(root).isEmpty(), "Active seek fixture leaked its owned job");
+        });
+    }
+
     void longCorruptLeaseIsRejectedWithoutObservedRenderedPrefix()
     {
         checked([&] {

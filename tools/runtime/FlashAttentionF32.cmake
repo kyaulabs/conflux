@@ -48,7 +48,7 @@ conflux_flash_require_pin("${CMAKE_CURRENT_SOURCE_DIR}/GraphPhaseTiming.cmake"
 conflux_flash_require_pin("${CMAKE_CURRENT_SOURCE_DIR}/BlockingVulkanWait.cmake"
     "4ae34a1fee27c3fec3b5a4b9884a0c86fe7395acabf9d7c2006345e56384ddb3")
 conflux_flash_require_pin("${CMAKE_CURRENT_SOURCE_DIR}/htdemucs_segment.cpp"
-    "bfbb8e7de034d0478635753f830306b023412c637f63ec5110861b75fd7d4882")
+    "7b9535d321c5de206f9ad107e4bf9fe221e9df0f9eb6d6f2cd053e64f2d6fa17")
 conflux_flash_require_pin("${phase_pipeline}"
     "f06814211f00eab41487caacefe1c2492dfe1d2a0ddd6da1f90bdbcc566fc8f9")
 conflux_flash_require_pin("${phase_header}"

@@ -341,6 +341,40 @@ bool retainedCuePreservesMasterAcrossOrderedChanges()
                       "resumed playback diverged or accepted an already retired block");
     return passed;
 }
+bool retainedCueMixesBothGraphSlices()
+{
+    constexpr std::size_t slice = 1024;
+    constexpr std::size_t frames = 2 * slice;
+    std::vector<float> source(frames * 2);
+    for (std::size_t i = 0; i < source.size(); ++i)
+        source[i] = static_cast<float>(static_cast<int>(i % 31) - 15) / 31.F;
+    Reader reader{source};
+    RenderCore retained(reader.source());
+    RenderCore reference{std::span<const float>(source)};
+    std::vector<float> master(frames * 2), cue(frames * 2);
+    std::vector<float> expectedMaster(frames * 2), expectedCue(frames * 2);
+    const std::array command{Command{Type::CueOn, 0}};
+    if (!require(retained.configureRamps(240) && reference.configureRamps(240) &&
+                 reference.apply(command[0]),
+                 "prepare split retained CUE comparison"))
+        return false;
+    RenderCore::CueBlock captured;
+    auto first = [](auto& buffer) { return std::span(buffer).first(slice * 2); };
+    auto second = [](auto& buffer) { return std::span(buffer).subspan(slice * 2); };
+    if (!require(retained.captureBuses(first(master), first(cue), captured) &&
+                 !retained.captureBuses(second(master), second(cue), captured, slice + 1) &&
+                 retained.captureBuses(second(master), second(cue), captured, slice),
+                 "only the contiguous slice may extend the captured block"))
+        return false;
+    const auto calls = reader.calls;
+    return require(retained.remixCue(captured, command, cue) &&
+                   reference.renderBuses(expectedMaster, expectedCue) &&
+                   sameBits(master, expectedMaster) && sameBits(cue, expectedCue) &&
+                   retained.frameClock() == frames && retained.sourceFrame(0) == frames &&
+                   reader.calls == calls && reader.largestRequest <= slice,
+                   "retained CUE across the graph block changed samples or read clocks");
+}
+
 } // namespace
 
 int main()
@@ -351,6 +385,7 @@ int main()
     const bool invalid = invalidCallsAndCommandsPreserveState();
     const bool overflow = finiteOverflowAndMeterSquares();
     const bool partitions = partitionsPreserveBusesAndMeterEnergy();
-    const bool retained = retainedCuePreservesMasterAcrossOrderedChanges();
+    const bool retained = retainedCuePreservesMasterAcrossOrderedChanges() &&
+        retainedCueMixesBothGraphSlices();
     return independent && transport && source && invalid && overflow && partitions && retained ? 0 : 1;
 }

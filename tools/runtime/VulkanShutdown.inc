@@ -2,12 +2,15 @@
 
 #include <cstdio>
 
-extern "C" void ggml_vk_conflux_checkpoint_pipeline_cache() noexcept {
+extern "C" bool ggml_vk_conflux_checkpoint_pipeline_cache() noexcept {
+    bool complete = true;
     for (const auto & device : vk_instance.devices) {
-        if (device && device->device)
-            device->pipeline_cache.checkpointIfCold(static_cast<VkDevice>(device->device),
-                static_cast<const VkPhysicalDeviceProperties&>(device->properties));
+        if (device && device->device &&
+            !device->pipeline_cache.checkpoint(static_cast<VkDevice>(device->device),
+                static_cast<const VkPhysicalDeviceProperties&>(device->properties)))
+            complete = false;
     }
+    return complete;
 }
 
 extern "C" bool ggml_vk_conflux_shutdown() {

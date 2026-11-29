@@ -184,6 +184,27 @@ FLASH_RUNTIME_SHA256 = "6f4dca329ee158ad4c1abe963cd9d0940d63ba8a309afdc8b4cd1b72
 FLASH_MODEL_SHA256 = "f8c54ba35df95aafea7881eac214b58ec18a73cbcb6ff5a90f4b762631a286b6"
 
 
+def master_sink_available(objects, name):
+    """Confirm a named stereo sink in an existing PipeWire graph snapshot."""
+    nodes = []
+    channels = []
+    for item in objects:
+        props = item.get("info", {}).get("props", {})
+        if (item.get("type") == "PipeWire:Interface:Node" and props.get("media.class") == "Audio/Sink"
+                and props.get("node.name") == name):
+            nodes.append(item["id"])
+    if len(nodes) != 1:
+        return False
+    for item in objects:
+        info = item.get("info", {})
+        props = info.get("props", {})
+        if (item.get("type") == "PipeWire:Interface:Port" and info.get("direction") == "input"
+                and props.get("node.id") == nodes[0] and props.get("format.dsp") == "32 bit float mono audio"
+                and props.get("audio.channel") in ("FL", "FR") and not props.get("port.monitor")):
+            channels.append(props["audio.channel"])
+    return sorted(channels) == ["FL", "FR"]
+
+
 def live_readiness(path, label, background=False):
     if not path.is_file() or path.stat().st_size > 16384:
         raise RuntimeError("Supply a small fresh live-run readiness record")
@@ -742,6 +763,7 @@ def run_live(args):
     background = args.background
     active_controls = getattr(args, "active_controls", False)
     normal_redraw = getattr(args, "normal_redraw", False)
+    master_sink = getattr(args, "master_sink", None)
     if normal_redraw and (not active_controls or hour_workload or background or args.seconds != 120):
         raise RuntimeError("Normal redraw requires exactly 120 seconds of short visible active controls")
     binary = args.binary.resolve(strict=True)
@@ -994,6 +1016,10 @@ def run_live(args):
         result["human_before_launch"] = live_readiness(args.readiness_decision, output.name, background)
         if result["human_before_launch"]["pin"] != result["human_before_setup"]["pin"]:
             raise RuntimeError("Readiness record changed during setup")
+        if master_sink is not None:
+            objects = json.loads(read_command(["pw-dump", "-N"]))
+            if not master_sink_available(objects, master_sink):
+                raise RuntimeError("Requested PipeWire master sink has no available FL/FR pair")
         environment = os.environ.copy(); environment.update({"CONFLUX_ALLOW_HOST_SOAK": "1", "XDG_CACHE_HOME": str(cache)})
         for number in (signal.SIGINT, signal.SIGTERM):
             previous[number] = signal.signal(number, lambda signum, _frame: request_stop(f"runner signal {signum}"))
@@ -1004,6 +1030,8 @@ def run_live(args):
             native_mode += "-background"
         command = [str(binary), native_mode, str(source), str(peer), str(output), str(args.seconds), str(stop),
                    *(str(assets[name]) for name in ("python", "exporter", "worker", "service", "runtime", "model"))]
+        if master_sink is not None:
+            command.append(master_sink)
         result["command"] = command
         for name in ("stdout", "stderr"):
             captures[name] = ((output / f"native.{name}.log").open("wb"), 0, hashlib.sha256())
@@ -1063,6 +1091,18 @@ def run_live(args):
         native = result["native"]
         if native.get("functional_only") is not False or native.get("host_audio") is not True:
             raise RuntimeError("Synthetic/private result cannot qualify as host evidence")
+        if master_sink is not None:
+            route = native.get("master_route")
+            detail = native.get("error")
+            if (route is None and result["native_exit"] not in (None, 0) and native.get("passed") is False
+                    and isinstance(detail, str) and detail):
+                raise RuntimeError(detail[:1024])
+            if (not isinstance(route, dict) or route.get("node_name") != master_sink
+                    or type(route.get("checks")) is not int or route["checks"] < 3
+                    or not isinstance(route.get("left_port"), str) or not route["left_port"]
+                    or not isinstance(route.get("right_port"), str) or not route["right_port"]
+                    or route["left_port"] == route["right_port"]):
+                raise RuntimeError("Native result did not verify the requested stereo master sink")
         reported_root = native.get("source_root")
         if not isinstance(reported_root, str):
             raise RuntimeError("Native UI source root is missing")
@@ -1208,12 +1248,21 @@ def main():
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--expected-runtime-sha256", metavar="HEX",
                         help="Expected SHA-256 of the actual live runtime (default: promoted Flash runtime)")
+    parser.add_argument("--master-sink", metavar="PIPEWIRE_NODE",
+                        help="route this live run to an exact PipeWire sink node without selecting it as desktop default")
     parser.add_argument("--guard-scope", choices=("user", "system"), default="user",
                         help="observe the user thermal guard or an explicit root-run system service")
     parser.add_argument("--guard-script", type=Path, default=Path.home() / ".local/bin/thermal-guard")
     parser.add_argument("--guard-unit", type=Path, default=Path.home() / ".config/systemd/user/thermal-guard.service")
     args = parser.parse_args()
     live_mode = args.live_stems or args.live_stems_hour or args.live_stems_hour_screen
+    if args.master_sink is not None:
+        if not live_mode:
+            parser.error("--master-sink requires a live stem mode")
+        sink = args.master_sink
+        if not (0 < len(sink) <= 255 and sink.isascii()
+                and all(char.isalnum() or char in "-_." for char in sink)):
+            parser.error("--master-sink requires an exact PipeWire node name")
     if args.expected_runtime_sha256 is not None:
         if not live_mode:
             parser.error("--expected-runtime-sha256 requires a live stem mode")
