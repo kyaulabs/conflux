@@ -17,7 +17,9 @@ The parent owns cancellation, process-group cleanup and the wall/output/address-
 
 import argparse
 from bisect import bisect_left, bisect_right
+from collections import Counter
 import hashlib
+from itertools import pairwise
 import json
 import math
 import os
@@ -305,6 +307,125 @@ def decode_source_events(postprocessor, beat, downbeat, mask, first, last, gaps)
         beats.extend(float(time) + offset for time in local_beats)
         downbeats.extend(float(time) + offset for time in local_downbeats)
     return beats, downbeats
+
+
+SUBDIVISION_TICK = RATE // FPS
+FASTEST_LOCAL_PERIOD = RATE * 15 // 100
+SUBDIVISION_ANCHOR_BEATS = 13
+SUBDIVISION_WINDOW_BEATS = 8
+MAX_SUBDIVISION_WINDOWS = 16
+
+
+def fit_subdivision_clock(points):
+    indexes, frames = zip(*points)
+    centre_index, centre_frame = statistics.mean(indexes), statistics.mean(frames)
+    divisor = sum((index - centre_index) ** 2 for index in indexes)
+    period = sum((index - centre_index) * (frame - centre_frame) for index, frame in points) / divisor
+    return centre_frame - centre_index * period, period
+
+
+def subdivision_anchor(frames, downbeats, start):
+    frames = frames[start:start + SUBDIVISION_ANCHOR_BEATS]
+    if not all(FASTEST_LOCAL_PERIOD <= b - a <= 2 * FASTEST_LOCAL_PERIOD + 2 * SUBDIVISION_TICK
+               for a, b in pairwise(frames)):
+        return None
+    phase = Counter(index % 4 for index, frame in enumerate(frames) if frame in downbeats)
+    if len(phase) != 1 or max(phase.values()) < 2:
+        return None
+    bar_phase, = phase
+    points = list(enumerate(frames))
+    fitted = fit_subdivision_clock(points)
+    origin, period = fitted
+    # Account for 50 Hz quantization before treating the doubled rate as
+    # outside CONFLUX's existing 20–400 BPM local-clock range.
+    if not FASTEST_LOCAL_PERIOD <= period <= (
+            2 * FASTEST_LOCAL_PERIOD - SUBDIVISION_TICK / (SUBDIVISION_ANCHOR_BEATS - 1)):
+        return None
+    if any(abs(frame - (origin + index * period)) > SUBDIVISION_TICK for index, frame in points):
+        return None
+    return points, bar_phase, fitted
+
+
+def subdivision_slots(frames, origin, period, start):
+    grid = {}
+    for slot in range(2 * start, 2 * (start + SUBDIVISION_WINDOW_BEATS) + 1):
+        predicted = origin + slot * period / 2
+        where = bisect_left(frames, predicted)
+        choices = frames[max(0, where - 1):where + 1]
+        if choices:
+            matched = min(choices, key=lambda value: abs(value - predicted))
+            if abs(matched - predicted) <= min(2 * SUBDIVISION_TICK, period / 6):
+                grid[slot] = matched
+    return grid
+
+
+def subdivision_bar_peak(frame, logits):
+    tick = frame // SUBDIVISION_TICK
+    return max(logits[max(0, tick - 1):tick + 2])
+
+
+def fast_subdivisions_in_span(frames, downbeats, beat_logits, bar_logits):
+    for anchor_start in range(len(frames) - SUBDIVISION_ANCHOR_BEATS + 1):
+        anchored = subdivision_anchor(frames, downbeats, anchor_start)
+        if anchored is None:
+            continue
+        points, bar_phase, (origin, period) = anchored
+        rejected = set()
+        for start in range(SUBDIVISION_ANCHOR_BEATS - 1,
+                           SUBDIVISION_ANCHOR_BEATS - 1 + SUBDIVISION_WINDOW_BEATS * MAX_SUBDIVISION_WINDOWS,
+                           SUBDIVISION_WINDOW_BEATS):
+            stop = start + SUBDIVISION_WINDOW_BEATS
+            grid = subdivision_slots(frames, origin, period, start)
+            main = [(slot // 2, grid[slot]) for slot in range(2 * start, 2 * stop + 1, 2) if slot in grid]
+            if len(main) < SUBDIVISION_WINDOW_BEATS or 2 * stop not in grid:
+                break
+            bar_marks = [frame for index, frame in main if index < stop and index % 4 == bar_phase]
+            half_bars = [frame for index, frame in main if index < stop and index % 4 == (bar_phase + 2) % 4]
+            # A true doubling would place a new four-beat bar halfway through
+            # the old bar. Require clear support for the old phase and no
+            # positive downbeat peak at either of those new bar starts.
+            if (len(bar_marks) != 2 or len(half_bars) != 2
+                    or not all(subdivision_bar_peak(frame, bar_logits) > 0 for frame in bar_marks)
+                    or any(subdivision_bar_peak(frame, bar_logits) > 0 for frame in half_bars)):
+                break
+            mid = [index for index in range(2 * start + 1, 2 * stop, 2)
+                   if index in grid and index - 1 in grid and index + 1 in grid]
+            if len(mid) < SUBDIVISION_WINDOW_BEATS // 2:
+                mid = [index for index in mid
+                       if min(beat_logits[grid[index - 1] // SUBDIVISION_TICK],
+                              beat_logits[grid[index + 1] // SUBDIVISION_TICK])
+                       > beat_logits[grid[index] // SUBDIVISION_TICK] + 1.]
+            rejected.update(grid[index] for index in mid)
+            # Refresh only from confirmed primary beats. Keep the previous
+            # window to reduce drift without using any of the suspected extras.
+            points = [point for point in points if point[0] < start] + main
+            origin, period = fit_subdivision_clock(points[-(2 * SUBDIVISION_WINDOW_BEATS + 1):])
+            if not FASTEST_LOCAL_PERIOD <= period <= (
+                    2 * FASTEST_LOCAL_PERIOD - SUBDIVISION_TICK / (SUBDIVISION_ANCHOR_BEATS - 1)):
+                break
+        if rejected:
+            return rejected
+    return set()
+
+
+def remove_fast_subdivisions(beats, downbeats, beat_logits, bar_logits, ranges):
+    """Keep the established bar clock when its subdivisions exceed the local tempo range."""
+    if not downbeats or len(beats) < SUBDIVISION_ANCHOR_BEATS + SUBDIVISION_WINDOW_BEATS:
+        return beats, downbeats
+
+    frames = [round(time * RATE) for time in beats]
+    if all(right - left >= FASTEST_LOCAL_PERIOD for left, right in pairwise(frames)):
+        return beats, downbeats
+    bar_frames = {round(time * RATE) for time in downbeats}
+    rejected = set()
+    for start, stop in ranges:
+        first = bisect_left(frames, start * SUBDIVISION_TICK)
+        last = bisect_left(frames, stop * SUBDIVISION_TICK, first)
+        rejected.update(fast_subdivisions_in_span(frames[first:last], bar_frames, beat_logits, bar_logits))
+    if not rejected:
+        return beats, downbeats
+    return ([time for time, frame in zip(beats, frames, strict=True) if frame not in rejected],
+            [time for time in downbeats if round(time * RATE) not in rejected])
 
 
 def steady_tempo_period(periods, typical, measured):
@@ -726,6 +847,9 @@ def run(source_dir, model_path, frames, stream):
     seconds, down_seconds = decode_source_events(postprocessor, beat, downbeat, mask,
                                                 signal_first, signal_last, gaps)
     down_seconds = filter_repeated_pulse_downbeats(stereo, seconds, down_seconds, gaps)
+    seconds, down_seconds = remove_fast_subdivisions(
+        seconds, down_seconds, beat, downbeat,
+        supported_logit_ranges(mask, signal_first, signal_last, gaps))
     local_silence = interior_silence_cores(stereo, first, last, MIN_LOCAL_SILENCE)
     bpm, _beat_count = summarize_beats(seconds, frames, gap_starts, silent_cores=local_silence)
     return encode_result(frames, pcm_sha256, bpm, seconds, down_seconds, local_silence)

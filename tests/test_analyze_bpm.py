@@ -18,6 +18,34 @@ spec.loader.exec_module(bpm)
 
 
 class AnalyzeBpmTest(unittest.TestCase):
+    def test_doubled_subdivision_preserves_the_confirmed_original_bar_clock(self):
+        period = .275
+        initial = [round(index * period * bpm.FPS) for index in range(13)]
+        dense = [round((12 + index / 2) * period * bpm.FPS) for index in range(1, 49)]
+        ticks = initial + dense
+        original_bars = initial[::4] + dense[7::8]
+        beats = [tick / bpm.FPS for tick in ticks]
+        bars = [tick / bpm.FPS for tick in original_bars]
+        beat_logits = [-9.] * (ticks[-1] + 1)
+        downbeat_logits = beat_logits.copy()
+        for tick in ticks:
+            beat_logits[tick] = 4.
+        for tick in original_bars:
+            downbeat_logits[tick] = 4.
+        span = [(0, len(beat_logits))]
+
+        primary = [tick / bpm.FPS for tick in initial + dense[1::2]]
+        self.assertEqual(bpm.remove_fast_subdivisions(beats, bars, beat_logits, downbeat_logits, span),
+                         (primary, bars))
+
+        # A genuine doubling creates the missing half-bar downbeat evidence.
+        true_bars = initial[::4] + dense[3::4]
+        for tick in true_bars:
+            downbeat_logits[tick] = 4.
+        true_bars = [tick / bpm.FPS for tick in true_bars]
+        self.assertEqual(bpm.remove_fast_subdivisions(beats, true_bars, beat_logits, downbeat_logits, span),
+                         (beats, true_bars))
+
     def test_summary_averages_quantized_intervals_on_a_steady_track(self):
         # The 122 BPM positions alternate between 480 ms and 500 ms gaps at
         # the detector's 50 Hz resolution. The old single-gap median is 120.
