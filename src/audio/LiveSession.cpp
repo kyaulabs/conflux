@@ -844,27 +844,40 @@ public:
         ready_.store(master && activated_ && filterState_ == PW_FILTER_STATE_STREAMING, std::memory_order_release);
     }
 
+    bool hasObsoleteSourceBinding(const RenderCore::Command& command) const noexcept
+    {
+        using Type = RenderCore::Command::Type;
+        switch (command.type) {
+        case Type::ScratchBegin:
+        case Type::ScratchMove:
+        case Type::ScratchEnd:
+        case Type::ResidentHoldArm:
+        case Type::ResidentHoldEnter:
+        case Type::ResidentHoldExit:
+        case Type::ResidentHoldCancel:
+        case Type::HotCue:
+        case Type::HotCueClear:
+            return command.deck >= sourceGeneration_.size() ||
+                command.sourceGeneration != sourceGeneration_[command.deck];
+        default:
+            return false;
+        }
+    }
+
+    bool acknowledgeRetiredScratchRelease(const RenderCore::Command& command) const noexcept
+    {
+        // A paired release of an already retired source is a safe no-op.
+        return command.deck < sourceGeneration_.size() &&
+            command.type == RenderCore::Command::Type::ScratchEnd && command.scratchToken != 0;
+    }
+
     void consumeCommands() noexcept
     {
         for (std::size_t count = 0; count < TransportQueue::capacity; ++count) {
             RenderCore::Command command;
             if (!commands_.tryPop(command)) break;
-            const bool scratch = command.type == RenderCore::Command::Type::ScratchBegin ||
-                command.type == RenderCore::Command::Type::ScratchMove ||
-                command.type == RenderCore::Command::Type::ScratchEnd;
-            const bool hold = command.type == RenderCore::Command::Type::ResidentHoldArm ||
-                command.type == RenderCore::Command::Type::ResidentHoldEnter ||
-                command.type == RenderCore::Command::Type::ResidentHoldExit ||
-                command.type == RenderCore::Command::Type::ResidentHoldCancel;
-            const bool validDeck = command.deck < sourceGeneration_.size();
-            const bool hotCue = command.type == RenderCore::Command::Type::HotCue ||
-                command.type == RenderCore::Command::Type::HotCueClear;
-            const bool sourceBound = scratch || hold || hotCue;
-            const bool stale = sourceBound && validDeck && command.sourceGeneration != sourceGeneration_[command.deck];
-            // A paired release of an already retired source is a safe no-op;
-            // it must never stop a new source's gesture. Stale new motion fails.
-            const bool applied = sourceBound && !validDeck ? false : stale ?
-                command.type == RenderCore::Command::Type::ScratchEnd && command.scratchToken != 0 : renderer_.apply(command);
+            const bool applied = hasObsoleteSourceBinding(command) ?
+                acknowledgeRetiredScratchRelease(command) : renderer_.apply(command);
             applied ? ++applied_ : ++rejected_;
             lastCommandId_ = command.id;
         }
@@ -1033,15 +1046,24 @@ public:
 
         std::array<RenderCore::Command, TransportQueue::capacity> pending;
         const auto queued = std::span(pending).first(commands_.pending(pending));
-        const bool sendCue = cue && retained_.includesCue;
-        const bool remixCue = sendCue && retained_.cueRemixable && !queued.empty();
-        const auto fullCue = std::span(cueScratch_).first(frames * 2U);
-        if (remixCue && !renderer_.remixCue(retained_.cueBlock, queued, fullCue))
-            return false;
-        if (!remixCue && std::ranges::any_of(queued, [](const auto& command) {
+        const auto finalId = queued.empty() ? 0 : queued.back().id;
+        std::size_t cueCount = 0, retiredReleases = 0;
+        // Compact the snapshot only. Obsolete commands do not affect the
+        // saved samples. A current transport or mix edit needs a fresh block.
+        for (const auto& command : queued) {
+            if (hasObsoleteSourceBinding(command)) {
+                retiredReleases += acknowledgeRetiredScratchRelease(command);
+                continue;
+            }
             using Type = RenderCore::Command::Type;
-            return command.type != Type::CueOn && command.type != Type::CueOff && command.type != Type::CueGain;
-        }))
+            if (command.type != Type::CueOn && command.type != Type::CueOff && command.type != Type::CueGain)
+                return false;
+            pending[cueCount++] = command;
+        }
+        const bool sendCue = cue && retained_.includesCue;
+        const bool remixCue = sendCue && retained_.cueRemixable && cueCount != 0;
+        const auto fullCue = std::span(cueScratch_).first(frames * 2U);
+        if (remixCue && !renderer_.remixCue(retained_.cueBlock, queued.first(cueCount), fullCue))
             return false;
 
         // A source handoff can split the render into two owners. Its final
@@ -1062,8 +1084,9 @@ public:
         }
         if (remixCue) {
             commands_.consumePending(static_cast<std::uint32_t>(queued.size()));
-            applied_ += queued.size();
-            lastCommandId_ = queued.back().id;
+            applied_ += cueCount + retiredReleases;
+            rejected_ += queued.size() - cueCount - retiredReleases;
+            lastCommandId_ = finalId;
             meters_.cue = renderer_.meters().cue;
         }
         return true;
