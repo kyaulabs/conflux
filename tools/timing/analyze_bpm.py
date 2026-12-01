@@ -266,6 +266,30 @@ def supported_logit_ranges(mask, first, last, gaps):
         yield start, stop
 
 
+def nearby_downbeat_beats(beats, peaks, limit):
+    supported = set()
+    for peak in peaks:
+        after = bisect_left(beats, peak)
+        nearest = min(range(max(0, after - 1), min(len(beats), after + 1)),
+                      key=lambda index: abs(beats[index] - peak))
+        if abs(beats[nearest] - peak) <= limit + 1e-12:
+            supported.add(beats[nearest])
+    return supported
+
+
+def supported_downbeats(postprocessor, beats, proposed, logits):
+    # Using the same head as the beat input returns its peaks before snapping.
+    positive, _ = postprocessor(logits, logits)
+    supported = nearby_downbeat_beats(beats, positive, .150)
+    if any(time not in supported for time in proposed):
+        # A lower (25%) threshold can corroborate an existing nearby label.
+        # It cannot generate new downbeats or move a timestamp.
+        corroboration = logits + math.log(3)
+        weaker, _ = postprocessor(corroboration, corroboration)
+        supported.update(nearby_downbeat_beats(beats, weaker, .070))
+    return [time for time in proposed if time in supported]
+
+
 def decode_source_events(postprocessor, beat, downbeat, mask, first, last, gaps):
     beats, downbeats = [], []
     for start, stop in supported_logit_ranges(mask, first, last, gaps):
@@ -275,6 +299,8 @@ def decode_source_events(postprocessor, beat, downbeat, mask, first, last, gaps)
         local_beats, local_downbeats = postprocessor(beat[start:stop], downbeat[start:stop])
         if not len(local_beats):
             continue  # The decoder may emit downbeat peaks without a beat anchor.
+        if len(local_downbeats):
+            local_downbeats = supported_downbeats(postprocessor, local_beats, local_downbeats, downbeat[start:stop])
         offset = start / FPS
         beats.extend(float(time) + offset for time in local_beats)
         downbeats.extend(float(time) + offset for time in local_downbeats)

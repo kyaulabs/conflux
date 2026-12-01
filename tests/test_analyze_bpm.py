@@ -143,7 +143,10 @@ class AnalyzeBpmTest(unittest.TestCase):
         tick = bpm.RATE // bpm.FPS
         indices = list(range(601))
         surfaces = [(150 * tick, 300 * tick), (350 * tick, 450 * tick)]
-        responses = iter([([.5, 1.], [1.]), ([], [.2]), ([.5], [.5])])
+        responses = iter([
+            ([.5, 1.], [1.]), ([1.02], [1.02]), ([], [.2]),
+            ([.5], [.5]), ([.48], [.48]),
+        ])
         slices = []
 
         def postprocessor(beat_scores, downbeat_scores):
@@ -153,9 +156,34 @@ class AnalyzeBpmTest(unittest.TestCase):
 
         times, downbeats = bpm.decode_source_events(postprocessor, indices, indices,
             (True,) * 600 + (False,), 0, frames - 1, surfaces)
-        self.assertEqual(slices, [(0, 149), (300, 349), (450, 599)])
+        self.assertEqual(slices, [(0, 149), (0, 149), (300, 349), (450, 599), (450, 599)])
         self.assertEqual(bpm.source_beat_frames(times, frames), [24000, 48000, 456000])
         self.assertEqual(bpm.source_beat_frames(downbeats, frames), [48000, 456000])
+
+    def test_downbeat_needs_nearby_positive_or_corroborating_peak(self):
+        import numpy as np
+
+        frames = 2 * bpm.RATE
+        beat = np.zeros(100)
+        downbeat = np.full(100, -8.)
+        mask = (True,) * 100
+        arms = (
+            ("no nearby support", [.84], [.84], []),
+            ("strong nearby peak", [.24, 1.72], [.24, 1.72], [.14, 1.8]),
+            ("weaker corroboration only", [.84], [.16, .84], [.14]),
+            ("two corroborated labels", [.84], [.16, .84, 1.74], [.14, 1.8]),
+        )
+        for label, positive, weaker, expected in arms:
+            with self.subTest(case=label):
+                def postprocessor(beat_scores, downbeat_scores):
+                    if beat_scores is not downbeat_scores:
+                        return [.14, 1.8], [.14, 1.8]
+                    return (positive if beat_scores[0] == -8. else weaker), []
+
+                times, bars = bpm.decode_source_events(postprocessor, beat, downbeat, mask,
+                                                       0, frames - 1, [])
+                self.assertEqual(times, [.14, 1.8])
+                self.assertEqual(bars, expected)
 
     def test_dither_between_active_passages_leaves_quiet_music_supported(self):
         import numpy as np
