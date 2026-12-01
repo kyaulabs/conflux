@@ -323,7 +323,7 @@ public:
     {
         const auto status = cueStatus_.load(std::memory_order_acquire);
         if (status == CueRouteStatus::Pending && masterReady && cueRouteOpen() &&
-            cueBlockPublished_.load(std::memory_order_acquire))
+            cueLinksActive_.load(std::memory_order_acquire) && cueBlockPublished_.load(std::memory_order_acquire))
             return CueRouteStatus::Ready;
         return status;
     }
@@ -836,6 +836,10 @@ public:
         const bool master = linksConfirmed_ && healthy(0) && healthy(1);
         masterGate_.store(master, std::memory_order_release);
         const bool cue = master && routes_.cue && !cueFailed_ && healthy(2) && healthy(3);
+        // A paused link is still valid and can resume without reconfiguring
+        // the filter. Keep its render gate open but withhold ready status.
+        cueLinksActive_.store(cue && owned_[2].state == PW_LINK_STATE_ACTIVE &&
+            owned_[3].state == PW_LINK_STATE_ACTIVE, std::memory_order_release);
         setCueGate(cue);
         ready_.store(master && activated_ && filterState_ == PW_FILTER_STATE_STREAMING, std::memory_order_release);
     }
@@ -1441,7 +1445,7 @@ public:
         shuttingDown_=activated_=routesCreated_=linksConfirmed_=discoveryReady_=cueFailed_=false;
         discoveryRound_=0; discoverySequence_=linksSequence_=cueCleanupSequence_=-1; filterState_=PW_FILTER_STATE_UNCONNECTED;
         ready_.store(false); masterGate_.store(false); cueGate_.store(CueGate::Closed); graphValid_.store(false);
-        masterBuffersReady_.store(false); cueBlockPublished_.store(false);
+        masterBuffersReady_.store(false); cueBlockPublished_.store(false); cueLinksActive_.store(false);
         masterMissedBlock_.reset();
         cueMissedBlock_ = cueBuffersSeen_ = false;
         playbackInitialized_.store(false);
@@ -1628,7 +1632,7 @@ public:
     static_assert(std::atomic<CueGate>::is_always_lock_free);
     std::atomic<bool> ready_{false},masterGate_{false},graphValid_{false},bufferFault_{false},graphFault_{false};
     std::atomic<CueGate> cueGate_{CueGate::Closed};
-    std::atomic<bool> masterBuffersReady_{false},cueBlockPublished_{false};
+    std::atomic<bool> masterBuffersReady_{false},cueBlockPublished_{false},cueLinksActive_{false};
     std::atomic<bool> playbackInitialized_{false};
     std::atomic<CueRouteStatus> cueStatus_{CueRouteStatus::Disabled};
     std::atomic<std::uint32_t> graphRate_{0};

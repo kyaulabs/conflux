@@ -170,6 +170,13 @@ public:
     Sink& operator=(const Sink&) = delete;
     const std::string& name() const { return name_; }
     void disconnect() noexcept { stop(); }
+    void setActive(bool active)
+    {
+        pw_thread_loop_lock(loop_);
+        const int result = pw_filter_set_active(filter_, active);
+        pw_thread_loop_unlock(loop_);
+        if (result < 0) throw std::runtime_error("Cannot change private sink activation");
+    }
     void validate(bool value) { armed_.store(value, std::memory_order_release); }
     bool observingValidation() const { return observedArmed_.load(std::memory_order_acquire); }
     std::uint64_t received(std::size_t channel) const { return received_[channel].load(); }
@@ -1296,6 +1303,31 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
         detail["rebuild_settled_processed_left"] = qint64(cue.processed(0));
         detail["rebuild_settled_processed_right"] = qint64(cue.processed(1));
         checkCue();
+        const auto beforeSuspend = controller.audioState().outputFrame;
+        const auto recordedBeforeSuspend = controller.recording()["acceptedFrames"].toULongLong();
+        cue.setActive(false);
+        await([&] { return controller.audioState().outputFrame >= beforeSuspend + 4096; },
+              "Master did not advance while the private cue endpoint was suspended");
+        const auto holdFrame = controller.audioState().outputFrame;
+        const std::array heldCueFrames{cue.processed(0), cue.processed(1)};
+        await([&] { return controller.audioState().outputFrame >= holdFrame + 4096; },
+              "Master stopped during cue endpoint suspension");
+        const auto routing = controller.audioRouting();
+        require(controller.outputReady() && !routing["cueReady"].toBool() &&
+                routing["cueError"].toString().isEmpty() && stereoSinkPorts(controller, cue) == cuePorts &&
+                cue.processed(0) == heldCueFrames[0] && cue.processed(1) == heldCueFrames[1] &&
+                controller.recording()["acceptedFrames"].toULongLong() >= recordedBeforeSuspend + 4096,
+                "Suspended cue clears readiness and preserves endpoint identity, master and recording");
+        cue.setActive(true);
+        await([&] {
+            return controller.audioState().cueReady && controller.audioRouting()["cueReady"].toBool() &&
+                cue.processed(0) > heldCueFrames[0] && cue.processed(1) > heldCueFrames[1];
+        }, "Resuming the same cue endpoint did not restore readiness without routing changes");
+        require(controller.completedSessions() == sessions + 1 && controller.recording()["path"].toString() == boostPath,
+                "Cue suspension and resume retain the active session and recording");
+        settle();
+        checkCue();
+        detail["cue_suspend_resume_verified"] = true;
         detail["boost_rebuild_recording"] = finishRecording(boostPath, prefix, float(boost * .125), true);
         const auto final = controller.audioState();
         require(controller.error().isEmpty() && !final.invalidBuffers && !final.rejected &&
