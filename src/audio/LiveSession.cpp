@@ -306,22 +306,17 @@ public:
             masterGate_.load(std::memory_order_acquire) && !bufferFault_.load(std::memory_order_relaxed) &&
             !graphFault_.load(std::memory_order_relaxed);
     }
-    enum class CueGate { Closed, Open, BufferFault };
     static constexpr std::uint32_t cueActive = 1, cuePublished = 2, cueBufferFault = 4;
     static constexpr std::uint32_t cueStateMask = cueActive | cuePublished | cueBufferFault;
 
     bool cueRouteOpen() const noexcept
     {
-        return cueGate_.load(std::memory_order_acquire) == CueGate::Open &&
+        return cueGate_.load(std::memory_order_acquire) &&
             !(cueReadiness_.load(std::memory_order_acquire) & cueBufferFault);
     }
     void setCueGate(bool open) noexcept
     {
-        // A real-time buffer fault must survive a concurrent route refresh.
-        auto expected = cueGate_.load(std::memory_order_acquire);
-        if (expected != CueGate::BufferFault)
-            cueGate_.compare_exchange_strong(expected, open ? CueGate::Open : CueGate::Closed,
-                                            std::memory_order_acq_rel);
+        cueGate_.store(open, std::memory_order_release);
     }
     void setCueActivity(bool active) noexcept
     {
@@ -333,11 +328,20 @@ public:
         cueReadiness_.store(generation | (active ? cueActive : 0), std::memory_order_release);
     }
 
+    void markCueBufferFault(std::uint32_t activation) noexcept
+    {
+        // A buffer returned by a superseded callback cannot fail the new route.
+        if (!(activation & cueActive)) return;
+        auto expected = activation;
+        cueReadiness_.compare_exchange_strong(expected, activation | cueBufferFault,
+            std::memory_order_release, std::memory_order_relaxed);
+    }
+
     CueRouteStatus cueRouteStatus(bool masterReady) const noexcept
     {
         const auto status = cueStatus_.load(std::memory_order_acquire);
         if (status == CueRouteStatus::Pending && masterReady &&
-            cueGate_.load(std::memory_order_acquire) == CueGate::Open &&
+            cueGate_.load(std::memory_order_acquire) &&
             (cueReadiness_.load(std::memory_order_acquire) & cueStateMask) == (cueActive | cuePublished))
             return CueRouteStatus::Ready;
         return status;
@@ -778,7 +782,7 @@ public:
                 samePortIdentity(routes_.master->right, selected.master->right);
             if (accepted) {
                 config_ = routing;
-                cueGate_.store(CueGate::Closed, std::memory_order_release);
+                setCueGate(false);
                 setCueActivity(false);
                 cueStatus_.store(CueRouteStatus::Pending, std::memory_order_release);
                 cueError_.clear();
@@ -860,7 +864,7 @@ public:
         // The prior links are gone and the audio thread has discarded any cue
         // PCM retained for that route. Master publication never stopped.
         cueReconfiguring_ = false;
-        cueGate_.store(CueGate::Closed, std::memory_order_release);
+        setCueGate(false);
         auto selected = resolveAudioRouting(collectRouting(), RoutingConfig{routes_.master, config_.cue});
         cueStatus_.store(selected.cueStatus, std::memory_order_release);
         cueError_ = std::move(selected.cueError);
@@ -897,8 +901,7 @@ public:
                     if (link->output == outputs_[index] &&
                         (id != owned_[index].globalId || link->input != destination(index)))
                         failCue(CueRouteStatus::UnexpectedLink, "Unexpected outgoing cue link; cue muted until explicitly reselected");
-        const bool cueBufferFailed = cueGate_.load(std::memory_order_acquire) == CueGate::BufferFault ||
-            (cueReadiness_.load(std::memory_order_acquire) & cueBufferFault);
+        const bool cueBufferFailed = cueReadiness_.load(std::memory_order_acquire) & cueBufferFault;
         if (routes_.cue && cueBufferFailed && !cueFailed_)
             failCue(CueRouteStatus::LinkError, "Cue output buffer became unavailable; cue remains muted");
         auto healthy = [&](std::size_t index) {
@@ -1304,9 +1307,7 @@ public:
             const bool missedPreviousBlock = !repeated && self.cueMissedBlock_;
             if (!changingQuantum && (!onlyMissing || missedPreviousBlock) &&
                 (cueStateAtEntry & cueStateMask) == (cueActive | cuePublished)) {
-                auto expected = cueStateAtEntry;
-                self.cueReadiness_.compare_exchange_strong(expected, cueStateAtEntry | cueBufferFault,
-                    std::memory_order_release, std::memory_order_relaxed);
+                self.markCueBufferFault(cueStateAtEntry);
             }
             // A repeated callback can only replay this block's existing audio.
             if (!repeated) self.cueMissedBlock_ = true;
@@ -1483,7 +1484,7 @@ public:
             }
             if (pw_filter_queue_buffer(self.portData_[index], buffers[index]) < 0) {
                 if (index < 2) { ++self.invalidBuffers_; self.bufferFault_.store(true, std::memory_order_relaxed); }
-                else self.cueGate_.store(CueGate::BufferFault, std::memory_order_release);
+                else self.markCueBufferFault(cueStateAtEntry);
             } else if (valid[index]) {
                 queuedChunks[index] = chunk;
             }
@@ -1588,7 +1589,7 @@ public:
         cueLinksConfirmed_=cueReconfiguring_=false;
         cueRetireSequence_=cueLinksSequence_=-1;
         cueResetRequest_.store(0); cueResetApplied_.store(0);
-        ready_.store(false); masterGate_.store(false); cueGate_.store(CueGate::Closed); graphValid_.store(false);
+        ready_.store(false); masterGate_.store(false); cueGate_.store(false); graphValid_.store(false);
         masterBuffersReady_.store(false); cueReadiness_.store(0);
         masterMissedBlock_.reset();
         cueMissedBlock_ = false;
@@ -1775,9 +1776,8 @@ public:
     pw_filter_state filterState_=PW_FILTER_STATE_UNCONNECTED;
     static_assert(std::atomic<bool>::is_always_lock_free);
     static_assert(std::atomic<CueRouteStatus>::is_always_lock_free);
-    static_assert(std::atomic<CueGate>::is_always_lock_free);
     std::atomic<bool> ready_{false},masterGate_{false},graphValid_{false},bufferFault_{false},graphFault_{false};
-    std::atomic<CueGate> cueGate_{CueGate::Closed};
+    std::atomic<bool> cueGate_{false};
     std::atomic<bool> masterBuffersReady_{false};
     std::atomic<bool> playbackInitialized_{false};
     std::atomic<CueRouteStatus> cueStatus_{CueRouteStatus::Disabled};
