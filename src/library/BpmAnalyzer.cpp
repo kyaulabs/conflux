@@ -576,19 +576,20 @@ constexpr std::uint32_t maximumTempoPeriod = 144000;
 
 double steadyLocalPeriod(const std::vector<BpmBeat>& beats, std::size_t interval, double adjacent) noexcept
 {
-    constexpr std::size_t intervals = 10, before = 4;
+    constexpr std::size_t maxIntervals = 10, minIntervals = 8, before = 4;
     constexpr std::uint32_t modelTick = 48000U / 50U;
-    if (beats.size() <= intervals) return adjacent;
+    if (beats.size() <= minIntervals) return adjacent;
 
-    // Shift the usual window away from confirmed breaks while keeping the
-    // queried interval and the full ten intervals of supporting evidence.
-    const auto leftLimit = interval >= intervals - 1 ? interval - (intervals - 1) : 0;
-    const auto rightLimit = std::min(beats.size() - 1, interval + intervals);
+    // Prefer ten intervals around the query. At a source edge or break,
+    // a complete shorter run can still support the same quantization fit.
+    const auto leftLimit = interval >= maxIntervals - 1 ? interval - (maxIntervals - 1) : 0;
+    const auto rightLimit = std::min(beats.size() - 1, interval + maxIntervals);
     auto left = interval;
     auto right = interval + 1;
     while (left > leftLimit && !beats[left].unmeasuredBefore) --left;
     while (right < rightLimit && !beats[right + 1].unmeasuredBefore) ++right;
-    if (right - left < intervals) return adjacent;
+    const auto intervals = std::min(maxIntervals, right - left);
+    if (intervals < minIntervals) return adjacent;
 
     const auto preferred = interval > before ? interval - before : 0;
     const auto start = std::clamp(preferred, left, right - intervals);
@@ -613,7 +614,9 @@ double steadyLocalPeriod(const std::vector<BpmBeat>& beats, std::size_t interval
         }
         low = std::max(low, (double(longest) - modelTick) / separation);
         high = std::min(high, (double(shortest) + modelTick) / separation);
-        if (high <= low) return adjacent;
+        // Match the worker's closed bound for short clocks while keeping
+        // the established ten-interval fit's positive-width requirement.
+        if (high < low || (high == low && intervals == maxIntervals)) return adjacent;
     }
     const auto middle = (low + high) / 2.;
     return high - low <= .01 * middle ? middle : adjacent;

@@ -925,6 +925,57 @@ private slots:
         QVERIFY(!timing.at(estimate.beats.back().frame));
     }
 
+    void localTempoFitsShortMeasuredRunsWithoutMovingEitherEdge()
+    {
+        library::BpmEstimate estimate;
+        estimate.analysisFrames = 900000;
+        estimate.bpm = 143.;
+        const auto append = [&estimate](std::uint32_t origin, std::uint32_t period,
+                                       unsigned count, bool breakBefore) {
+            for (unsigned i = 0; i < count; ++i) {
+                const auto frame = ((origin + i * period + 480U) / 960U) * 960U;
+                estimate.beats.push_back({frame, i % 3 == 0, breakBefore && i == 0});
+            }
+        };
+        append(48000, 23606, 9, false);   // 122 BPM, eight measured intervals.
+        append(326400, 30000, 10, true);  // 96 BPM, nine measured intervals.
+        append(672000, 20000, 8, true);   // Seven intervals are insufficient.
+
+        const library::BpmTiming timing(estimate);
+        for (std::size_t i = 0; i + 1 < estimate.beats.size(); ++i) {
+            const auto first = estimate.beats[i].frame;
+            const auto& end = estimate.beats[i + 1];
+            const auto result = timing.at(first);
+            if (end.unmeasuredBefore) {
+                QVERIFY(!result);
+                QVERIFY(!timing.at(end.frame - 1));
+                continue;
+            }
+            QVERIFY(result);
+            QCOMPARE(result->firstFrame, first);
+            QCOMPARE(result->endFrame, end.frame);
+            if (i >= 19) {
+                QCOMPARE(result->bpm, 2880000. / double(end.frame - first));
+            } else {
+                const auto expected = i < 8 ? 122. : 96.;
+                QVERIFY2(std::abs(result->bpm - expected) < .30,
+                         qPrintable(QString("Beat %1 reported %2 BPM, expected %3")
+                             .arg(i).arg(result->bpm).arg(expected)));
+            }
+        }
+        QCOMPARE(timing.estimate().bpm, estimate.bpm);
+        QVERIFY(!timing.at(estimate.beats.back().frame));
+
+        // A four-beat tempo step prevents a single short fit on either side.
+        estimate.beats.clear();
+        for (std::uint32_t i = 0; i < 9; ++i) {
+            const auto time = 48000U + 24000U * std::min(i, 4U) + 28800U * (i - std::min(i, 4U));
+            estimate.beats.push_back({time});
+        }
+        QCOMPARE(library::localTempoAt(estimate, estimate.beats[2].frame)->bpm, 120.);
+        QCOMPARE(library::localTempoAt(estimate, estimate.beats[6].frame)->bpm, 100.);
+    }
+
     void localTempoReducesGridJitterOnlyWithSustainedSupport()
     {
         constexpr std::size_t center = 22;
