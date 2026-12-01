@@ -924,7 +924,7 @@ class StemWorker:
         source, _, (_, overlap) = self._weighted_windows.pop(start)
         self._remember_overlap_locked(start, source, overlap)
 
-    def _remember_window_locked(self, start, source, request_id, weighted):
+    def _remember_window_locked(self, start, source, request_id, weighted, *, preroll=False):
         entry = (source, request_id, weighted)
         if start == 0:
             # Cached playback resumes within this first model window. Keep
@@ -935,8 +935,10 @@ class StemWorker:
             # A nearby rewind can need a few recomputed windows before the
             # retained suffix. Retain that suffix while filling the gap;
             # otherwise every insertion evicts the next reusable window.
+            # Preroll supplies only an overlap, so count distance from the seek target.
             first_cached = min(self._weighted_windows)
-            if 0 < first_cached - start <= _SEEK_CACHE_WINDOWS * HOP:
+            replay_start = start + HOP if preroll else start
+            if 0 < first_cached - replay_start <= _SEEK_CACHE_WINDOWS * HOP:
                 self._remember_overlap_locked(start, source, weighted[1])
                 return
 
@@ -1058,7 +1060,7 @@ class StemWorker:
                         # the full slots. A repeat seek only needs this tail.
                         has_room = len(self._weighted_windows) < _SEEK_CACHE_WINDOWS
                         if start == 0 or has_room or target is None or target[0] is not source:
-                            self._remember_window_locked(start, source, request_id, weighted)
+                            self._remember_window_locked(start, source, request_id, weighted, preroll=True)
                         else:
                             self._remember_overlap_locked(start, source, overlap_tail)
                         self._retire_inference_locked(request_id)

@@ -1022,6 +1022,33 @@ class WorkerTest(unittest.TestCase):
                 self.assertTrue(chunk.get("inference_reused"), f"cached replay window {index} was recomputed")
                 self.assertEqual(chunk["request_id"], played[index]["request_id"])
 
+    def test_cold_preroll_preserves_suffix_when_rewind_target_is_in_range(self):
+        capacity = _SEEK_CACHE_WINDOWS
+        target_window = 2
+        first_cached = target_window + capacity
+        total = (first_cached + capacity - 1) * HOP + OVERLAP + 137
+        raw = self.root / "cold-preroll-suffix.f32"
+        fixture(self.root / "cold-preroll-suffix.wav", total).astype("<f4").tofile(raw)
+        reference, _ = self.worker()
+        continuous = self.collect(reference, reference.load_f32(raw))
+        worker, backend = self.worker(max_ready=1)
+        cached = self.collect(worker, worker.load_f32(raw, start_frame=first_cached * HOP + OVERLAP))
+        self.assertEqual(backend.calls, capacity)
+
+        frame = target_window * HOP + 1
+        replay = self.collect(worker, worker.seek(frame))
+
+        self.assertEqual(len(replay), len(continuous) - target_window)
+        for index, piece in enumerate(replay, target_window):
+            trim = 1 if index == target_window else 0
+            self.assertEqual(piece["frame_start"], index * HOP + trim)
+            np.testing.assert_array_equal(piece["samples"], continuous[index]["samples"][:, trim:])
+        retained = replay[-capacity:]
+        self.assertEqual([piece["request_id"] for piece in retained],
+                         [piece["request_id"] for piece in cached])
+        self.assertTrue(all(piece.get("inference_reused") for piece in retained))
+        self.assertEqual(backend.calls, 2 * capacity + 1)
+
     def test_return_seek_can_reuse_completed_window_with_all_cache_slots_full(self):
         capacity = _SEEK_CACHE_WINDOWS
         full_cache = {index * HOP for index in range(1, capacity + 1)}
