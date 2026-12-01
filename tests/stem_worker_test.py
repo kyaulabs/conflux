@@ -1072,6 +1072,32 @@ class WorkerTest(unittest.TestCase):
                           *[piece["request_id"] for piece in continuous[-(capacity - 1):]]])
         self.assertEqual(backend.calls, 2 * count - capacity)
 
+    def test_long_interior_rewind_retains_forward_windows(self):
+        capacity = _SEEK_CACHE_WINDOWS
+        target = 2
+        count = 2 * capacity + target + 2
+        raw = self.root / "interior-long-rewind.f32"
+        fixture(self.root / "interior-long-rewind.wav", count * HOP).astype("<f4").tofile(raw)
+        worker, backend = self.worker(max_ready=1)
+        continuous = self.collect(worker, worker.load_f32(raw))
+        calls = backend.calls
+        self.assertEqual(calls, count)
+
+        frame = target * HOP + 1
+        replayed = self.collect(worker, worker.seek(frame))
+
+        self.assertEqual(len(replayed), count - target)
+        for index, chunk in enumerate(replayed, start=target):
+            trim = 1 if index == target else 0
+            original = continuous[index]
+            self.assertEqual(chunk["frame_start"], original["frame_start"] + trim)
+            np.testing.assert_array_equal(chunk["samples"], original["samples"][:, trim:])
+        for chunk, original in zip(replayed[-(capacity - 1):],
+                                   continuous[-(capacity - 1):], strict=True):
+            self.assertTrue(chunk.get("inference_reused"), chunk["window_start_frame"])
+            self.assertEqual(chunk["request_id"], original["request_id"])
+        self.assertEqual(backend.calls, calls + count - target - (capacity - 1) + 1)
+
     def test_return_seek_can_reuse_completed_window_with_all_cache_slots_full(self):
         capacity = _SEEK_CACHE_WINDOWS
         full_cache = {index * HOP for index in range(1, capacity + 1)}

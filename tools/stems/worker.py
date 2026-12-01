@@ -924,8 +924,7 @@ class StemWorker:
         source, _, (_, overlap) = self._weighted_windows.pop(start)
         self._remember_overlap_locked(start, source, overlap)
 
-    def _remember_window_locked(self, start, source, request_id, weighted, *,
-                                preroll=False, replay_from_start=False):
+    def _remember_window_locked(self, start, source, request_id, weighted, *, preroll=False):
         entry = (source, request_id, weighted)
         if start == 0:
             # Cached playback resumes within this first model window. Keep
@@ -948,9 +947,9 @@ class StemWorker:
         self._weighted_windows.move_to_end(start)
         if len(self._weighted_windows) > _SEEK_CACHE_WINDOWS:
             evict = next(iter(self._weighted_windows))
-            if replay_from_start and evict > start:
-                # Keep the forward windows that replay will reach. Reuse
-                # the slot behind the replay cursor while it fills the gap.
+            if evict > start:
+                # Keep the forward windows that playback will reach. Reuse
+                # a slot behind the playback cursor while it fills the gap.
                 evict = next((frame for frame in self._weighted_windows if frame < start), evict)
             self._evict_window_locked(evict)
 
@@ -1103,8 +1102,7 @@ class StemWorker:
                 if self._closed or self._command != command:
                     raise _Superseded
                 if source.source_format == "f32le":
-                    self._remember_window_locked(start, source, request_id, weighted,
-                                                 replay_from_start=command.start == 0)
+                    self._remember_window_locked(start, source, request_id, weighted)
                     self._retire_inference_locked(request_id)
                 self._chunks.append(event)
                 self._ready_high_water = max(self._ready_high_water, len(self._chunks))
