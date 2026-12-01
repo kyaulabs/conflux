@@ -1383,11 +1383,12 @@ public:
         expired = expired || (durationValid && callbackExpired(position->clock, clock));
         bool publishedSamples = false;
         if (!expired && (!renderedPlayback || (masterValid && self.ready()))) {
-            // A recoverable buffer miss mutes the cue pair as a unit.
+            // Publish neither channel when its stereo partner is missing.
+            const bool publishMaster = queuedChunks[0] && queuedChunks[1];
             const bool publishCue = queuedChunks[2] && queuedChunks[3] &&
                 (!cue || self.cueRouteOpen());
             for (std::size_t index = 0; index < queuedChunks.size(); ++index) {
-                if (queuedChunks[index] && (index < 2 || publishCue)) {
+                if (index < 2 ? publishMaster : publishCue) {
                     queuedChunks[index]->size = frames * sizeof(float);
                     buffers[index]->size = frames;
                     publishedSamples = true;
