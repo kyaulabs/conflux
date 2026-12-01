@@ -1141,7 +1141,9 @@ class StemWorker:
                         processed = command.generation
                         self._processing_generation = processed
                     else:
-                        command = self._pending_inference.command
+                        pending = self._pending_inference
+                        command = pending.command
+                        obsolete = command.generation < self._generation
                 try:
                     if not producing:
                         self._wait_inference()
@@ -1171,6 +1173,12 @@ class StemWorker:
                 except _Superseded:
                     continue
                 except Exception as error:
+                    # A cached seek can reach EOF before unrelated work fails.
+                    # Retire that old runtime without discarding verified PCM.
+                    if not producing and obsolete:
+                        if not self._retire_obsolete_failure(pending, error):
+                            return
+                        continue
                     with self._condition:
                         if self._command == command:
                             self._source_id = None
