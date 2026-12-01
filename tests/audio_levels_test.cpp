@@ -47,7 +47,7 @@ struct Fixture {
 Fixture fixture(std::span<const float> samples)
 {
     require(!samples.empty() && samples.size() % 2 == 0, "Invalid stereo fixture");
-    std::string name = "/tmp/conflux-levels-XXXXXX";
+    auto name = (std::filesystem::temp_directory_path() / "conflux-levels-XXXXXX").string();
     Descriptor writer(mkostemp(name.data(), O_CLOEXEC));
     Descriptor reader(open(name.c_str(), O_RDONLY | O_CLOEXEC));
     require(unlink(name.c_str()) == 0, "Cannot unlink private level fixture");
@@ -158,6 +158,35 @@ void variableTempoEnergy()
     near(levels.rms, std::sqrt((pulsesA * 16 * .25 + pulsesB * 8 * .0625) / (frames * 2)),
          "Changing-tempo sections were not both measured");
     near(levels.samplePeak, .5, "Variable-tempo fixture sample peak differs");
+}
+
+void integratedLoudness()
+{
+    constexpr std::size_t rate = 48'000;
+    std::vector<float> samples(rate * 8 * 2);
+    const auto tone = [&](std::size_t first, std::size_t last, double amplitude, bool right) {
+        for (std::size_t frame = first; frame < last; ++frame) {
+            const auto value = float(amplitude * std::sin(2 * std::numbers::pi_v<double> * 997 * frame / rate));
+            samples[frame * 2] = value;
+            samples[frame * 2 + 1] = right ? -value : 0.F;
+        }
+    };
+    require(!measurePreparedLevels(fixture(samples).audio).integratedLufs, "Silence has no integrated loudness");
+    tone(0, rate * 8, .0001, true);
+    require(!measurePreparedLevels(fixture(samples).audio).integratedLufs, "Sub-gate tone is unmeasured");
+    tone(0, rate * 8, .1, true);
+    require(!measurePreparedLevels(fixture(std::span(samples).first(19'199 * 2)).audio).integratedLufs,
+            "A partial gating block must not be measured");
+    const auto both = measurePreparedLevels(fixture(samples).audio).integratedLufs;
+    require(both && std::abs(*both + 20.) < .05, "Two-channel 997 Hz reference differs");
+    tone(0, rate * 8, .1, false);
+    const auto left = measurePreparedLevels(fixture(samples).audio).integratedLufs;
+    require(left && std::abs(*both - *left - 10 * std::log10(2.)) < .00001,
+            "Stereo channel powers must add before conversion to LUFS");
+    tone(0, rate * 4, .1, true);
+    tone(rate * 4, rate * 8, .001, true);
+    const auto gated = measurePreparedLevels(fixture(samples).audio).integratedLufs;
+    require(gated && std::abs(*gated - *both) < .2, "The relative gate must exclude quiet blocks");
 }
 
 void readOnlyAndPartialReads()
@@ -293,6 +322,7 @@ int main()
         stereoArithmetic();
         fullSourceAndBlockBoundaries();
         variableTempoEnergy();
+        integratedLoudness();
         readOnlyAndPartialReads();
         failuresAndCancellation();
     } catch (const std::exception& error) {

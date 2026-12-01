@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <vector>
@@ -64,8 +65,11 @@ private:
 };
 
 struct SignalLevels {
+    static constexpr std::uint64_t loudnessBlockFrames = 19'200;
+    static constexpr double loudnessFloorLufs = -70.;
     double rms = 0;
     double samplePeak = 0;
+    std::optional<double> integratedLufs{};
     bool operator==(const SignalLevels&) const = default;
 };
 

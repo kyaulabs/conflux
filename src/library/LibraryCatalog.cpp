@@ -68,7 +68,7 @@ void validateCues(const std::vector<CuePoint>& cues, std::uint64_t frames)
 void validateLevels(const std::optional<audio::SignalLevels>& levels, std::uint64_t frames)
 {
     if (!levels) return;
-    const auto [rms, peak] = *levels;
+    const auto [rms, peak, loudness] = *levels;
     if (!std::isfinite(rms) || !std::isfinite(peak) || rms < 0 || peak < 0 || rms > peak ||
         peak > double(std::numeric_limits<float>::max()) || ((rms == 0) != (peak == 0)) ||
         double(static_cast<float>(peak)) != peak)
@@ -78,6 +78,9 @@ void validateLevels(const std::optional<audio::SignalLevels>& levels, std::uint6
     const auto minimumRms = peak / std::sqrt(double(frames) * 2);
     if (rms < minimumRms * (1 - 8 * std::numeric_limits<double>::epsilon()))
         throw std::invalid_argument("Invalid library signal levels for the frame count");
+    if (loudness && (!std::isfinite(*loudness) || *loudness < audio::SignalLevels::loudnessFloorLufs ||
+                     frames < audio::SignalLevels::loudnessBlockFrames || !peak))
+        throw std::invalid_argument("Invalid library integrated loudness");
 }
 
 bool validManualBpm(double bpm)
@@ -129,8 +132,13 @@ QByteArray encode(const std::vector<LibraryTrack>& tracks)
         QJsonArray cues;
         for (const auto& cue : track.cues)
             cues.append(QJsonObject{{"track", cue.trackNumber}, {"label", cue.label}, {"frame", double(cue.frame)}});
-        const auto levels = track.levels ? QJsonValue(QJsonObject{{"recipe", levelsRecipe},
-            {"rms", track.levels->rms}, {"sample_peak", track.levels->samplePeak}}) : QJsonValue(QJsonValue::Null);
+        QJsonValue levels(QJsonValue::Null);
+        if (track.levels) {
+            const auto& signal = *track.levels;
+            QJsonObject measured{{"recipe", levelsRecipe}, {"rms", signal.rms}, {"sample_peak", signal.samplePeak}};
+            if (signal.integratedLufs) measured.insert("integrated_lufs", *signal.integratedLufs);
+            levels = measured;
+        }
         const auto savedCue = track.savedCueFrame ? QJsonValue(double(*track.savedCueFrame)) : QJsonValue(QJsonValue::Null);
         QJsonObject row{{"source_sha256", track.sourceSha256}, {"source_path", track.sourcePath},
             {"name", track.name}, {"artifact_key", track.artifactKey}, {"frames", double(track.frames)},
@@ -139,7 +147,7 @@ QByteArray encode(const std::vector<LibraryTrack>& tracks)
             row.insert("manual_bpm", *track.manualBpm);
         rows.append(row);
     }
-    const auto bytes = QJsonDocument(QJsonObject{{"version", 5}, {"tracks", rows}}).toJson(QJsonDocument::Compact);
+    const auto bytes = QJsonDocument(QJsonObject{{"version", 6}, {"tracks", rows}}).toJson(QJsonDocument::Compact);
     if (std::size_t(bytes.size()) > LibraryCatalog::maxBytes)
         throw std::length_error("Library catalog byte budget exceeded");
     return bytes;
@@ -213,7 +221,8 @@ std::vector<LibraryTrack> LibraryCatalog::read() const
     const auto document = QJsonDocument::fromJson(bytes);
     if (!document.isObject()) throw std::runtime_error("Malformed library catalog document");
     const auto root = document.object();
-    const bool withManualBpm = root.value("version") == QJsonValue(5);
+    const bool withLoudness = root.value("version") == QJsonValue(6);
+    const bool withManualBpm = withLoudness || root.value("version") == QJsonValue(5);
     const bool withSavedCue = withManualBpm || root.value("version") == QJsonValue(4);
     const bool withLevels = withSavedCue || root.value("version") == QJsonValue(3);
     const bool withCues = withLevels || root.value("version") == QJsonValue(2);
@@ -255,10 +264,13 @@ std::vector<LibraryTrack> LibraryCatalog::read() const
         if (withLevels && !object.value("levels").isNull()) {
             if (!object.value("levels").isObject()) throw std::runtime_error("Malformed library catalog levels");
             const auto levels = object.value("levels").toObject();
-            if (levels.size() != 3 || levels.value("recipe") != QJsonValue(levelsRecipe) ||
-                !levels.value("rms").isDouble() || !levels.value("sample_peak").isDouble())
+            const bool hasLoudness = withLoudness && levels.contains("integrated_lufs");
+            if (levels.size() != 3 + int(hasLoudness) || levels.value("recipe") != QJsonValue(levelsRecipe) ||
+                !levels.value("rms").isDouble() || !levels.value("sample_peak").isDouble() ||
+                (hasLoudness && !levels.value("integrated_lufs").isDouble()))
                 throw std::runtime_error("Malformed library catalog level fields");
             track.levels = audio::SignalLevels{levels.value("rms").toDouble(), levels.value("sample_peak").toDouble()};
+            if (hasLoudness) track.levels->integratedLufs = levels.value("integrated_lufs").toDouble();
         }
         if (withSavedCue && !object.value("saved_cue_frame").isNull()) {
             const auto cue = object.value("saved_cue_frame");

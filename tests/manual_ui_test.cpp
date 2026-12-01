@@ -1948,6 +1948,8 @@ private slots:
         QTest::newRow("unknown") << true << QVariantMap{} << QString("unknown") << QString("unknown");
         QTest::newRow("known") << true << QVariantMap{{"rms", .25}, {"samplePeak", .5}}
                               << QString("-12.04 dBFS") << QString("-6.02 dBFS");
+        QTest::newRow("measured-loudness") << true << QVariantMap{{"rms", .25}, {"samplePeak", .5}, {"integratedLufs", -12.25}}
+                                          << QString("-12.04 dBFS") << QString("-6.02 dBFS · Loudness: -12.3 LUFS");
         QTest::newRow("silence") << true << QVariantMap{{"rms", 0.0}, {"samplePeak", 0.0}}
                                 << QString("−∞ dBFS (silence)") << QString("−∞ dBFS (silence)");
         QTest::newRow("float-headroom") << true << QVariantMap{{"rms", 1.25}, {"samplePeak", 2.0}}

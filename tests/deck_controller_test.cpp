@@ -1246,6 +1246,30 @@ private slots:
         verifyNoPlayback(controller);
     }
 
+    void libraryImportExposesIntegratedLoudness()
+    {
+        QTemporaryDir directory;
+        QTemporaryDir runtime;
+        QVERIFY(directory.isValid() && runtime.isValid());
+        RestoreEnvironment restore;
+        qputenv("XDG_DATA_HOME", directory.path().toUtf8());
+        qputenv("XDG_RUNTIME_DIR", runtime.path().toUtf8());
+        qputenv("PIPEWIRE_RUNTIME_DIR", runtime.path().toUtf8());
+        qputenv("PIPEWIRE_REMOTE", "conflux-controller-test-unavailable");
+        const auto path = directory.filePath("audible.wav");
+        QVERIFY(writeWave(path, 2, 48000, 48000));
+        conflux::DeckController controller;
+        QTRY_VERIFY_WITH_TIMEOUT(controller.libraryReady(), 5000);
+        controller.importTrack(QUrl::fromLocalFile(path));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
+        QVERIFY2(controller.libraryError().isEmpty(), qPrintable(controller.libraryError()));
+        QCOMPARE(controller.libraryTracks().size(), qsizetype(1));
+        const auto levels = controller.libraryTracks().front().toMap()["levels"].toMap();
+        QCOMPARE(levels.size(), 3);
+        QVERIFY(levels["integratedLufs"].toDouble() > -70. && levels["integratedLufs"].toDouble() < 0.);
+        verifyNoPlayback(controller);
+    }
+
     void libraryImportPersistsAndRevalidatesBeforeLoading()
     {
         QTemporaryDir directory;

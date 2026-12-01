@@ -142,7 +142,7 @@ private slots:
             const auto saved = readBytes(path);
             const auto json = QJsonDocument::fromJson(saved).object();
             QCOMPARE(json.size(), 2);
-            QCOMPARE(json.value("version").toInt(), 5);
+            QCOMPARE(json.value("version").toInt(), 6);
             const auto persisted = json.value("tracks").toArray();
             QCOMPARE(persisted.size(), qsizetype(1));
             auto expected = object(input);
@@ -287,7 +287,7 @@ private slots:
             }
             auto bytes = document(rows);
             if (damage == "truncated") bytes.chop(3);
-            if (damage == "version") bytes = QJsonDocument(QJsonObject{{"version", 6}, {"tracks", rows}}).toJson();
+            if (damage == "version") bytes = QJsonDocument(QJsonObject{{"version", 7}, {"tracks", rows}}).toJson();
             if (damage == "oversized") bytes = QByteArray(qsizetype(LibraryCatalog::maxBytes + 1), ' ');
             writeBytes(path, bytes);
             LibraryCatalog catalog(path);
@@ -405,7 +405,7 @@ private slots:
             const auto updated = catalog.updateCues(first.sourceSha256, first.frames, cues);
             QVERIFY(updated.front().cues == cues);
             QVERIFY(LibraryCatalog(path).read().front().cues == cues);
-            QCOMPARE(QJsonDocument::fromJson(readBytes(path)).object().value("version").toInt(), 5);
+            QCOMPARE(QJsonDocument::fromJson(readBytes(path)).object().value("version").toInt(), 6);
             const auto rows = QJsonDocument::fromJson(readBytes(path)).object().value("tracks").toArray();
             QCOMPARE(rows.at(0).toObject().value("cues").toArray()[1].toObject().value("frame").toDouble(), 640.0);
             QVERIFY(catalog.updateCues(first.sourceSha256, first.frames, {}).front().cues.empty());
@@ -435,7 +435,7 @@ private slots:
             const auto reopened = LibraryCatalog(path).read();
             QVERIFY(equalMetadata(reopened.front(), original));
             const auto document = QJsonDocument::fromJson(readBytes(path)).object();
-            QCOMPARE(document.value("version").toInt(), 5);
+            QCOMPARE(document.value("version").toInt(), 6);
             const auto levelObject = document.value("tracks").toArray().at(0).toObject().value("levels").toObject();
             QCOMPARE(levelObject, (QJsonObject{{"recipe", "prepared-stereo-f32-48000-levels-v1"},
                                               {"rms", rms}, {"sample_peak", peak}}));
@@ -449,6 +449,40 @@ private slots:
             QVERIFY(merged.front().levels == original.levels);
             QCOMPARE(merged.front().cues.front().label, QString("Intro"));
             QVERIFY(LibraryCatalog(path).read().front().levels == original.levels);
+        });
+    }
+
+    void loudnessSurvivesCatalogMigrationAndCueEditing()
+    {
+        checked([&] {
+            QTemporaryDir directory;
+            const auto path = directory.filePath("catalog.json");
+            auto original = track(directory.filePath("original.wav"));
+            original.frames = 48'000;
+            auto row = object(original);
+            row.insert("cues", QJsonArray{});
+            row.insert("saved_cue_frame", QJsonValue::Null);
+            row.insert("manual_bpm", 122.);
+            row.insert("levels", QJsonObject{{"recipe", "prepared-stereo-f32-48000-levels-v1"},
+                                             {"rms", .25}, {"sample_peak", .5}});
+            const auto legacy = QJsonDocument(QJsonObject{{"version", 5}, {"tracks", QJsonArray{row}}}).toJson();
+            writeBytes(path, legacy);
+            LibraryCatalog catalog(path);
+            const auto before = catalog.read().front();
+            QVERIFY(before.levels && !before.levels->integratedLufs);
+            QCOMPARE(readBytes(path), legacy);
+            original.levels = conflux::audio::SignalLevels{.25, .5, -12.5};
+            catalog.upsert(original);
+            const auto edited = catalog.updateCues(original.sourceSha256, original.frames, {{1, "Intro", 0}}).front();
+            QVERIFY(edited.levels == original.levels);
+            QVERIFY(edited.manualBpm && *edited.manualBpm == 122.);
+            const auto reopened = LibraryCatalog(path).read().front();
+            QVERIFY(equalMetadata(edited, reopened));
+            original.levels->integratedLufs = -70.1;
+            QVERIFY(rejects<std::invalid_argument>([&] { catalog.upsert(original); }, "loudness"));
+            original.levels->integratedLufs = -12.5;
+            original.frames = 19'199;
+            QVERIFY(rejects<std::invalid_argument>([&] { catalog.upsert(original); }, "loudness"));
         });
     }
 
@@ -499,7 +533,7 @@ private slots:
             const auto migrated = LibraryCatalog(path).read();
             QVERIFY(!migrated.front().levels);
             QCOMPARE(migrated.front().cues.front().label, QString("Updated"));
-            QCOMPARE(QJsonDocument::fromJson(readBytes(path)).object().value("version").toInt(), 5);
+            QCOMPARE(QJsonDocument::fromJson(readBytes(path)).object().value("version").toInt(), 6);
         });
     }
 
@@ -728,7 +762,7 @@ private slots:
             const auto reopened = LibraryCatalog(path).read().front();
             QVERIFY(equalMetadata(saved, reopened));
             const auto document = QJsonDocument::fromJson(readBytes(path)).object();
-            QCOMPARE(document.value("version").toInt(), 5);
+            QCOMPARE(document.value("version").toInt(), 6);
             QCOMPARE(document.value("tracks").toArray()[0].toObject().value("saved_cue_frame").toDouble(), double(frame));
             const std::vector<conflux::library::CuePoint> nextImport{{2, "Start", 20}, {9, "End", 800}};
             saved = catalog.updateCues(original.sourceSha256, original.frames, nextImport).front();
@@ -872,7 +906,7 @@ private slots:
             QVERIFY(saved.cues == legacy.cues);
             QVERIFY(saved.levels == legacy.levels);
             QVERIFY(equalMetadata(saved, LibraryCatalog(path).read().front()));
-            QCOMPARE(QJsonDocument::fromJson(readBytes(path)).object().value("version").toInt(), 5);
+            QCOMPARE(QJsonDocument::fromJson(readBytes(path)).object().value("version").toInt(), 6);
         });
     }
 

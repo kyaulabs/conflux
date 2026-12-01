@@ -663,8 +663,10 @@ void DeckController::catalogFinished()
         libraryTracks_.reserve(qsizetype(libraryEntries_.size()));
         for (const auto& track : libraryEntries_) {
             QVariantMap levels;
-            if (track.levels)
+            if (track.levels) {
                 levels = {{"rms", track.levels->rms}, {"samplePeak", track.levels->samplePeak}};
+                if (track.levels->integratedLufs) levels.insert("integratedLufs", *track.levels->integratedLufs);
+            }
             QVariantList cues;
             cues.reserve(qsizetype(track.cues.size()));
             for (const auto& cue : track.cues)

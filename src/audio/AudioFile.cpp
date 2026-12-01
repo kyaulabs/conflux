@@ -355,6 +355,84 @@ PreparedAudio& PreparedAudio::operator=(PreparedAudio&& other) noexcept
     return *this;
 }
 
+namespace {
+// ITU-R BS.1770-5 Annex 1, Tables 1 and 2, at 48 kHz. Each of the
+// prepared stereo channels has unit weight and its own filter state.
+struct LoudnessFilter {
+    double delay1 = 0, delay2 = 0;
+
+    double filter(double input, const std::array<double, 3>& b, const std::array<double, 2>& a) noexcept
+    {
+        const auto output = b[0] * input + delay1;
+        delay1 = b[1] * input - a[0] * output + delay2;
+        delay2 = b[2] * input - a[1] * output;
+        return output;
+    }
+};
+
+class StereoLoudness {
+public:
+    explicit StereoLoudness(std::uint64_t frames)
+    {
+        static_assert(RenderCore::sampleRate == 48'000 && RenderCore::channels == 2);
+        if (frames >= SignalLevels::loudnessBlockFrames)
+            gatedPowers_.reserve(1 + (frames - SignalLevels::loudnessBlockFrames) / hopFrames);
+    }
+
+    void add(double sample, std::size_t channel)
+    {
+        const auto weighted = highPass_[channel].filter(
+            shelf_[channel].filter(sample, {1.53512485958697, -2.69169618940638, 1.19839281085285},
+                                   {-1.69065929318241, 0.73248077421585}),
+            {1., -2., 1.}, {-1.99004745483398, 0.99007225036621});
+        hopSquares_[hops_ % hopSquares_.size()] += weighted * weighted;
+        if (channel != 1 || ++framesInHop_ != hopFrames) return;
+        framesInHop_ = 0;
+        if (++hops_ >= hopSquares_.size()) {
+            const double power = (hopSquares_[0] + hopSquares_[1] + hopSquares_[2] + hopSquares_[3]) /
+                SignalLevels::loudnessBlockFrames;
+            if (power > absoluteGatePower_) gatedPowers_.push_back(power);
+        }
+        hopSquares_[hops_ % hopSquares_.size()] = 0;
+        // Negligible filter residue at a hop boundary cannot reach the
+        // absolute gate. Clear it to avoid denormal arithmetic in long rests.
+        for (auto* filters : {&shelf_, &highPass_}) {
+            for (auto& state : *filters) {
+                constexpr auto floor = std::numeric_limits<float>::min();
+                if (std::abs(state.delay1) < floor && std::abs(state.delay2) < floor) state = {};
+            }
+        }
+    }
+
+    std::optional<double> integratedLufs() const noexcept
+    {
+        if (gatedPowers_.empty()) return {};
+        double sum = 0;
+        for (const auto power : gatedPowers_) sum += power;
+        // Ten LU below the absolutely gated mean is one tenth of its power.
+        const auto threshold = std::max(absoluteGatePower_, sum / gatedPowers_.size() * .1);
+        double sumAbove = 0;
+        std::size_t count = 0;
+        for (const auto power : gatedPowers_) {
+            if (power <= threshold) continue;
+            sumAbove += power;
+            ++count;
+        }
+        if (!count) return {};
+        return offsetLufs + 10 * std::log10(sumAbove / count);
+    }
+
+private:
+    static constexpr std::uint64_t hopFrames = SignalLevels::loudnessBlockFrames / 4;
+    static constexpr double offsetLufs = -.691;
+    const double absoluteGatePower_ = std::pow(10., (SignalLevels::loudnessFloorLufs - offsetLufs) / 10.);
+    std::array<LoudnessFilter, 2> shelf_{}, highPass_{};
+    std::array<double, 4> hopSquares_{};
+    std::vector<double> gatedPowers_;
+    std::uint64_t framesInHop_ = 0, hops_ = 0;
+};
+} // namespace
+
 SignalLevels measurePreparedLevels(const PreparedAudio& audio, std::stop_token stop)
 {
     checkStop(stop);
@@ -372,6 +450,7 @@ SignalLevels measurePreparedLevels(const PreparedAudio& audio, std::stop_token s
 
     std::array<float, 4096 * RenderCore::channels> block{};
     double sumSquares = 0, correction = 0, peak = 0;
+    StereoLoudness loudness(frames);
     for (std::uint64_t position = 0; position < frames;) {
         checkStop(stop);
         const auto count = std::min<std::uint64_t>(4096, frames - position);
@@ -394,6 +473,7 @@ SignalLevels measurePreparedLevels(const PreparedAudio& audio, std::stop_token s
             peak = std::max(peak, std::abs(value));
             // Compensated double accumulation preserves small contributions
             // without squaring finite float headroom in float precision.
+            loudness.add(value, sample % RenderCore::channels);
             const double term = value * value - correction;
             const double next = sumSquares + term;
             correction = (next - sumSquares) - term;
@@ -408,7 +488,8 @@ SignalLevels measurePreparedLevels(const PreparedAudio& audio, std::stop_token s
         before.st_ctim.tv_nsec != after.st_ctim.tv_nsec)
         throw std::runtime_error("Prepared PCM changed while measuring levels");
     // A final rounding bit must not produce RMS greater than the sample peak.
-    const SignalLevels result{std::min(peak, std::sqrt(sumSquares / (double(frames) * RenderCore::channels))), peak};
+    const SignalLevels result{std::min(peak, std::sqrt(sumSquares / (double(frames) * RenderCore::channels))),
+                              peak, loudness.integratedLufs()};
     checkStop(stop);
     return result;
 }

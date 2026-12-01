@@ -942,8 +942,13 @@ ApplicationWindow {
                     spacing: 8
                     Label {
                         objectName: "libraryTrackLevels"
-                        text: "Whole-track RMS: " + library.levelText(library.selectedLevels.rms)
-                              + " · Sample peak: " + library.levelText(library.selectedLevels.samplePeak)
+                        text: {
+                            const loudness = library.selectedLevels.integratedLufs
+                            const measured = typeof loudness === "number" && isFinite(loudness)
+                            return "Whole-track RMS: " + library.levelText(library.selectedLevels.rms)
+                                    + " · Sample peak: " + library.levelText(library.selectedLevels.samplePeak)
+                                    + (measured ? " · Loudness: " + loudness.toFixed(1) + " LUFS" : "")
+                        }
                         textFormat: Text.PlainText
                         wrapMode: Text.WordWrap
                         color: Brand.ConfluxTheme.text
