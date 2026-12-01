@@ -334,6 +334,37 @@ def steady_tempo_period(periods, typical, measured):
     return statistics.mean(body) if body else None
 
 
+def scaled_pulse_repetition(stereo, low, high):
+    # A constant positive gain multiplier preserves the sign of both channels.
+    # Match those frame codes before evaluating every sample at one bounded lag.
+    import numpy as np
+
+    signs = np.sign(stereo[:2 * high]).astype(np.int8)
+    pattern = (signs[:, 0] + 1 + 3 * (signs[:, 1] + 1)).tobytes()
+    lag = pattern.find(pattern[:high], low)
+    if lag < 0:
+        return False
+    frame, channel = divmod(int(np.abs(stereo[:lag]).argmax()), CHANNELS)
+    anchor = float(stereo[frame, channel])
+    if anchor == 0:
+        return False
+    ratio = float(stereo[frame + lag, channel]) / anchor
+    if ratio <= 0 or not math.isfinite(ratio):
+        return False
+
+    # Verify the complete source, including any partial cycles. A constant
+    # gain ratio accounts for a smooth dB fade. Metrical accents or changes
+    # in pulse shape cannot be explained by that ratio.
+    tolerance = 2 * np.finfo(np.float32).eps
+    block_frames = 1 << 16
+    for start in range(0, len(stereo) - lag, block_frames):
+        end = min(start + block_frames, len(stereo) - lag)
+        expected = stereo[start:end].astype(np.float64) * ratio
+        if not np.all(np.abs(stereo[start + lag:end + lag] - expected) <= tolerance * np.abs(expected)):
+            return False
+    return True
+
+
 def exact_pulse_repetition(stereo, beat_seconds):
     # Identical source audio every beat cannot identify one phase as a bar start.
     if len(beat_seconds) < 13:
@@ -370,7 +401,7 @@ def exact_pulse_repetition(stereo, beat_seconds):
     encoded = ":" + pcm.tobytes().hex(":", frame_bytes)
     match = encoded.find(encoded[:high * width], low * width)
     if match < 0:
-        return False
+        return scaled_pulse_repetition(stereo, low, high)
     lag = match // width
     # If any candidate is a true period, its first cycle defines the whole
     # source. A prefix match at least that long then also matches everywhere.

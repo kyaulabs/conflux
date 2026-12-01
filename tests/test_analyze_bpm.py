@@ -242,6 +242,30 @@ class AnalyzeBpmTest(unittest.TestCase):
                 invalid_clock = beats[:4] + beats[5:]
                 self.assertFalse(bpm.exact_pulse_repetition(source, invalid_clock))
 
+    def test_smooth_repeat_gain_cannot_explain_a_bar_accent(self):
+        import numpy as np
+
+        period, count = 23606, 24
+        pulse = np.zeros((period, 2), dtype="<f4")
+        pulse[100:1000] = [.45, -.325]
+        pulse[1000:1300] = [.125, .252]
+        beat_times = [round(index * period / 960) / bpm.FPS for index in range(count)]
+        for ratio in (.96, 1.021):
+            base = np.tile(pulse.astype(np.float64), (count, 1))
+            envelope = ratio ** (np.arange(len(base)) / period)
+            source = (base * envelope[:, None]).astype("<f4")
+            self.assertTrue(bpm.exact_pulse_repetition(source, beat_times))
+            self.assertTrue(bpm.exact_pulse_repetition(source[370:-800], beat_times[:-1]))
+
+            accented = source.copy()
+            for start in range(0, len(source), 4 * period):
+                accented[start:start + period] *= 1.6
+            self.assertFalse(bpm.exact_pulse_repetition(accented, beat_times))
+            for position in (120, 5 * period + 122, len(source) - period + 125):
+                modified = source.copy()
+                modified[position, 1] *= .995
+                self.assertFalse(bpm.exact_pulse_repetition(modified, beat_times))
+
     def test_dither_between_active_passages_leaves_quiet_music_supported(self):
         import numpy as np
 
