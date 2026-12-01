@@ -2787,7 +2787,9 @@ void DeckController::configureAudioRouting(const QString& masterLeft, const QStr
         routingSnapshot_.cueStatus == expectedCueStatus && routingSnapshot_.cueReady == bool(resolved.cue) &&
         samePair(resolved.master, routingSnapshot_.master) && samePair(resolved.cue, routingSnapshot_.cue);
     routingConfig_ = std::move(config);
-    if (unchanged || (!clips_[0] && !clips_[1])) {
+    if (unchanged || (!clips_[0] && !clips_[1]) ||
+        (session_ && ready_ && session_->reconfigureCue(routingConfig_))) {
+        if (session_) routingSnapshot_ = session_->routingSnapshot();
         error_.clear();
         notifyStateChanged();
         return;

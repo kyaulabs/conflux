@@ -100,6 +100,9 @@ public:
     // owners for explicit stop/off-thread retirement and cannot be restarted.
     bool start(std::string& error);
     bool start(std::string& error, const RoutingConfig& routing);
+    // Apply cue links on the existing filter if the ready master pair is unchanged.
+    // The control owner observes Pending until the old pair has retired.
+    bool reconfigureCue(const RoutingConfig& routing);
     // Export an inactive, unlinked filter for control-only endpoint discovery.
     // No audio is processed. Stop before starting a playback session.
     bool startDiscovery(std::string& error);
@@ -142,7 +145,7 @@ public:
     // GUI; this session becomes terminal and detached callbacks are never used.
     StoppedPlaybacks stopAndTakePlaybacks() noexcept;
     // Control owner only. Current exact endpoint identities and route status;
-    // stale selections stay muted until explicitly selected in a new session.
+    // stale selections stay muted until explicitly selected again.
     [[nodiscard]] RoutingSnapshot routingSnapshot() const;
     // No percentile scan while callbacks run. Throws if the session is active.
     [[nodiscard]] CallbackTiming::Summary stoppedTimingSummary() const;

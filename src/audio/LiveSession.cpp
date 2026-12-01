@@ -354,13 +354,12 @@ public:
         // is rolled back on the control loop, with the cue gate already closed.
         for (std::size_t index = 2; index < owned_.size(); ++index) {
             auto& link = owned_[index];
-            if (!link.proxy) continue;
-            auto* proxy = link.proxy;
-            link.proxy = nullptr;
-            spa_hook_remove(&link.infoHook);
-            spa_hook_remove(&link.proxyHook);
-            pw_proxy_destroy(reinterpret_cast<pw_proxy*>(proxy));
-            link.seen = false;
+            if (link.proxy) {
+                spa_hook_remove(&link.infoHook);
+                spa_hook_remove(&link.proxyHook);
+                pw_proxy_destroy(reinterpret_cast<pw_proxy*>(link.proxy));
+            }
+            link = OwnedLink{.self = this, .index = index};
         }
     }
 
@@ -596,11 +595,25 @@ public:
             }
             if (sequence == self.linksSequence_) {
                 self.linksConfirmed_ = true;
+                if (!self.cueReconfiguring_) self.cueLinksConfirmed_ = true;
                 self.refreshRouting();
             }
             if (sequence == self.cueCleanupSequence_) {
                 self.cueCleanupSequence_ = -1;
                 self.destroyOwnedCueLinks();
+                if (self.cueReconfiguring_) {
+                    self.cueRetireSequence_ = pw_core_sync(self.core_, PW_ID_CORE, 0);
+                    if (self.cueRetireSequence_ < 0) self.setError("Cannot retire the old cue links");
+                }
+            }
+            if (sequence == self.cueRetireSequence_) {
+                self.cueRetireSequence_ = -1;
+                self.refreshRouting();
+            }
+            if (sequence == self.cueLinksSequence_) {
+                self.cueLinksSequence_ = -1;
+                self.cueLinksConfirmed_ = true;
+                self.refreshRouting();
             }
         });
     }
@@ -739,6 +752,38 @@ public:
             throw;
         }
     }
+    bool reconfigureCue(const RoutingConfig& routing)
+    {
+        if (!loopStarted_) return false;
+        pw_thread_loop_lock(loop_);
+        try {
+            const auto selected = resolveAudioRouting(collectRouting(), RoutingConfig{routing.master, {}});
+            const bool accepted = ready() && routes_.master && selected.master &&
+                samePortIdentity(routes_.master->left, selected.master->left) &&
+                samePortIdentity(routes_.master->right, selected.master->right);
+            if (accepted) {
+                config_ = routing;
+                cueGate_.store(CueGate::Closed, std::memory_order_release);
+                cueLinksActive_.store(false, std::memory_order_release);
+                cueStatus_.store(CueRouteStatus::Pending, std::memory_order_release);
+                cueError_.clear();
+                routes_.cue.reset();
+                cueLinksConfirmed_ = cueFailed_ = false;
+                cueLinksSequence_ = -1;
+                cueReconfiguring_ = true;
+                cueResetRequest_.fetch_add(1, std::memory_order_release);
+                if (cueCleanupSequence_ < 0 && cueRetireSequence_ < 0) {
+                    cueCleanupSequence_ = pw_core_sync(core_, PW_ID_CORE, 0);
+                    if (cueCleanupSequence_ < 0) setError("Cannot start cue link cleanup");
+                }
+            }
+            pw_thread_loop_unlock(loop_);
+            return accepted;
+        } catch (...) {
+            pw_thread_loop_unlock(loop_);
+            throw;
+        }
+    }
     bool findOutputPorts()
     {
         const auto node = pw_filter_get_node_id(filter_);
@@ -792,23 +837,46 @@ public:
         }
         refreshRouting();
     }
+    void installPendingCue()
+    {
+        if (!cueReconfiguring_ || cueCleanupSequence_ >= 0 || cueRetireSequence_ >= 0 ||
+            cueResetApplied_.load(std::memory_order_acquire) != cueResetRequest_.load(std::memory_order_relaxed))
+            return;
+        // The prior links are gone and the audio thread has discarded any cue
+        // PCM retained for that route. Master publication never stopped.
+        cueReconfiguring_ = false;
+        cueGate_.store(CueGate::Closed, std::memory_order_release);
+        auto selected = resolveAudioRouting(collectRouting(), RoutingConfig{routes_.master, config_.cue});
+        cueStatus_.store(selected.cueStatus, std::memory_order_release);
+        cueError_ = std::move(selected.cueError);
+        routes_.cue = std::move(selected.cue);
+        if (!routes_.cue) return;
+        if (!createLink(2) || !createLink(3)) {
+            failCue(CueRouteStatus::LinkError, "Cannot create both owned cue links; cue remains muted");
+            return;
+        }
+        cueLinksSequence_ = pw_core_sync(core_, PW_ID_CORE, 0);
+        if (cueLinksSequence_ < 0)
+            failCue(CueRouteStatus::LinkError, "Cannot confirm the owned cue links");
+    }
     void refreshRouting()
     {
         if (shuttingDown_ || !routesCreated_ || !routes_.master || error_[0]) return;
+        installPendingCue();
         const auto check = resolveAudioRouting(collectRouting(), RoutingConfig{routes_.master, routes_.cue});
         if (!check.master) { setError("Master playback endpoint disappeared or changed; select it again"); return; }
         if (routes_.cue && !check.cue && !cueFailed_)
             failCue(CueRouteStatus::MissingEndpoint, "Cue playback endpoint disappeared or changed; select it again");
         for (std::size_t index = 0; index < owned_.size(); ++index) {
             const auto& link = owned_[index];
-            if (!link.proxy) continue;
+            if (!link.proxy || (index >= 2 && !routes_.cue)) continue;
             if (link.state < PW_LINK_STATE_INIT ||
                 (link.seen && (link.output != outputs_[index] || link.input != destination(index)))) {
                 if (index < 2) { setError("Owned master link failed or changed; select the output again"); return; }
                 if (!cueFailed_) failCue(CueRouteStatus::LinkError, "Owned cue link failed or changed; select it again");
             }
         }
-        if (linksConfirmed_ && routes_.cue && !cueFailed_)
+        if (cueLinksConfirmed_ && routes_.cue && !cueFailed_)
             for (const auto& [id, link] : links_)
                 for (std::size_t index = 2; index < 4; ++index)
                     if (link->output == outputs_[index] &&
@@ -835,7 +903,7 @@ public:
         }
         const bool master = linksConfirmed_ && healthy(0) && healthy(1);
         masterGate_.store(master, std::memory_order_release);
-        const bool cue = master && routes_.cue && !cueFailed_ && healthy(2) && healthy(3);
+        const bool cue = master && cueLinksConfirmed_ && routes_.cue && !cueFailed_ && healthy(2) && healthy(3);
         // A paused link is still valid and can resume without reconfiguring
         // the filter. Keep its render gate open but withhold ready status.
         cueLinksActive_.store(cue && owned_[2].state == PW_LINK_STATE_ACTIVE &&
@@ -1110,6 +1178,22 @@ public:
     {
         auto& self = *static_cast<Impl*>(data);
         const auto began = Clock::now();
+        const auto cueReset = self.cueResetRequest_.load(std::memory_order_acquire);
+        const bool resettingCue = cueReset != self.cueResetApplied_.load(std::memory_order_relaxed);
+        // Acknowledge only after this callback returns its buffers. Until then
+        // the control loop cannot open another cue route on these ports.
+        struct CueResetReceipt {
+            std::atomic<std::uint32_t>& applied;
+            std::uint32_t requested;
+            bool pending;
+            ~CueResetReceipt() { if (pending) applied.store(requested, std::memory_order_release); }
+        } cueResetReceipt{self.cueResetApplied_, cueReset, resettingCue};
+        if (resettingCue) {
+            self.cueMissedBlock_ = self.cueBuffersSeen_ = false;
+            if (self.lastPublication_) self.lastPublication_->hasCueSamples = false;
+            self.retained_.includesCue = self.retained_.cueRemixable = false;
+            self.cueBlockPublished_.store(false, std::memory_order_release);
+        }
         SourceHandoff::Request replacement;
         const bool replacementPending = self.handoff_.readPending(replacement);
         bool replacementCompleted = false, replacementInstalled = false;
@@ -1486,6 +1570,9 @@ public:
         config_=config; discoveryOnly_=discoveryOnly; error_.fill(0); routes_={}; cueError_.clear(); defaultSinkName_.clear();
         shuttingDown_=activated_=routesCreated_=linksConfirmed_=discoveryReady_=cueFailed_=false;
         discoveryRound_=0; discoverySequence_=linksSequence_=cueCleanupSequence_=-1; filterState_=PW_FILTER_STATE_UNCONNECTED;
+        cueLinksConfirmed_=cueReconfiguring_=false;
+        cueRetireSequence_=cueLinksSequence_=-1;
+        cueResetRequest_.store(0); cueResetApplied_.store(0);
         ready_.store(false); masterGate_.store(false); cueGate_.store(CueGate::Closed); graphValid_.store(false);
         masterBuffersReady_.store(false); cueBlockPublished_.store(false); cueLinksActive_.store(false);
         masterMissedBlock_.reset();
@@ -1668,6 +1755,8 @@ public:
     std::array<char,256> error_{};
     bool loopStarted_=false,shuttingDown_=false,activated_=false,routesCreated_=false,linksConfirmed_=false,discoveryReady_=false,cueFailed_=false,discoveryOnly_=false;
     int discoveryRound_=0,discoverySequence_=-1,linksSequence_=-1,cueCleanupSequence_=-1;
+    bool cueReconfiguring_=false,cueLinksConfirmed_=false;
+    int cueRetireSequence_=-1,cueLinksSequence_=-1;
     pw_filter_state filterState_=PW_FILTER_STATE_UNCONNECTED;
     static_assert(std::atomic<bool>::is_always_lock_free);
     static_assert(std::atomic<CueRouteStatus>::is_always_lock_free);
@@ -1677,7 +1766,8 @@ public:
     std::atomic<bool> masterBuffersReady_{false},cueBlockPublished_{false},cueLinksActive_{false};
     std::atomic<bool> playbackInitialized_{false};
     std::atomic<CueRouteStatus> cueStatus_{CueRouteStatus::Disabled};
-    std::atomic<std::uint32_t> graphRate_{0};
+    static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+    std::atomic<std::uint32_t> graphRate_{0},cueResetRequest_{0},cueResetApplied_{0};
     Clock::time_point started_{};
     std::uint64_t applied_=0,rejected_=0,lastCommandId_=0,callbacks_=0,invalidBuffers_=0,snapshotDrops_=0;
     std::uint64_t streamFramesMin_=std::numeric_limits<std::uint64_t>::max(),streamFramesMax_=0;
@@ -1692,6 +1782,7 @@ LiveSession::~LiveSession()=default;
 bool LiveSession::start(std::string& error) { return impl_->start(error,{}); }
 bool LiveSession::start(std::string& error,const RoutingConfig& routing) { return impl_->start(error,routing); }
 bool LiveSession::startDiscovery(std::string& error) { return impl_->start(error,{},true); }
+bool LiveSession::reconfigureCue(const RoutingConfig& routing) { return impl_->reconfigureCue(routing); }
 bool LiveSession::ready()const noexcept { return impl_->ready(); }
 std::string LiveSession::error() { return impl_->currentError(); }
 bool LiveSession::submit(const RenderCore::Command& command)noexcept { return impl_->submit(command); }

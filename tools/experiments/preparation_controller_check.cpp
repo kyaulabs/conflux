@@ -177,7 +177,11 @@ public:
         pw_thread_loop_unlock(loop_);
         if (result < 0) throw std::runtime_error("Cannot change private sink activation");
     }
-    void validate(bool value) { armed_.store(value, std::memory_order_release); }
+    void validate(bool value, bool channelsReversed = false)
+    {
+        if (value) channelsReversed_.store(channelsReversed, std::memory_order_relaxed);
+        armed_.store(value, std::memory_order_release);
+    }
     bool observingValidation() const { return observedArmed_.load(std::memory_order_acquire); }
     std::uint64_t received(std::size_t channel) const { return received_[channel].load(); }
     std::uint64_t processed(std::size_t channel) const { return processed_[channel].load(std::memory_order_acquire); }
@@ -231,6 +235,7 @@ private:
         const auto graphFrame = position->clock.position;
         const auto graphNsec = position->clock.nsec;
         const bool armed = self.armed_.load(std::memory_order_acquire);
+        const bool channelsReversed = self.channelsReversed_.load(std::memory_order_relaxed);
         const bool bounded = self.validationFrames_ != std::numeric_limits<std::uint64_t>::max();
         if (armed && !self.wasArmed_) {
             self.remaining_.fill(self.validationFrames_);
@@ -269,7 +274,8 @@ private:
                     // Count and report the same value read from the shared PipeWire buffer.
                     const auto sample = samples[frame];
                     zeros += sample == 0.F;
-                    const bool bad = !std::isfinite(sample) || std::abs(sample - expected[channel]) > self.tolerance_;
+                    const auto wanted = expected[channelsReversed ? 1 - channel : channel];
+                    const bool bad = !std::isfinite(sample) || std::abs(sample - wanted) > self.tolerance_;
                     wrong += bad;
                     if (bad) self.saveMismatch(graphFrame, graphNsec, channel, frame, frames, true, plane, samples, sample);
                 }
@@ -315,7 +321,7 @@ private:
     } mismatch_;
     std::atomic<bool> mismatchReady_{false};
     std::atomic<std::uint64_t> wrong_{0}, zeros_{0};
-    std::atomic<bool> armed_{false};
+    std::atomic<bool> armed_{false}, channelsReversed_{false};
     std::atomic<bool> observedArmed_{false};
     pw_thread_loop* loop_ = nullptr;
     pw_filter* filter_ = nullptr;
@@ -608,7 +614,7 @@ void runStemController(const std::filesystem::path& output, const QString& fixtu
     const auto beforeRoute = controller.audioState();
     const auto prefixFrames = controller.recording()["acceptedFrames"].toULongLong();
     sink.validate(false); // Explicit routing rebuild may omit wall time and ramp.
-    controller.configureAudioRouting(masterPorts[0], masterPorts[1], cuePorts[0], cuePorts[1]);
+    controller.configureAudioRouting(masterPorts[1], masterPorts[0], cuePorts[0], cuePorts[1]);
     wait([&] {
         return !controller.busy() && controller.outputReady() &&
             controller.audioState().sourceFrame[0] >= beforeRoute.sourceFrame[0] + 4096;
@@ -622,7 +628,7 @@ void runStemController(const std::filesystem::path& output, const QString& fixtu
             controller.recording()["acceptedFrames"].toULongLong() > prefixFrames,
             "Explicit routing rebuild retains the bank, acknowledged stem gains, peer transport and original recording writer");
     const auto wrongBefore = sink.wrong(), zerosBefore = sink.zeros(), receivedBefore = sink.received(0);
-    sink.validate(true);
+    sink.validate(true, true); // The new master route swaps physical channels.
     wait([&] { return sink.received(0) >= receivedBefore + 1024; }, "Post-rebuild bank samples did not arrive");
     require(functionalOnly || (sink.wrong() == wrongBefore && sink.zeros() == zerosBefore),
             "Restored bank reaches the private sink; sink sample gate applies outside functional-only mode");
@@ -1730,7 +1736,7 @@ void runLiveStemController(const std::filesystem::path& output, const QString& p
     const auto prefixFrames = controller.recording()["acceptedFrames"].toULongLong();
     const auto seeks = trace.count(0, "command", "seek");
     sink.validate(false); // Explicit rebuild/start ramps and omitted wall time are excluded.
-    controller.configureAudioRouting(left, right, cuePorts[0], cuePorts[1]);
+    controller.configureAudioRouting(right, left, cuePorts[0], cuePorts[1]);
     wait([&] {
         if (!controller.busy() && !controller.error().isEmpty()) throw std::runtime_error(controller.error().toStdString());
         return !controller.busy() && controller.outputReady() && controller.audioState().sourceFrame[0] >= beforeRoute.sourceFrame[0] + 4096;
@@ -1748,7 +1754,7 @@ void runLiveStemController(const std::filesystem::path& output, const QString& p
             controller.recording()["path"].toString() == recordingPath,
             "Consumed routing rebuild retains one service/runtime, at most one refill seek, and captured bass/cue/transport targets");
     const auto received = sink.received(0), wrong = sink.wrong(), zeros = sink.zeros();
-    sink.validate(true);
+    sink.validate(true, true); // The new master route swaps physical channels.
     wait([&] { return sink.received(0) >= received + 1024; }, "Rebuilt live bass samples did not arrive");
     require(functionalOnly || (sink.wrong() == wrong && sink.zeros() == zeros),
             "Rebuilt bass reaches the virtual sink with the existing normal-versus-functional sample gate");
@@ -1780,8 +1786,7 @@ void runLiveStemController(const std::filesystem::path& output, const QString& p
                 "The paused live deck has a fractional tempo position");
         const auto workerSeeks = trace.count(0, "command", "seek");
         const auto beforeSessions = controller.completedSessions();
-        controller.configureAudioRouting(left, right, keyLock ? cuePorts[0] : QString{},
-                                         keyLock ? cuePorts[1] : QString{});
+        controller.configureAudioRouting(keyLock ? right : left, keyLock ? left : right, cuePorts[0], cuePorts[1]);
         wait([&] {
             if (!controller.busy() && !controller.error().isEmpty())
                 throw std::runtime_error(controller.error().toStdString());
@@ -1859,7 +1864,7 @@ void runLostLiveOwners(const QString& parent, Check&& require, QJsonObject& obse
     require(trace.size() == 2 && trace.alive(0) && trace.alive(1) &&
             trace.count(0, "command", "load") == 1 && trace.count(1, "command", "load") == 1,
             "Two independent live services each render before the constructor-failure route rebuild");
-    controller.configureAudioRouting(left, right, cuePorts[0], cuePorts[1]);
+    controller.configureAudioRouting(right, left, cuePorts[0], cuePorts[1]);
     wait([&] { return !controller.busy() && !controller.error().isEmpty() && trace.gone(0) && trace.gone(1); },
          "Stale re-prime did not fail and retire both consumed owners", true, std::chrono::seconds(60));
     const auto lost = controller.decks();
@@ -2801,7 +2806,7 @@ void residentScenario(const QString& output, const QString& privateRoot, QJsonAr
         }, "Resident route rebuild cue pair was not discovered");
         const auto oldSession = hold()["outputSession"].toString();
         const auto beforeRebuild = controller.audioState();
-        controller.configureAudioRouting(left, right, cuePorts[0], cuePorts[1]);
+        controller.configureAudioRouting(right, left, cuePorts[0], cuePorts[1]);
         await(evidence, [&] {
             if (!controller.busy() && !controller.error().isEmpty()) throw std::runtime_error(controller.error().toStdString());
             return !controller.busy() && controller.outputReady();
@@ -3518,11 +3523,10 @@ int main(int argc, char** argv)
             return hasStereoPair(masterPorts) && hasStereoPair(cuePorts);
         }, "Private master/cue stereo sink discovery timed out");
         controller.configureAudioRouting(masterPorts[0], masterPorts[1], {}, {});
-        bool cueEnabled = false;
-        const auto changeCueRoute = [&] {
-            cueEnabled = !cueEnabled;
-            controller.configureAudioRouting(masterPorts[0], masterPorts[1],
-                cueEnabled ? cuePorts[0] : QString{}, cueEnabled ? cuePorts[1] : QString{});
+        bool reverseMaster = false;
+        const auto rebuildMasterRoute = [&] {
+            reverseMaster = !reverseMaster;
+            controller.configureAudioRouting(masterPorts[reverseMaster], masterPorts[!reverseMaster], {}, {});
         };
         require(controller.error().isEmpty(), "Exact private master pair is configured with cue disabled");
         controller.loadDeck(0, QUrl::fromLocalFile(a));
@@ -3562,6 +3566,23 @@ int main(int argc, char** argv)
         require(!controller.busy() && controller.outputReady() && controller.audioState().playing[0] &&
                     controller.completedSessions() == initialSessions,
                 "Reapplying an identical healthy route retains the playing session");
+        for (bool enabled : {true, false}) {
+            const auto before = controller.audioState();
+            controller.configureAudioRouting(masterPorts[0], masterPorts[1],
+                enabled ? cuePorts[0] : QString{}, enabled ? cuePorts[1] : QString{});
+            require(!controller.busy() && controller.outputReady() &&
+                        controller.completedSessions() == initialSessions,
+                    "A cue-only change leaves the master session ready");
+            wait([&] {
+                const auto state = controller.audioState();
+                const auto routing = controller.audioRouting();
+                return state.playing[0] && state.outputFrame >= before.outputFrame + 1024 &&
+                    routing["cueReady"].toBool() == enabled;
+            }, "Prefader route did not change while output advanced");
+            require(controller.completedSessions() == initialSessions &&
+                        controller.audioState().sourceGeneration[0] == before.sourceGeneration[0],
+                    "A cue-only change preserves the current playback source");
+        }
         require(QThreadPool::globalInstance()->waitForDone(8000),
                 "Drain earlier workers before ordering recording and output installation");
         for (const bool stopWhileInstalling : {false, true}) {
@@ -3574,7 +3595,7 @@ int main(int argc, char** argv)
                 // The WAV open completes first. Block the next global pool
                 // job (installation), then deliver the open acknowledgment.
                 RetirementGate installerGate;
-                changeCueRoute();
+                rebuildMasterRoute();
                 QCoreApplication::sendPostedEvents(nullptr, QEvent::FutureCallOut);
                 const auto starting = controller.recording();
                 require(controller.busy() && !controller.outputReady() && QFile::exists(path) &&
@@ -3625,7 +3646,7 @@ int main(int argc, char** argv)
                         before.sourcePosition[0] != double(before.sourceFrame[0]),
                     "The paused prepared deck has a fractional tempo position and no loop");
             const auto beforeSessions = controller.completedSessions();
-            changeCueRoute();
+            rebuildMasterRoute();
             wait([&] { return !controller.busy() && controller.outputReady(); },
                  "Prepared tempo route did not rebuild");
             const auto after = controller.audioState();
