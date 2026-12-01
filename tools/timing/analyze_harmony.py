@@ -100,6 +100,55 @@ def single_pitch_evidence(blocks, frequencies):
                for _, spectrum in unresolved)
 
 
+def detuned_unison(samples):
+    """Distinguish a split oscillator peak from separate notes."""
+    import numpy as np
+
+    if len(samples) != WINDOW:
+        return False
+    # The full window resolves close voices that appear as one peak in the
+    # shorter chroma transforms. Use the same upper bound and include bass
+    # fundamentals below the chroma band's 55 Hz floor.
+    signal = samples.astype(np.float64)
+    signal -= signal.mean(axis=0)
+    bins = np.fft.rfftfreq(WINDOW, 1 / RATE)
+    band = (bins >= 25) & (bins <= 3520)
+    power = (np.abs(np.fft.rfft(signal * np.hanning(WINDOW)[:, None], axis=0)) ** 2).sum(axis=1)[band]
+    peaks = np.flatnonzero((power[1:-1] > power[:-2]) & (power[1:-1] >= power[2:])) + 1
+    if not len(peaks):
+        return False
+    weight = power[peaks]
+    prominent = weight >= .0025 * weight.sum()
+    if not prominent.any():
+        return False
+    left, middle, right = np.log(np.maximum(power[peaks[:, None] + [-1, 0, 1]], 1e-300)).T
+    curvature = left - 2 * middle + right
+    offset = np.divide(.5 * (left - right), curvature,
+                       out=np.zeros_like(curvature), where=curvature < 0)
+    center = bins[band][peaks] + RATE / WINDOW * offset
+    first = center[prominent][0]
+    order = np.maximum(1, np.rint(center / first)).astype(int)
+    midi = np.rint(69 + 12 * np.log2(first / 440))
+    nominal = 440 * np.exp2((midi - 69) / 12)
+    # Require two distinct tunings within a single note. Each must recur
+    # across at least three of the first five observed harmonic orders.
+    recurring = []
+    for pitch in sorted((center / order)[prominent & (order <= 4)]):
+        if abs(1200 * np.log2(pitch / nominal)) > 36:
+            continue
+        expected = order * pitch
+        coincident = np.abs(center - expected) <= np.maximum(.23, expected * .00115)
+        if len(set(order[prominent & coincident & (order <= 5)])) < 3:
+            continue
+        if all(abs(1200 * np.log2(pitch / other)) >= 4 for other in recurring):
+            recurring.append(pitch)
+    if len(recurring) < 2:
+        return False
+    expected = order[:, None] * np.array(recurring)
+    supported = (np.abs(center[:, None] - expected) <= np.maximum(.32, expected * .00175)).any(axis=1)
+    return bool(weight[supported].sum() >= .98 * weight.sum())
+
+
 def window_result(raw,first,end):
     import numpy as np
     samples=np.frombuffer(raw,dtype='<f4').reshape(-1,CHANNELS)
@@ -163,7 +212,7 @@ def window_result(raw,first,end):
     if int(np.count_nonzero(chroma>=chroma.max()*.1))<3:
         result.update(status='Ambiguous',reason='insufficient-key-context')
     elif candidates[0]['correlation']>=.6 and candidates[0]['correlation']-candidates[1]['correlation']>=.1:
-        if single_pitch_evidence(active,band_frequencies):
+        if single_pitch_evidence(active,band_frequencies) or detuned_unison(samples):
             result.update(status='Ambiguous',reason='single-pitch-evidence')
         else:
             result.update(status='Estimated',reason='profile-match')
