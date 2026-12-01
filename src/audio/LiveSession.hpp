@@ -8,6 +8,7 @@
 #include "audio/SourceHandoff.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -105,6 +106,8 @@ public:
     [[nodiscard]] bool ready() const noexcept;
     [[nodiscard]] std::string error();
     bool submit(const RenderCore::Command& command) noexcept;
+    // At 48 kHz with 256-frame callbacks this holds about 341 ms of state.
+    static constexpr std::size_t stateQueueCapacity = 64;
     bool pollState(State& state) noexcept;
     struct SourceReplacementResult {
         SourceHandoff::Completion completion;

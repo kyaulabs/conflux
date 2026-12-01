@@ -2108,7 +2108,7 @@ void DeckController::poll()
     audio::LiveSession::State snapshot;
     // The queue is bounded; GUI delay can drop intermediate snapshots. Drain at
     // most its capacity, keeping the newest complete published state.
-    for (std::size_t index = 0; index < 32 && session_->pollState(snapshot); ++index) {
+    for (std::size_t index = 0; index < audio::LiveSession::stateQueueCapacity && session_->pollState(snapshot); ++index) {
         if (continuation_ && continuation_->published &&
             snapshot.sourceGeneration[continuation_->deck] == continuation_->generation)
             continuation_->snapshot = snapshot;

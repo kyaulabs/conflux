@@ -124,7 +124,7 @@ public:
 private:
     static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
     static_assert(std::is_trivially_copyable_v<LiveSession::State>);
-    std::array<LiveSession::State, 32> states_{};
+    std::array<LiveSession::State, LiveSession::stateQueueCapacity> states_{};
     std::atomic<std::uint32_t> written_{0}, read_{0};
 };
 } // namespace

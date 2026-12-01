@@ -360,8 +360,8 @@ int main(int argc, char** argv)
                 "Physical peer CUE release after replacement returns to its preserved cue");
         command([&] { controller.setPlaying(1, true); });
         // Deliberately stall GUI snapshot consumption for longer than the
-        // 32-slot queue covers. Audio must continue and later controls recover.
-        QTest::qSleep(400);
+        // state queue covers. Audio must continue and later controls recover.
+        QTest::qSleep(800);
         wait([&] { return controller.audioState().snapshotDrops > 0; });
         command([&] { controller.setDeckGain(1, 0.5); });
         require(controller.audioState().deckGain[1] == 0.5F,
