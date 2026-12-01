@@ -185,6 +185,24 @@ class AnalyzeBpmTest(unittest.TestCase):
                 self.assertEqual(times, [.14, 1.8])
                 self.assertEqual(bars, expected)
 
+    def test_exact_pulse_repetition_requires_matching_audio_through_both_edges(self):
+        import numpy as np
+
+        for period in (23606, 24000):
+            with self.subTest(period=period):
+                cycle = np.random.default_rng(905).uniform(-.2, .2, size=(period, 2)).astype("<f4")
+                source = np.tile(cycle, (16, 1))
+                tick = bpm.RATE // bpm.FPS
+                beats = [round(index * period / tick) * tick / bpm.RATE for index in range(16)]
+                self.assertTrue(bpm.exact_pulse_repetition(source, beats))
+                self.assertTrue(bpm.exact_pulse_repetition(source[100:len(source)-100], beats[:-1]))
+                for index in (15, len(source)//2, len(source)-15):
+                    altered = source.copy()
+                    altered[index,1] += .001
+                    self.assertFalse(bpm.exact_pulse_repetition(altered, beats))
+                invalid_clock = beats[:4] + beats[5:]
+                self.assertFalse(bpm.exact_pulse_repetition(source, invalid_clock))
+
     def test_dither_between_active_passages_leaves_quiet_music_supported(self):
         import numpy as np
 

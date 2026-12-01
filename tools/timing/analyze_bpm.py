@@ -334,6 +334,46 @@ def steady_tempo_period(periods, typical, measured):
     return statistics.mean(body) if body else None
 
 
+def exact_pulse_repetition(stereo, beat_seconds):
+    # Identical source audio every beat cannot identify one phase as a bar start.
+    if len(beat_seconds) < 13:
+        return False
+
+    import numpy as np
+
+    beats = source_beat_frames(beat_seconds, len(stereo))
+    periods = [right - left for left, right in zip(beats, beats[1:])]
+    period = round(statistics.median(periods))
+    tick = RATE // FPS
+    if not 7200 <= period <= 144000 or any(abs(length - period) > tick for length in periods):
+        return False
+
+    first = stereo[:period]
+    peak = np.abs(first)
+    anchor = int(peak.argmax()) // CHANNELS
+    if not peak[anchor].any():
+        return False
+
+    # The source period can fall between the model's 20 ms ticks. Check
+    # candidate lags carrying the same active sample at the same two channels.
+    low = period - tick
+    high = period + tick
+    matches = np.all(stereo[anchor + low:anchor + high + 1] == stereo[anchor], axis=1)
+    lags = sorted((low + int(i) for i in np.flatnonzero(matches)), key=lambda lag: abs(period - lag))
+    prefix = 2 * period
+    for lag in lags[:4]:
+        if not np.array_equal(stereo[:prefix], stereo[lag:lag + prefix]):
+            continue
+        # Validate a single full-track comparison, in bounded blocks. Checking
+        # both edges prevents an otherwise repeated click with a pickup accent
+        # or last-pulse variation from being mistaken for an unaccented source.
+        block_frames = 1 << 16
+        return all(np.array_equal(stereo[start:end], stereo[start + lag:end + lag])
+                   for start in range(prefix, len(stereo) - lag, block_frames)
+                   for end in (min(start + block_frames, len(stereo) - lag),))
+    return False
+
+
 def summarize_beats(seconds, frames, gap_starts=(), *, silent_cores=()):
     beat_frames = source_beat_frames(seconds, frames)
     unmeasured = unmeasured_intervals(beat_frames, silent_cores)
@@ -579,6 +619,8 @@ def run(source_dir, model_path, frames, stream):
     signal_last = last - dither_edge_length(span[::-1])
     seconds, down_seconds = decode_source_events(postprocessor, beat, downbeat, mask,
                                                 signal_first, signal_last, gaps)
+    if down_seconds and exact_pulse_repetition(stereo, seconds):
+        down_seconds = []
     local_silence = interior_silence_cores(stereo, first, last, MIN_LOCAL_SILENCE)
     bpm, _beat_count = summarize_beats(seconds, frames, gap_starts, silent_cores=local_silence)
     return encode_result(frames, pcm_sha256, bpm, seconds, down_seconds, local_silence)
