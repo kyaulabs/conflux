@@ -1048,20 +1048,34 @@ public:
         const auto queued = std::span(pending).first(commands_.pending(pending));
         const auto finalId = queued.empty() ? 0 : queued.back().id;
         std::size_t cueCount = 0, retiredReleases = 0;
+        bool deferMix = false;
         // Compact the snapshot only. Obsolete commands do not affect the
-        // saved samples. A current transport or mix edit needs a fresh block.
+        // saved samples. Transport edits need a fresh block. Keep mix
+        // changes queued for the first render following the saved block.
         for (const auto& command : queued) {
             if (hasObsoleteSourceBinding(command)) {
                 retiredReleases += acknowledgeRetiredScratchRelease(command);
                 continue;
             }
             using Type = RenderCore::Command::Type;
-            if (command.type != Type::CueOn && command.type != Type::CueOff && command.type != Type::CueGain)
+            switch (command.type) {
+            case Type::CueOn:
+            case Type::CueOff:
+            case Type::CueGain:
+                pending[cueCount++] = command;
+                break;
+            case Type::DeckGain:
+            case Type::MasterGain:
+            case Type::Crossfader:
+            case Type::EqGain:
+                deferMix = true;
+                break;
+            default:
                 return false;
-            pending[cueCount++] = command;
+            }
         }
         const bool sendCue = cue && retained_.includesCue;
-        const bool remixCue = sendCue && retained_.cueRemixable && cueCount != 0;
+        const bool remixCue = sendCue && retained_.cueRemixable && !deferMix && cueCount != 0;
         const auto fullCue = std::span(cueScratch_).first(frames * 2U);
         if (remixCue && !renderer_.remixCue(retained_.cueBlock, queued.first(cueCount), fullCue))
             return false;
