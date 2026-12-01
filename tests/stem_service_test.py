@@ -789,6 +789,7 @@ class ServiceTest(unittest.TestCase):
                 samples = data.reshape(len(STEMS), end - start, CHANNELS)
                 expected = np.broadcast_to(harness.audio[start:end], samples.shape)
                 np.testing.assert_allclose(samples, expected, atol=5e-7, rtol=0)
+                return samples
 
             verify_samples(prefix, offset, 2 * HOP)
             # Keep the prefix lease outstanding across runtime replacement.
@@ -808,6 +809,24 @@ class ServiceTest(unittest.TestCase):
                 verify_samples(chunk, start, end)
                 harness.event("accepted", identifier=harness.ack(chunk))
             self.assertEqual(harness.event("complete")["generation"], generation)
+
+            # Rewind into the overlap after the replacement is active. The
+            # original opening tail and the first cached window are still
+            # valid. Compare the already leased suffix by its exact bytes.
+            anchor = HOP + OVERLAP // 2
+            rewind = harness.event("accepted", identifier=harness.send("seek", frame=anchor))
+            self.assertEqual(harness.event("source")["generation"], rewind["generation"])
+            for start, end, request in ((anchor, 2 * HOP, 2), (2 * HOP, 3 * HOP, 4), (3 * HOP, frames, 5)):
+                chunk = harness.event("chunk")
+                self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["request_id"]),
+                                 (rewind["generation"], start, request))
+                self.assertTrue(chunk["inference_reused"])
+                samples = verify_samples(chunk, start, end)
+                if start == anchor:
+                    suffix = samples[:, offset - anchor:].tobytes()
+                    self.assertEqual(hashlib.sha256(suffix).hexdigest(), prefix["sha256"])
+                harness.event("accepted", identifier=harness.ack(chunk))
+            self.assertEqual(harness.event("complete")["generation"], rewind["generation"])
             self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
             self.assertTrue(replacement.closed)
             self.assertFalse(any(item["event"] in ("source", "error") for item in harness.remaining()))

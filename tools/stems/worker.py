@@ -434,7 +434,8 @@ class StemWorker:
     """
 
     def __init__(self, runtime, model, backend="vulkan", threads=4, max_ready=2,
-                 request_timeout=30, *, _backend_factory=NativeRuntime, _model_pin=None, _prepared_source=None):
+                 request_timeout=30, *, _backend_factory=NativeRuntime, _model_pin=None,
+                 _runtime_pin=None, _prepared_source=None):
         if (backend not in ("cpu", "vulkan") or isinstance(threads, bool)
                 or not isinstance(threads, int) or threads < 1 or threads > 64
                 or isinstance(max_ready, bool) or not isinstance(max_ready, int)
@@ -444,7 +445,10 @@ class StemWorker:
         self.model = Path(model).absolute()
         if _model_pin is not None and _model_pin.path != self.model:
             raise ValueError("verified stem model pin must match the runtime model path")
+        if _runtime_pin is not None and (_runtime_pin.path != self.runtime or _model_pin is None):
+            raise ValueError("verified stem runtime pin requires the exact runtime and a model pin")
         self._model_pin = _model_pin
+        self._runtime_pin = _runtime_pin
         self.backend = backend
         self.threads = threads
         self.max_ready = max_ready
@@ -640,7 +644,9 @@ class StemWorker:
     def _ensure_runtime(self, command):
         if self._native is not None:
             return
-        model_pin = self._model_pin
+        model_pin, runtime_pin = self._model_pin, self._runtime_pin
+        if runtime_pin is not None and not runtime_pin.matches_signature():
+            raise RuntimeError("stem runtime changed after verified pinning")
         signature = _signature(self.model)
         if model_pin is not None:
             # The service/exporter has hashed this descriptor and owns it
@@ -670,6 +676,8 @@ class StemWorker:
             self._native = native
             self._native_shutdown = None
         ready = native.start()
+        if runtime_pin is not None and not runtime_pin.matches_signature():
+            raise RuntimeError("stem runtime changed during startup")
         if (_signature(self.model) != signature
                 or (model_pin is not None and not model_pin.matches_signature())):
             raise RuntimeError("stem model changed during runtime loading")
@@ -678,15 +686,16 @@ class StemWorker:
             self._backend_pid = ready.get("pid")
         self._emit("runtime_ready", self._generation, model_id=self._model_id, runtime=ready)
 
-    def _drop_runtime(self):
+    def _drop_runtime(self, *, keep_completed=False):
         # The inference owner may still be consuming a reply after supersession.
         # Close the native transport only after that exchange is finished.
         with suppress(Exception):
             self._wait_inference()
         with self._condition:
-            self._opening_weighted_window = None
-            self._weighted_windows.clear()
-            self._weighted_overlaps.clear()
+            if not keep_completed:
+                self._opening_weighted_window = None
+                self._weighted_windows.clear()
+                self._weighted_overlaps.clear()
             self._retained_target = None
             native = self._native
         if native is not None:
@@ -821,7 +830,10 @@ class StemWorker:
     def _retire_obsolete_failure(self, pending, error):
         previous = pending.command
         self._emit("error", previous.generation, message=str(error), source_path=str(previous.path))
-        return self._drop_runtime()
+        # A verified model and executable can restart without losing
+        # completed PCM. The service validates the replacement contract
+        # before forwarding post-restart chunks.
+        return self._drop_runtime(keep_completed=self._runtime_pin is not None)
 
     def _inference_for_window(self, command, source, start, preroll):
         retained = self._retained_target

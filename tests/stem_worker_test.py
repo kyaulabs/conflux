@@ -228,9 +228,9 @@ class WorkerTest(unittest.TestCase):
             worker.close(timeout=0.05)
         self.directory.cleanup()
 
-    def worker(self, fake=None, **kwargs):
+    def worker(self, fake=None, *, runtime="fake-runtime", **kwargs):
         fake = fake or FakeRuntime()
-        worker = StemWorker("fake-runtime", self.model,
+        worker = StemWorker(runtime, self.model,
                             _backend_factory=lambda *_: fake, **kwargs)
         self.workers.append(worker)
         return worker, fake
@@ -288,6 +288,31 @@ class WorkerTest(unittest.TestCase):
                 generation = worker.load(self.path)
                 failure = self.event(worker, "error", generation)
                 self.assertIn("model changed during runtime loading", failure["message"])
+            finally:
+                worker.close()
+            self.assertEqual(backend.starts, 1)
+            self.assertTrue(backend.closed)
+
+    def test_pinned_executable_change_during_start_rejects_backend(self):
+        runtime = self.root / "runtime"
+        runtime.write_bytes(b"verified executable for the native owner")
+        with ExitStack() as stack:
+            deadline = time.monotonic() + 3
+            model_pin = _PinnedFile(self.model, 1024, stack, None, deadline)
+            runtime_pin = _PinnedFile(runtime, 1024, stack, None, deadline)
+
+            class ChangingRuntime(FakeRuntime):
+                def start(backend):
+                    runtime.write_bytes(b"executable changed during startup")
+                    return super().start()
+
+            worker, backend = self.worker(ChangingRuntime(), runtime=runtime,
+                                          _model_pin=model_pin, _runtime_pin=runtime_pin)
+            try:
+                generation = worker.load(self.path)
+                failure = self.event(worker, "error", generation)
+                self.assertIn("runtime changed during startup", failure["message"])
+                self.assertEqual(worker.statistics()["ready_count"], 0)
             finally:
                 worker.close()
             self.assertEqual(backend.starts, 1)
