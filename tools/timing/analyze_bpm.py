@@ -412,6 +412,37 @@ def exact_pulse_repetition(stereo, beat_seconds):
                for end in (min(start + block_frames, len(stereo) - lag),))
 
 
+def filter_repeated_pulse_downbeats(stereo, beats, downbeats, gaps):
+    """Withhold bar labels only on a verified, identical-pulse passage."""
+    if not downbeats or len(beats) < 13:
+        return downbeats
+    if exact_pulse_repetition(stereo, beats):
+        return []
+    beat_frames = source_beat_frames(beats, len(stereo))
+    rejected = set()
+    start = 0
+    for stop, next_start in (*gaps, (len(stereo), len(stereo))):
+        first = bisect_left(beat_frames, start)
+        last = bisect_left(beat_frames, stop, lo=first)
+        passage = stereo[start:stop]
+        start = next_start
+        if last - first < 13:
+            continue
+        lead = first_nonzero_frame(passage)
+        if lead is None:
+            continue
+        end = len(passage) - first_nonzero_frame(passage[::-1])
+        if not gaps and lead == 0 and end == len(passage):
+            continue  # This is the same full-file check already run above.
+        origin = stop - len(passage) + lead
+        first_audible = bisect_left(beat_frames, origin, first, last)
+        after_audible = bisect_left(beat_frames, stop - len(passage) + end, first_audible, last)
+        relative = [(frame - origin) / RATE for frame in beat_frames[first_audible:after_audible]]
+        if exact_pulse_repetition(passage[lead:end], relative):
+            rejected.update(beats[first:last])
+    return [time for time in downbeats if time not in rejected]
+
+
 def short_steady_period(beat_frames):
     # The rounded endpoints of a valid constant clock differ from their
     # underlying separation by at most one model tick. Intersect the period
@@ -694,8 +725,7 @@ def run(source_dir, model_path, frames, stream):
     signal_last = last - dither_edge_length(span[::-1])
     seconds, down_seconds = decode_source_events(postprocessor, beat, downbeat, mask,
                                                 signal_first, signal_last, gaps)
-    if down_seconds and exact_pulse_repetition(stereo, seconds):
-        down_seconds = []
+    down_seconds = filter_repeated_pulse_downbeats(stereo, seconds, down_seconds, gaps)
     local_silence = interior_silence_cores(stereo, first, last, MIN_LOCAL_SILENCE)
     bpm, _beat_count = summarize_beats(seconds, frames, gap_starts, silent_cores=local_silence)
     return encode_result(frames, pcm_sha256, bpm, seconds, down_seconds, local_silence)

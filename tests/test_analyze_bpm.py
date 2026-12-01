@@ -198,6 +198,44 @@ class AnalyzeBpmTest(unittest.TestCase):
                 self.assertEqual(times, [.14, 1.8])
                 self.assertEqual(bars, expected)
 
+    def test_repeated_pulse_labels_stop_at_padding_and_do_not_cross_confirmed_breaks(self):
+        import numpy as np
+
+        rate = bpm.RATE
+        period = rate // 2
+        pulse = np.zeros((period, 2), dtype="<f4")
+        pulse[32:36, 0] = [.2, -.4, .35, -.1]
+        pulse[35:39, 1] = [.12, -.3, .24, -.08]
+        flat = np.tile(pulse, (16, 1))
+        accented = flat.copy()
+        for start in range(0, len(accented), 4 * period):
+            accented[start:start + period] *= 1.5
+        padding = np.zeros((rate, 2), dtype="<f4")
+        rest = np.zeros((4 * rate, 2), dtype="<f4")
+        first_beats = [index * .5 for index in range(16)]
+
+        for label, pieces, rest_start, expected in (
+            ("padded", (padding, flat, padding), None, []),
+            ("repeat first", (flat, rest, accented), 8, [12., 14., 16., 18.]),
+            ("accent first", (accented, rest, flat), 8, [0., 2., 4., 6.]),
+            ("continuous with accents", (flat, accented), None, [0., 2., 4., 6., 8., 10., 12., 14.]),
+        ):
+            with self.subTest(label=label):
+                stereo = np.concatenate(pieces)
+                offset = 1 if label == "padded" else 0
+                beats = [time + offset for time in first_beats]
+                if label != "padded":
+                    beats.extend([time + (12 if rest_start is not None else 8) for time in first_beats])
+                downbeats = beats[::4]
+                first = bpm.first_nonzero_frame(stereo)
+                last = len(stereo) - 1 - bpm.first_nonzero_frame(stereo[::-1])
+                cores = bpm.interior_silence_cores(stereo, first, last)
+                if rest_start is None:
+                    self.assertEqual(cores, [])
+                else:
+                    self.assertEqual(len(cores), 1)
+                self.assertEqual(bpm.filter_repeated_pulse_downbeats(stereo, beats, downbeats, cores), expected)
+
     def test_exact_pulse_repetition_searches_past_clipped_peak_ambiguity(self):
         import numpy as np
 
