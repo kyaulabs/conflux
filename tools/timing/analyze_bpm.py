@@ -374,6 +374,27 @@ def exact_pulse_repetition(stereo, beat_seconds):
     return False
 
 
+def short_steady_period(beat_frames):
+    # The rounded endpoints of a valid constant clock differ from their
+    # underlying separation by at most one model tick. Intersect the period
+    # ranges from every pair, with a fixed bound on short-track work.
+    if not 9 <= len(beat_frames) <= 96:
+        return None
+    tick = RATE // FPS
+    if any((frame - beat_frames[0]) % tick for frame in beat_frames[1:]):
+        return None
+    low, high = RATE * 15 // 100, RATE * 3
+    for index, start in enumerate(beat_frames[:-1]):
+        for count, end in enumerate(beat_frames[index + 1:], 1):
+            span = end - start
+            low = max(low, (span - tick) / count)
+            high = min(high, (span + tick) / count)
+            if high < low:
+                return None
+    period = (low + high) / 2
+    return period if high - low <= .01 * period else None
+
+
 def summarize_beats(seconds, frames, gap_starts=(), *, silent_cores=()):
     beat_frames = source_beat_frames(seconds, frames)
     unmeasured = unmeasured_intervals(beat_frames, silent_cores)
@@ -391,6 +412,8 @@ def summarize_beats(seconds, frames, gap_starts=(), *, silent_cores=()):
     if not measured:
         return None, len(beat_frames)
     steady = steady_tempo_period(periods, statistics.median(measured), len(measured))
+    if steady is None and len(measured) == len(periods):
+        steady = short_steady_period(beat_frames)
     summary = 60 * RATE / steady if steady is not None else statistics.median(60 * RATE / period for period in measured)
     return round(summary, 1), len(beat_frames)
 

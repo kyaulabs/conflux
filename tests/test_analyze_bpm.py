@@ -24,7 +24,20 @@ class AnalyzeBpmTest(unittest.TestCase):
         beats = [round(index * 60 / 122 * bpm.FPS) / bpm.FPS for index in range(169)]
         frames = int(beats[-1] * bpm.RATE) + bpm.RATE
         self.assertEqual(bpm.summarize_beats(beats, frames), (122., 169))
-        self.assertEqual(bpm.summarize_beats(beats[:17], frames), (120., 17))
+        self.assertEqual(bpm.summarize_beats(beats[:24], frames), (122., 24))
+        self.assertEqual(bpm.summarize_beats(beats[:7], frames), (120., 7))
+
+    def test_short_quantized_bpm_rejects_a_change_or_unmeasured_interval(self):
+        rate = bpm.RATE
+        beat = [round(index * 60 / 122 * bpm.FPS) / bpm.FPS for index in range(24)]
+        exact, _ = bpm.summarize_beats(beat, 20 * rate)
+        stock, _ = bpm.summarize_beats(beat, 20 * rate, (10 * rate,))
+        self.assertEqual(exact, 122.)
+        self.assertEqual(stock, 120.)
+        beat[12:] = [beat[11] + index * .6 for index in range(1, 13)]
+        changed, _ = bpm.summarize_beats(beat, 20 * rate)
+        self.assertEqual(changed, 100.)
+
 
     def test_summary_preserves_per_beat_median_on_tempo_changes(self):
         beats = [index * .5 for index in range(105)]
