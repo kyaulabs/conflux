@@ -198,6 +198,32 @@ class AnalyzeBpmTest(unittest.TestCase):
                 self.assertEqual(times, [.14, 1.8])
                 self.assertEqual(bars, expected)
 
+    def test_exact_pulse_repetition_searches_past_clipped_peak_ambiguity(self):
+        import numpy as np
+
+        period = 23606
+        one_beat = np.zeros((period, 2), dtype="<f4")
+        one_beat[100:1000] = [.5, .5]
+        one_beat[1000:1100] = [.125, -.25]
+        source = np.tile(one_beat, (24, 1))
+        beat_times = [round(index * period / 960) / 50 for index in range(24)]
+        source[22000:23000, 1] = -0.0
+        self.assertTrue(bpm.exact_pulse_repetition(source, beat_times))
+        beat_times[:4] = [.02, .52, 1.02, 1.48]
+        self.assertTrue(bpm.exact_pulse_repetition(source, beat_times))
+        wrong_phase = beat_times.copy()
+        wrong_phase[11] += .12
+        self.assertFalse(bpm.exact_pulse_repetition(source, wrong_phase))
+
+        # Both changes preserve enough initial repetitions to find a lag.
+        # Neither makes the whole source an unaccented repeated pulse.
+        accent = source.copy()
+        accent[-period + 1050, 0] *= .5
+        self.assertFalse(bpm.exact_pulse_repetition(accent, beat_times))
+        staggered = source.copy()
+        staggered[period + 1040, 1] -= .05
+        self.assertFalse(bpm.exact_pulse_repetition(staggered, beat_times))
+
     def test_exact_pulse_repetition_requires_matching_audio_through_both_edges(self):
         import numpy as np
 

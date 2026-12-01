@@ -345,33 +345,40 @@ def exact_pulse_repetition(stereo, beat_seconds):
     periods = [right - left for left, right in zip(beats, beats[1:])]
     period = round(statistics.median(periods))
     tick = RATE // FPS
-    if not 7200 <= period <= 144000 or any(abs(length - period) > tick for length in periods):
+    if not 7200 <= period <= 144000:
         return False
 
-    first = stereo[:period]
-    peak = np.abs(first)
-    anchor = int(peak.argmax()) // CHANNELS
-    if not peak[anchor].any():
+    if not np.any(stereo[:period]):
         return False
 
-    # The source period can fall between the model's 20 ms ticks. Check
-    # candidate lags carrying the same active sample at the same two channels.
-    low = period - tick
-    high = period + tick
-    matches = np.all(stereo[anchor + low:anchor + high + 1] == stereo[anchor], axis=1)
-    lags = sorted((low + int(i) for i in np.flatnonzero(matches)), key=lambda lag: abs(period - lag))
-    prefix = 2 * period
-    for lag in lags[:4]:
-        if not np.array_equal(stereo[:prefix], stereo[lag:lag + prefix]):
-            continue
-        # Validate a single full-track comparison, in bounded blocks. Checking
-        # both edges prevents an otherwise repeated click with a pickup accent
-        # or last-pulse variation from being mistaken for an unaccented source.
-        block_frames = 1 << 16
-        return all(np.array_equal(stereo[start:end], stereo[start + lag:end + lag])
-                   for start in range(prefix, len(stereo) - lag, block_frames)
-                   for end in (min(start + block_frames, len(stereo) - lag),))
-    return False
+    # Permit detector jitter within two model ticks of the first beat's
+    # exact cycle. Intersect the plausible lags across the full beat stream.
+    low, high = period - tick, period + tick
+    for index, frame in enumerate(beats[1:], 1):
+        span = frame - beats[0]
+        low = max(low, (span - 2 * tick + index - 1) // index)
+        high = min(high, (span + 2 * tick) // index)
+        if low > high:
+            return False
+
+    # Search a prefix at least as long as every candidate lag. The separator
+    # is outside the hex alphabet and enforces whole stereo-frame alignment.
+    # Adding zero gives signed zeros the same exact PCM representation.
+    pcm = stereo[:2 * high] + 0.
+    frame_bytes = CHANNELS * pcm.itemsize
+    width = 2 * frame_bytes + 1
+    encoded = ":" + pcm.tobytes().hex(":", frame_bytes)
+    match = encoded.find(encoded[:high * width], low * width)
+    if match < 0:
+        return False
+    lag = match // width
+    # If any candidate is a true period, its first cycle defines the whole
+    # source. A prefix match at least that long then also matches everywhere.
+    # Compare the remaining source once to exclude an accent at either edge.
+    block_frames = 1 << 16
+    return all(np.array_equal(stereo[start:end], stereo[start + lag:end + lag])
+               for start in range(high, len(stereo) - lag, block_frames)
+               for end in (min(start + block_frames, len(stereo) - lag),))
 
 
 def short_steady_period(beat_frames):
