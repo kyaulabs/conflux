@@ -40,7 +40,7 @@ public:
             catch (const std::bad_alloc&) {
                 // Allocation failure must leave an empty startup cache available.
             }
-            opened_ = seed.record;
+            knownRecord_ = seed.record;
             VkPipelineCacheCreateInfo info{};
             info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
             info.initialDataSize = seed.data.size();
@@ -59,7 +59,7 @@ public:
     }
 
     // Called after inference and pipeline creation are finished, while the device is still live.
-    bool save(VkDevice device, const VkPhysicalDeviceProperties& properties) const noexcept
+    bool save(VkDevice device, const VkPhysicalDeviceProperties& properties) noexcept
     {
         if (!cache_ || flock(directory_, LOCK_EX | LOCK_NB) != 0)
             return false;
@@ -68,7 +68,7 @@ public:
             // Other workers can publish while this device is active. Merge
             // their additions while holding the same lock as publication.
             const auto current = load(properties);
-            if (current.data.empty() || current.record == opened_ || merge(device, current.data))
+            if (current.data.empty() || current.record == knownRecord_ || merge(device, current.data))
                 saved = saveLocked(device, properties, current.record);
         } catch (const std::bad_alloc&) {
             // Leave the existing cache in place if the optional save failed.
@@ -218,7 +218,7 @@ private:
     }
 
     bool saveLocked(VkDevice device, const VkPhysicalDeviceProperties& properties,
-                    const Record& current) const
+                    const Record& current)
     {
         std::size_t size = 0;
         if (vkGetPipelineCacheData(device, cache_, &size, nullptr) != VK_SUCCESS ||
@@ -231,7 +231,12 @@ private:
         if (!matchesDevice(data, properties))
             return false;
         const Record record{size, fingerprint(data)};
-        return record == current || publish(record, data);
+        if (record == current || publish(record, data)) {
+            // Remember the snapshot to avoid importing it again at shutdown.
+            knownRecord_ = record;
+            return true;
+        }
+        return false;
     }
 
     bool publish(const Record& record, const std::vector<unsigned char>& data) const noexcept
@@ -259,7 +264,7 @@ private:
     }
 
     std::once_flag initialize_;
-    Record opened_{};
+    Record knownRecord_{};
     bool checkpointComplete_ = false;
     VkPipelineCache cache_ = VK_NULL_HANDLE;
     int directory_ = -1;
