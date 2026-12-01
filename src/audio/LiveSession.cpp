@@ -1002,6 +1002,7 @@ public:
         std::array<std::array<float, publicationFrames>, 4> samples{};
         RenderCore::CueBlock cueBlock;
         CallbackTiming::DriverClock clock;
+        std::uint64_t fadingReplacementGeneration = 0;
         bool valid = false, includesCue = false, cueRemixable = false;
 
         bool matches(const CallbackTiming::DriverClock& now) const noexcept
@@ -1024,9 +1025,10 @@ public:
     };
 
     bool restoreOutput(const CallbackTiming::DriverClock& clock, std::uint32_t frames,
-                       const OutputPointers& outputs, bool cue, bool replacing) noexcept
+                       const OutputPointers& outputs, bool cue, std::uint64_t replacementGeneration) noexcept
     {
-        if (!std::exchange(retained_.valid, false) || replacing || !retained_.matches(clock))
+        if (!std::exchange(retained_.valid, false) ||
+            retained_.fadingReplacementGeneration != replacementGeneration || !retained_.matches(clock))
             return false;
 
         std::array<RenderCore::Command, TransportQueue::capacity> pending;
@@ -1189,13 +1191,14 @@ public:
         // A continuation preserves the output timeline while it waits for
         // resident OUT. Publish already rendered audio before advancing it.
         const bool replacing = replacementPending && replacement.kind == SourceHandoff::Kind::Replacement;
-        bool retainRenderedOutput = !replacing;
+        const auto replacementGeneration = replacing ? replacement.generation : 0;
+        bool retainRenderedOutput = true;
         const bool resumed = !repeated && canReplay && self.ready() && masterValid &&
-            self.restoreOutput(clock, frames, outputs, cue || stageCue, replacing);
+            self.restoreOutput(clock, frames, outputs, cue || stageCue, replacementGeneration);
         // A single master miss did not advance the renderer. Keep its previous
         // unpublished block only while the graph is still in the same sequence.
-        const bool awaitingMaster = retryMaster && !replacing && self.retained_.valid &&
-            self.retained_.matches(clock);
+        const bool awaitingMaster = retryMaster && self.retained_.valid &&
+            self.retained_.fadingReplacementGeneration == replacementGeneration && self.retained_.matches(clock);
         if (!repeated && !expiredDuringAcquire && !resumed && !awaitingMaster) self.retained_.valid = false;
         if (!durationValid || (!expiredDuringAcquire && self.ready() && !masterValid &&
                                !changingQuantum && !duplicateMasterMiss)) {
@@ -1246,10 +1249,9 @@ public:
                             (self.activePlaybacks_[replacement.deck] && self.activePlaybacks_[replacement.deck]->errorCode())};
                         replacementInstalled = self.renderer_.replaceSource(replacement.deck, replacement.source);
                         replacementCompleted = true;
+                        retainRenderedOutput = replacementInstalled;
                     }
                     if (replacementInstalled) {
-                        // The whole block will render against the installed source.
-                        retainRenderedOutput = true;
                         self.activePlaybacks_[replacement.deck] = replacement.playback;
                         self.sourceGeneration_[replacement.deck] = replacement.generation;
                     }
@@ -1403,6 +1405,8 @@ public:
             // The recorder and source clocks already own this render. Reuse
             // its samples at the next valid callback without advancing them.
             self.retained_.clock = clock;
+            // Finish publishing the fade before installing this replacement.
+            self.retained_.fadingReplacementGeneration = replacementCompleted ? 0 : replacementGeneration;
             self.retained_.includesCue = stageCue && self.cueRouteOpen() &&
                 (!resumed || self.retained_.includesCue);
             self.retained_.cueRemixable = self.retained_.includesCue &&
