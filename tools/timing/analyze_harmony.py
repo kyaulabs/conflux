@@ -90,14 +90,14 @@ def single_pitch_evidence(blocks, frequencies):
         return False
 
     unresolved = [(start, spectrum) for start, tonic, spectrum in blocks if tonic is None]
-    if len(unresolved) != 1:
-        return False
-    start, spectrum = unresolved[0]
-    # The isolated block needs a clean, non-overlapping anchor on each side.
-    if start - blocks[0][0] < FFT or blocks[-1][0] - start < FFT:
+    first, last = unresolved[0][0], unresolved[-1][0]
+    # A short transient can disturb several overlapping FFT windows. Require
+    # a shared source range and a clean, non-overlapping anchor on each side.
+    if last - first >= FFT or first - blocks[0][0] < FFT or blocks[-1][0] - last < FFT:
         return False
     anchor = blocks[0][1]
-    return periodic_pitch(spectrum, frequencies, anchor_pitch=anchor) == anchor
+    return all(periodic_pitch(spectrum, frequencies, anchor_pitch=anchor) == anchor
+               for _, spectrum in unresolved)
 
 
 def window_result(raw,first,end):

@@ -105,18 +105,23 @@ class HarmonyWorkerTest(unittest.TestCase):
             frequency = 440 * 2 ** ((midi - 69) / 12)
             tone = .035 * sum(np.sin(2 * np.pi * frequency * order * time + .19 * order)
                              / order ** exponent for order in harmonics)
-            start, length = round(1.88 * h.RATE), round(.08 * h.RATE)
-            envelope = np.hanning(length)
-            with self.subTest(midi=midi, disturbance="unpitched"):
-                wave = tone.copy()
-                wave[start:start + length] += np.random.default_rng(728).normal(0, .55, length) * envelope
-                _, rows, _ = records(np.column_stack((wave, -.7 * wave)).astype("<f4"))
-                result, = rows
-                self.assertEqual((result["status"], result["reason"]),
-                                 ("Ambiguous", "single-pitch-evidence"))
-                self.assertEqual((result["first_frame"], result["end_frame"]), (0, h.WINDOW))
-                self.assertEqual(result["confidence"], "Unknown")
-                self.assertEqual(len(result["candidates"]), 2)
+            length = round(.08 * h.RATE)
+            burst = np.random.default_rng(728).normal(0, .55, length) * np.hanning(length)
+            # The same source transient affects one FFT window at 1.88 s
+            # and two overlapping windows at 2.20 s.
+            for seconds in (1.88, 2.20):
+                with self.subTest(midi=midi, disturbance="unpitched", seconds=seconds):
+                    start = round(seconds * h.RATE)
+                    wave = tone.copy()
+                    wave[start:start + length] += burst
+                    _, rows, _ = records(np.column_stack((wave, -.7 * wave)).astype("<f4"))
+                    result, = rows
+                    self.assertEqual((result["status"], result["reason"]),
+                                     ("Ambiguous", "single-pitch-evidence"))
+                    self.assertEqual((result["first_frame"], result["end_frame"]), (0, h.WINDOW))
+                    self.assertEqual(result["confidence"], "Unknown")
+                    self.assertEqual(len(result["candidates"]), 2)
+            start = round(1.88 * h.RATE)
             with self.subTest(midi=midi, disturbance="distinct pitches"):
                 wave = tone.copy()
                 chord_length = round(.28 * h.RATE)
