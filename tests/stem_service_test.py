@@ -836,7 +836,9 @@ class ServiceTest(unittest.TestCase):
 
     def test_obsolete_failure_after_cached_completion_keeps_the_rewind_bit_exact(self):
         entered, release, reaped = threading.Event(), threading.Event(), threading.Event()
+        restart_entered, restart_release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
+        self.addCleanup(restart_release.set)
         last_window = stem_worker._SEEK_CACHE_WINDOWS + 2
         frames = last_window * HOP + OVERLAP + 137
         obsolete_request = last_window + 2
@@ -847,6 +849,10 @@ class ServiceTest(unittest.TestCase):
                 self.calls = []
 
             def start(self):
+                if not self.inject:
+                    restart_entered.set()
+                    if not restart_release.wait(6):
+                        raise TimeoutError("test did not release the replacement startup")
                 return ready("vulkan", 2)
 
             def infer(self, samples, request_id):
@@ -883,7 +889,7 @@ class ServiceTest(unittest.TestCase):
                 chunk = harness.event("chunk")
                 self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["request_id"]),
                                  (load["generation"], index * HOP, index + 1))
-                if index >= last_window - 1:
+                if index <= 1 or index >= last_window - 1:
                     samples = np.fromfile(harness.directory / chunk["file"], dtype="<f4")
                     expected[index] = samples.reshape(len(STEMS), chunk["frames"], CHANNELS)
                 harness.event("accepted", identifier=harness.ack(chunk))
@@ -910,11 +916,9 @@ class ServiceTest(unittest.TestCase):
             trim = OVERLAP // 2
             rewind_start = (last_window - 1) * HOP + trim
             rewind = harness.event("accepted", identifier=harness.send("seek", frame=rewind_start))
-            restarted = harness.event("runtime")
-            self.assertEqual((restarted["worker_generation"], restarted["replaces_generation"]),
-                             (rewind["generation"], obsolete["generation"]))
-            self.assertEqual(restarted["ready"], initial_runtime["ready"])
-            self.assertEqual(harness.event("source")["generation"], rewind["generation"])
+            # Leave replacement startup deliberately unavailable until the
+            # entire verified rewind and an empty EOF seek have completed.
+            self.assertEqual(harness.event("source", timeout=2)["generation"], rewind["generation"])
             replay = []
             for index, skip in ((last_window - 1, trim), (last_window, 0)):
                 chunk = harness.event("chunk")
@@ -925,12 +929,51 @@ class ServiceTest(unittest.TestCase):
                                  expected[index][:, skip:].tobytes())
                 harness.event("accepted", identifier=harness.ack(chunk))
             self.assertEqual(harness.event("complete")["generation"], rewind["generation"])
-            self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
-            self.assertEqual(original.calls, list(range(1, obsolete_request + 1)))
+            eof = harness.event("accepted", identifier=harness.send("seek", frame=frames))
+            self.assertEqual(harness.event("source")["generation"], eof["generation"])
+            self.assertEqual(harness.event("complete")["generation"], eof["generation"])
+            self.assertFalse(restart_entered.is_set(), "Cached replay started a replacement runtime")
             self.assertEqual(replacement.calls, [], "Rewind recomputed verified cached audio")
             self.assertEqual(replay, [(last_window, True), (last_window + 1, True)])
+
+            # The opening window remains cached, with an evicted body next.
+            # Its lease must be delivered before the delayed restart completes.
+            opening_frame = HOP // 3
+            mixed = harness.event("accepted", identifier=harness.send("seek", frame=opening_frame))
+            self.assertEqual(harness.event("source")["generation"], mixed["generation"])
+            prefix = harness.event("chunk")
+            self.assertEqual((prefix["generation"], prefix["frame_start"], prefix["request_id"]),
+                             (mixed["generation"], opening_frame, 1))
+            self.assertTrue(prefix["inference_reused"])
+            self.assertFalse(restart_release.is_set())
+            cached_bytes = expected[0][:, opening_frame:].tobytes()
+            prefix_file = harness.directory / prefix["file"]
+            self.assertEqual(prefix_file.read_bytes(), cached_bytes)
+            self.assertTrue(restart_entered.wait(3), "A missing window did not start a replacement")
+            restart_release.set()
+            restarted = harness.event("runtime")
+            self.assertEqual((restarted["worker_generation"], restarted["replaces_generation"]),
+                             (mixed["generation"], obsolete["generation"]))
+            self.assertEqual(restarted["ready"], initial_runtime["ready"])
+            self.assertEqual(prefix_file.read_bytes(), cached_bytes)
+            harness.event("accepted", identifier=harness.ack(prefix))
+            for index in range(1, last_window + 1):
+                chunk = harness.event("chunk")
+                self.assertEqual((chunk["generation"], chunk["frame_start"]),
+                                 (mixed["generation"], index * HOP))
+                if index == 1:
+                    self.assertNotIn("inference_reused", chunk)
+                    self.assertEqual(chunk["request_id"], obsolete_request + 1)
+                    self.assertEqual((harness.directory / chunk["file"]).read_bytes(), expected[1].tobytes())
+                harness.event("accepted", identifier=harness.ack(chunk))
+            self.assertEqual(harness.event("complete")["generation"], mixed["generation"])
+            self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+            self.assertEqual(original.calls, list(range(1, obsolete_request + 1)))
+            self.assertEqual(replacement.calls[0], obsolete_request + 1)
+            self.assertFalse(any(item["event"] in ("source", "error", "runtime") for item in harness.remaining()))
         finally:
             release.set()
+            restart_release.set()
 
     def test_exact_eof_completes_before_obsolete_native_inference(self):
         entered, release = threading.Event(), threading.Event()

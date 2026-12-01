@@ -865,7 +865,7 @@ class StemWorker:
                 raise
             if not self._retire_obsolete_failure(pending, error):
                 raise _Superseded from error
-            self._ensure_runtime(command)
+        self._ensure_runtime(command)
         self._check(command)
         read_started = time.monotonic()
         samples = self._read_window(source, start)
@@ -1166,7 +1166,16 @@ class StemWorker:
                             except Exception as error:
                                 if not self._retire_obsolete_failure(pending, error):
                                     return
-                    self._ensure_runtime(command)
+                    # A retired native process is unnecessary while verified
+                    # PCM can cover this seek. Start it at the first cache miss.
+                    cached_replay = (self._native is None and self._runtime_pin is not None
+                                     and self._model_id is not None and command.generation != command.source_generation
+                                     and self._seek_prefix_status(command)[0])
+                    if cached_replay:
+                        if not self._runtime_pin.matches_signature() or not self._model_pin.matches_signature():
+                            raise RuntimeError("stem runtime or model changed before cached replay")
+                    else:
+                        self._ensure_runtime(command)
                     self._check(command)
                     source = self._source(command)
                     self._produce(command, source, retained_service)
