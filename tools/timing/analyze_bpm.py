@@ -449,12 +449,26 @@ def unmeasured_intervals(beat_frames, silent_cores):
         if len(left) < 3 or len(right) < 3:
             # One longer flank can establish the clock when all available
             # audible intervals agree within one model tick.
-            if not left or not right or max(len(left), len(right)) < 3:
+            if not left or not right:
                 continue
             periods = [b - a for side in (left, right) for a, b in zip(side, side[1:])]
+            if not periods:
+                continue
             shortest, longest = min(periods), max(periods)
-            if not (7200 <= shortest <= longest <= 144000 and
-                    longest - shortest <= RATE // FPS and end - begin >= 2 * longest):
+            silence = end - begin
+            if max(len(left), len(right)) < 3:
+                # A short passage bracketed by confirmed rests cannot lend
+                # those rests a clock. Require beats on both sides and an
+                # uninterrupted rest of at least two measured periods.
+                short_left = core > 0 and begin - silent_cores[core - 1][1] <= silence
+                short_right = core + 1 < len(silent_cores) and silent_cores[core + 1][0] - end <= silence
+                # Longer intervals are already outside the local tempo range.
+                if (first != last or not (short_left or short_right) or
+                        beat_frames[last] - beat_frames[first - 1] > 3 * RATE):
+                    continue
+            elif longest - shortest > RATE // FPS:
+                continue
+            if not (7200 <= shortest <= longest <= 144000 and silence >= 2 * longest):
                 continue
         else:
             periods = [statistics.median(b - a for a, b in zip(side, side[1:]))

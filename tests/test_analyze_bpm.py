@@ -501,6 +501,28 @@ class AnalyzeBpmTest(unittest.TestCase):
                 self.assertEqual([row["frame"] for row in rows if row["unmeasured_before"]],
                                  [round(withheld * rate)])
 
+    def test_sparse_passages_do_not_report_tempo_across_bracketed_rests(self):
+        breaks = [(round(begin * bpm.RATE), round(end * bpm.RATE)) for begin, end in
+                  ((1.05, 3.25), (4.15, 6.35), (7.25, 9.45), (10.35, 12.55))]
+        beats = [.24, .60, 3.40, 6.46, 9.68, 10.24, 12.66, 13.46]
+        anchors = [beats[1], beats[-2]]
+        frames = 14 * bpm.RATE
+        for name, cores, expected in (
+            ("clustered rests", breaks, {3.40, 12.66}),
+            ("isolated rest control", breaks[-1:], set()),
+            ("uninterrupted control", [], set()),
+        ):
+            with self.subTest(case=name):
+                summary, count = bpm.summarize_beats(beats, frames, silent_cores=cores)
+                header, *rows = map(json.loads, bpm.encode_result(
+                    frames, "a" * 64, summary, beats, anchors, cores).splitlines())
+                self.assertEqual(header["beat_count"], count)
+                self.assertEqual([event["frame"] for event in rows], bpm.source_beat_frames(beats, frames))
+                self.assertEqual([event["frame"] for event in rows if event["downbeat"]],
+                                 bpm.source_beat_frames(anchors, frames))
+                self.assertEqual({event["frame"] for event in rows if event["unmeasured_before"]},
+                                 {round(time * bpm.RATE) for time in expected})
+
     def test_wholly_silent_intervals_need_no_flank_clock(self):
         import numpy as np
 
