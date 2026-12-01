@@ -41,7 +41,7 @@ def read_exact(stream,count):
     return raw
 
 
-def periodic_pitch(power, frequencies):
+def periodic_pitch(power, frequencies, *, anchor_pitch=None):
     """Recognize one harmonic series without treating its overtones as notes."""
     import numpy as np
 
@@ -69,9 +69,35 @@ def periodic_pitch(power, frequencies):
             continue
         harmonic = np.rint(centers / fundamental)
         explained = (harmonic >= 1) & (np.abs(centers - harmonic * fundamental) <= tolerance)
-        if (explained & significant).sum() >= 3 and strengths[explained].sum() >= .97 * total:
-            return round(69 + 12 * math.log2(fundamental / 440)) % 12
+        if (explained & significant).sum() < 3:
+            continue
+        tonic = round(69 + 12 * math.log2(fundamental / 440)) % 12
+        covered = strengths[explained].sum()
+        if covered >= .97 * total:
+            return tonic
+        # An already established pitch can tolerate diffuse energy, provided
+        # it still explains every significant peak and most peak power.
+        if tonic == anchor_pitch and covered >= .5 * total and explained[significant].all():
+            return tonic
     return None
+
+
+def single_pitch_evidence(blocks, frequencies):
+    pitches = {tonic for _, tonic, _ in blocks}
+    if len(pitches) == 1:
+        return None not in pitches
+    if len(pitches) != 2 or None not in pitches:
+        return False
+
+    unresolved = [(start, spectrum) for start, tonic, spectrum in blocks if tonic is None]
+    if len(unresolved) != 1:
+        return False
+    start, spectrum = unresolved[0]
+    # The isolated block needs a clean, non-overlapping anchor on each side.
+    if start - blocks[0][0] < FFT or blocks[-1][0] - start < FFT:
+        return False
+    anchor = blocks[0][1]
+    return periodic_pitch(spectrum, frequencies, anchor_pitch=anchor) == anchor
 
 
 def window_result(raw,first,end):
@@ -100,18 +126,19 @@ def window_result(raw,first,end):
         values=np.bincount(pitch,weights=power,minlength=12)
         total=float(values.sum())
         if total>0:
-            evidence.append((values/total,total,periodic_pitch(power,band_frequencies)))
+            tonic=periodic_pitch(power,band_frequencies)
+            evidence.append((values/total,total,start,tonic,power if tonic is None else None))
     chroma=np.zeros(12,dtype=np.float64)
-    pitches=set()
+    active=[]
     if evidence:
         # Preserve equal weighting for the audible blocks. A near-silent
         # region 60 dB below this window's strongest band power must not
         # be promoted to the same weight by unit normalization.
-        floor=max(power for _,power,_ in evidence)*1e-6
-        for contribution,power,tonic in evidence:
+        floor=max(block[1] for block in evidence)*1e-6
+        for contribution,power,start,tonic,spectrum in evidence:
             if power>=floor:
                 chroma+=contribution
-                pitches.add(tonic)
+                active.append((start,tonic,spectrum))
     total=float(chroma.sum())
     if not math.isfinite(total) or total<=0:
         result['reason']='silence';return result
@@ -136,7 +163,7 @@ def window_result(raw,first,end):
     if int(np.count_nonzero(chroma>=chroma.max()*.1))<3:
         result.update(status='Ambiguous',reason='insufficient-key-context')
     elif candidates[0]['correlation']>=.6 and candidates[0]['correlation']-candidates[1]['correlation']>=.1:
-        if len(pitches)==1 and None not in pitches:
+        if single_pitch_evidence(active,band_frequencies):
             result.update(status='Ambiguous',reason='single-pitch-evidence')
         else:
             result.update(status='Estimated',reason='profile-match')
