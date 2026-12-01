@@ -307,9 +307,13 @@ public:
             !graphFault_.load(std::memory_order_relaxed);
     }
     enum class CueGate { Closed, Open, BufferFault };
+    static constexpr std::uint32_t cueActive = 1, cuePublished = 2, cueBufferFault = 4;
+    static constexpr std::uint32_t cueStateMask = cueActive | cuePublished | cueBufferFault;
+
     bool cueRouteOpen() const noexcept
     {
-        return cueGate_.load(std::memory_order_acquire) == CueGate::Open;
+        return cueGate_.load(std::memory_order_acquire) == CueGate::Open &&
+            !(cueReadiness_.load(std::memory_order_acquire) & cueBufferFault);
     }
     void setCueGate(bool open) noexcept
     {
@@ -319,11 +323,22 @@ public:
             cueGate_.compare_exchange_strong(expected, open ? CueGate::Open : CueGate::Closed,
                                             std::memory_order_acq_rel);
     }
+    void setCueActivity(bool active) noexcept
+    {
+        const auto current = cueReadiness_.load(std::memory_order_acquire);
+        if (active == bool(current & cueActive)) return;
+        // The control loop changes the generation. Audio may publish or fault
+        // only the activation it observed at callback entry.
+        const auto generation = (current & ~cueStateMask) + (cueStateMask + 1);
+        cueReadiness_.store(generation | (active ? cueActive : 0), std::memory_order_release);
+    }
+
     CueRouteStatus cueRouteStatus(bool masterReady) const noexcept
     {
         const auto status = cueStatus_.load(std::memory_order_acquire);
-        if (status == CueRouteStatus::Pending && masterReady && cueRouteOpen() &&
-            cueLinksActive_.load(std::memory_order_acquire) && cueBlockPublished_.load(std::memory_order_acquire))
+        if (status == CueRouteStatus::Pending && masterReady &&
+            cueGate_.load(std::memory_order_acquire) == CueGate::Open &&
+            (cueReadiness_.load(std::memory_order_acquire) & cueStateMask) == (cueActive | cuePublished))
             return CueRouteStatus::Ready;
         return status;
     }
@@ -764,7 +779,7 @@ public:
             if (accepted) {
                 config_ = routing;
                 cueGate_.store(CueGate::Closed, std::memory_order_release);
-                cueLinksActive_.store(false, std::memory_order_release);
+                setCueActivity(false);
                 cueStatus_.store(CueRouteStatus::Pending, std::memory_order_release);
                 cueError_.clear();
                 routes_.cue.reset();
@@ -882,7 +897,9 @@ public:
                     if (link->output == outputs_[index] &&
                         (id != owned_[index].globalId || link->input != destination(index)))
                         failCue(CueRouteStatus::UnexpectedLink, "Unexpected outgoing cue link; cue muted until explicitly reselected");
-        if (routes_.cue && cueGate_.load(std::memory_order_acquire) == CueGate::BufferFault && !cueFailed_)
+        const bool cueBufferFailed = cueGate_.load(std::memory_order_acquire) == CueGate::BufferFault ||
+            (cueReadiness_.load(std::memory_order_acquire) & cueBufferFault);
+        if (routes_.cue && cueBufferFailed && !cueFailed_)
             failCue(CueRouteStatus::LinkError, "Cue output buffer became unavailable; cue remains muted");
         auto healthy = [&](std::size_t index) {
             const auto& link = owned_[index];
@@ -906,8 +923,8 @@ public:
         const bool cue = master && cueLinksConfirmed_ && routes_.cue && !cueFailed_ && healthy(2) && healthy(3);
         // A paused link is still valid and can resume without reconfiguring
         // the filter. Keep its render gate open but withhold ready status.
-        cueLinksActive_.store(cue && owned_[2].state == PW_LINK_STATE_ACTIVE &&
-            owned_[3].state == PW_LINK_STATE_ACTIVE, std::memory_order_release);
+        setCueActivity(cue && owned_[2].state == PW_LINK_STATE_ACTIVE &&
+            owned_[3].state == PW_LINK_STATE_ACTIVE);
         setCueGate(cue);
         ready_.store(master && activated_ && filterState_ == PW_FILTER_STATE_STREAMING, std::memory_order_release);
     }
@@ -1178,6 +1195,7 @@ public:
     {
         auto& self = *static_cast<Impl*>(data);
         const auto began = Clock::now();
+        const auto cueStateAtEntry = self.cueReadiness_.load(std::memory_order_acquire);
         const auto cueReset = self.cueResetRequest_.load(std::memory_order_acquire);
         const bool resettingCue = cueReset != self.cueResetApplied_.load(std::memory_order_relaxed);
         // Acknowledge only after this callback returns its buffers. Until then
@@ -1189,10 +1207,9 @@ public:
             ~CueResetReceipt() { if (pending) applied.store(requested, std::memory_order_release); }
         } cueResetReceipt{self.cueResetApplied_, cueReset, resettingCue};
         if (resettingCue) {
-            self.cueMissedBlock_ = self.cueBuffersSeen_ = false;
+            self.cueMissedBlock_ = false;
             if (self.lastPublication_) self.lastPublication_->hasCueSamples = false;
             self.retained_.includesCue = self.retained_.cueRemixable = false;
-            self.cueBlockPublished_.store(false, std::memory_order_release);
         }
         SourceHandoff::Request replacement;
         const bool replacementPending = self.handoff_.readPending(replacement);
@@ -1280,26 +1297,22 @@ public:
             self.lastUsableQuantum_ = masterValid && (!cue || cueValid) ? frames : 0;
         }
         if (cue && self.ready() && rateValid && masterValid && !cueValid) {
-            // Initial link allocation can precede the first usable cue pair.
-            // Only a pair that was actually usable can subsequently be lost.
-            // With the verified links still present, an empty queue can be
-            // temporary. Mute this pair for one block and require a valid
-            // pair on the next callback. A returned invalid buffer still
-            // faults immediately at a steady quantum.
+            // A paused link may become active before its first usable pair.
+            // Once this activation has published stereo, allow one missing
+            // block. A returned invalid buffer still faults at a steady quantum.
             const bool onlyMissing = (!buffers[2] || valid[2]) && (!buffers[3] || valid[3]);
             const bool missedPreviousBlock = !repeated && self.cueMissedBlock_;
             if (!changingQuantum && (!onlyMissing || missedPreviousBlock) &&
-                self.cueBuffersSeen_) {
-                self.cueGate_.store(CueGate::BufferFault, std::memory_order_release);
+                (cueStateAtEntry & cueStateMask) == (cueActive | cuePublished)) {
+                auto expected = cueStateAtEntry;
+                self.cueReadiness_.compare_exchange_strong(expected, cueStateAtEntry | cueBufferFault,
+                    std::memory_order_release, std::memory_order_relaxed);
             }
             // A repeated callback can only replay this block's existing audio.
             if (!repeated) self.cueMissedBlock_ = true;
             cue = false;
         }
-        if (cue && cueValid && !repeated) {
-            self.cueMissedBlock_ = false;
-            self.cueBuffersSeen_ = true;
-        }
+        if (cue && cueValid && !repeated) self.cueMissedBlock_ = false;
         // A recoverable cue miss may be followed by a complete retry of
         // this stamp. Stage its full stereo PCM even without mapped ports.
         bool stageCue = canReplay && (cue || self.cueRouteOpen());
@@ -1503,16 +1516,18 @@ public:
                 publishedSamples = false;
             }
         }
-        // Initial readiness requires a complete cue block that survived the final graph-clock check.
-        const bool establishingCue = !self.cueBlockPublished_.load(std::memory_order_relaxed) &&
+        // Readiness needs a complete cue block from this activation that
+        // survived the final graph-clock check.
+        const bool establishingCue = !(cueStateAtEntry & cuePublished) &&
             (rendered == frames || (resumed && self.retained_.includesCue));
         if (copyCue && !expired && (repeated || establishingCue) &&
             std::ranges::all_of(queuedChunks, [](const auto* chunk) { return chunk && chunk->size; })) {
-            if (repeated) {
-                self.cueMissedBlock_ = false;
-                self.cueBuffersSeen_ = true;
+            if (repeated) self.cueMissedBlock_ = false;
+            if (cueStateAtEntry & cueActive) {
+                auto expected = cueStateAtEntry;
+                self.cueReadiness_.compare_exchange_strong(expected, cueStateAtEntry | cuePublished,
+                    std::memory_order_release, std::memory_order_relaxed);
             }
-            self.cueBlockPublished_.store(true, std::memory_order_release);
         }
         if (!repeated && !expired && canReplay && clock.nsec && (resumed || rendered == frames) &&
             publishedSamples && queuedChunks[0] && queuedChunks[0]->size && queuedChunks[1] && queuedChunks[1]->size) {
@@ -1574,9 +1589,9 @@ public:
         cueRetireSequence_=cueLinksSequence_=-1;
         cueResetRequest_.store(0); cueResetApplied_.store(0);
         ready_.store(false); masterGate_.store(false); cueGate_.store(CueGate::Closed); graphValid_.store(false);
-        masterBuffersReady_.store(false); cueBlockPublished_.store(false); cueLinksActive_.store(false);
+        masterBuffersReady_.store(false); cueReadiness_.store(0);
         masterMissedBlock_.reset();
-        cueMissedBlock_ = cueBuffersSeen_ = false;
+        cueMissedBlock_ = false;
         playbackInitialized_.store(false);
         bufferFault_.store(false); graphFault_.store(false); graphRate_.store(0);
         cueStatus_.store(config.cue ? CueRouteStatus::Pending : CueRouteStatus::Disabled);
@@ -1731,7 +1746,7 @@ public:
     RetainedOutput retained_;
     std::uint32_t lastUsableQuantum_ = 0; // Real-time callback owned.
     std::optional<CallbackTiming::DriverClock> masterMissedBlock_; // Real-time callback owned.
-    bool cueMissedBlock_ = false, cueBuffersSeen_ = false; // Real-time callback owned.
+    bool cueMissedBlock_ = false; // Real-time callback owned.
     // Keep the previous mapped payload intact until the new PCM is ready.
     std::array<std::array<float, publicationFrames>, 4> publishScratch_{};
     struct PublishedOutput {
@@ -1763,11 +1778,11 @@ public:
     static_assert(std::atomic<CueGate>::is_always_lock_free);
     std::atomic<bool> ready_{false},masterGate_{false},graphValid_{false},bufferFault_{false},graphFault_{false};
     std::atomic<CueGate> cueGate_{CueGate::Closed};
-    std::atomic<bool> masterBuffersReady_{false},cueBlockPublished_{false},cueLinksActive_{false};
+    std::atomic<bool> masterBuffersReady_{false};
     std::atomic<bool> playbackInitialized_{false};
     std::atomic<CueRouteStatus> cueStatus_{CueRouteStatus::Disabled};
     static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
-    std::atomic<std::uint32_t> graphRate_{0},cueResetRequest_{0},cueResetApplied_{0};
+    std::atomic<std::uint32_t> graphRate_{0},cueResetRequest_{0},cueResetApplied_{0},cueReadiness_{0};
     Clock::time_point started_{};
     std::uint64_t applied_=0,rejected_=0,lastCommandId_=0,callbacks_=0,invalidBuffers_=0,snapshotDrops_=0;
     std::uint64_t streamFramesMin_=std::numeric_limits<std::uint64_t>::max(),streamFramesMax_=0;
