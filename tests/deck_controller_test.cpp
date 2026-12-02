@@ -2007,6 +2007,15 @@ private slots:
             QCOMPARE(controller.submittedCommands(), submitted);
         }
         const auto outputNotReady = controller.error();
+        controller.stepCrossfader(.01);
+        QCOMPARE(controller.error(), outputNotReady);
+        QCOMPARE(controller.crossfader(), .5);
+        QCOMPARE(controller.submittedCommands(), submitted);
+        controller.stepCrossfader(std::numeric_limits<double>::infinity());
+        QVERIFY(controller.error() != outputNotReady);
+        QCOMPARE(controller.crossfader(), .5);
+        QCOMPARE(controller.submittedCommands(), submitted);
+
         for (const auto position : {-.1, 1.1, std::nextafter(0., -1.), std::nextafter(1., 2.),
                                    std::numeric_limits<double>::infinity(),
                                    -std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {

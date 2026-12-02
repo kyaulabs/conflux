@@ -14,6 +14,7 @@
 #include <span>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -217,6 +218,20 @@ bool crossfaderMixing()
             }
         }
     }
+    // Relative requests compose with earlier queued steps and absolute moves.
+    RenderCore stepped(a, b);
+    for (const auto [type, amount, target] : {
+             std::tuple{Type::CrossfaderStep, .125F, .625F},
+             {Type::CrossfaderStep, .125F, .75F}, {Type::CrossfaderStep, -.125F, .625F},
+             {Type::Crossfader, .875F, .875F}, {Type::CrossfaderStep, .25F, 1.F},
+             {Type::CrossfaderStep, -.25F, .75F}, {Type::CrossfaderStep, -1.F, 0.F}}) {
+        passed &= require(stepped.apply({type, 123, 0, amount}) && stepped.crossfader() == target,
+                          "crossfader step did not apply to the previous target or clamp at the rail");
+    }
+    for (const auto amount : {-1.01F, 1.01F, std::numeric_limits<float>::quiet_NaN()})
+        passed &= require(!stepped.apply({Type::CrossfaderStep, 123, 0, amount}) && stepped.crossfader() == 0.F,
+                          "invalid crossfader step changed the target");
+
     // At either endpoint, an excluded peer must not turn the audible -0 into +0.
     constexpr std::array<float, 4> signedZero{-0.F, 0.F, 2.75F, -3.25F};
     const std::span<const float> audible(signedZero), peer(sourceB);

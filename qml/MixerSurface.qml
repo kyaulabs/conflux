@@ -486,6 +486,17 @@ Rectangle {
             focusPolicy: Qt.StrongFocus
             Accessible.name: "Crossfader A to B"
             Accessible.description: "Left plays Deck A only; right plays Deck B only. Center keeps both channel levels unchanged. Headphone cue is independent."
+            Keys.onPressed: event => {
+                if (event.key !== Qt.Key_Left && event.key !== Qt.Key_Right)
+                    return
+                const increase = (event.key === Qt.Key_Right) !== mirrored
+                root.controller.stepCrossfader(increase ? stepSize : -stepSize)
+                event.accepted = true
+            }
+            Keys.onReleased: event => {
+                if (event.key === Qt.Key_Left || event.key === Qt.Key_Right)
+                    event.accepted = true
+            }
             property bool initialized: false
             property bool restoringAcknowledgement: false
             property real acknowledgedValue: 0.5

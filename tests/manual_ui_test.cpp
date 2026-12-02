@@ -424,6 +424,11 @@ public:
         calls.append(QVariantMap{{"action", "crossfader"}, {"value", position}});
         if (acknowledgeNumeric_) snapshotCrossfader(position);
     }
+    Q_INVOKABLE void stepCrossfader(double delta)
+    {
+        calls.append(QVariantMap{{"action", "crossfaderStep"}, {"delta", delta}});
+        if (acknowledgeNumeric_) snapshotCrossfader(std::clamp(crossfader_ + delta, 0., 1.));
+    }
     // Command recording deliberately does not acknowledge a loop or move the
     // cursor. Tests deliver separate snapshots, as the audio owner does.
     Q_INVOKABLE void loopIn(int deck)
@@ -5430,6 +5435,10 @@ private slots:
         QTest::keyClick(ui_->window, Qt::Key_Right);
         QTRY_COMPARE(ui_->endpoint.calls.size(), 2);
         QVERIFY(std::abs(ui_->endpoint.crossfader() - .5) < 1e-6);
+        QCOMPARE(ui_->endpoint.calls[0].toMap()["action"].toString(), QString("crossfaderStep"));
+        QCOMPARE(ui_->endpoint.calls[0].toMap()["delta"].toDouble(), -.01);
+        QCOMPARE(ui_->endpoint.calls[1].toMap()["action"].toString(), QString("crossfaderStep"));
+        QCOMPARE(ui_->endpoint.calls[1].toMap()["delta"].toDouble(), .01);
 
         const auto left = fader->mapToScene(QPointF(1, 34)).toPoint();
         const auto right = fader->mapToScene(QPointF(fader->width() - 1, 34)).toPoint();
@@ -5451,7 +5460,7 @@ private slots:
         QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, right);
         QTRY_COMPARE(ui_->endpoint.crossfader(), 1.0);
         QTRY_COMPARE(fader->property("value").toDouble(), 1.0);
-        for (const auto& entry : ui_->endpoint.calls) {
+        for (const auto& entry : ui_->endpoint.calls.sliced(2)) {
             const auto call = entry.toMap();
             QCOMPARE(call["action"].toString(), QString("crossfader"));
             QVERIFY(call["value"].toDouble() >= 0 && call["value"].toDouble() <= 1);
@@ -5462,6 +5471,40 @@ private slots:
         QTest::keyClick(ui_->window, Qt::Key_Tab);
         QTRY_VERIFY(!fader->hasActiveFocus());
         QVERIFY(ui_->window->activeFocusItem());
+    }
+
+    void rapidCrossfaderKeysComposeBeforeAcknowledgement()
+    {
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.setNumericAcknowledgement(false);
+        const auto decks = ui_->endpoint.decks();
+        auto* fader = ui_->item("crossfader");
+        QVERIFY(fader);
+        fader->forceActiveFocus();
+        QTRY_VERIFY(fader->hasActiveFocus());
+        for (const auto key : {Qt::Key_Right, Qt::Key_Right, Qt::Key_Left, Qt::Key_Right})
+            QTest::keyClick(ui_->window, key);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        QCOMPARE(fader->property("value").toDouble(), .5);
+        double audioPosition = .5;
+        for (const auto& entry : ui_->endpoint.calls) {
+            const auto call = entry.toMap();
+            if (call["action"] == "crossfaderStep")
+                audioPosition = std::clamp(audioPosition + call["delta"].toDouble(), 0., 1.);
+            else {
+                QCOMPARE(call["action"].toString(), QString("crossfader"));
+                audioPosition = call["value"].toDouble();
+            }
+        }
+        QVERIFY2(std::abs(audioPosition - .52) < 1e-6,
+                 qPrintable(QString("Four queued presses produce %1 instead of 0.52").arg(audioPosition)));
+        ui_->endpoint.snapshotCrossfader(audioPosition);
+        QTRY_COMPARE(fader->property("value").toDouble(), audioPosition);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        QCOMPARE(ui_->endpoint.decks(), decks);
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
     void crossfaderAccessibleAtLaptopSizes_data()
@@ -5507,7 +5550,8 @@ private slots:
         QTRY_VERIFY(fader->hasActiveFocus());
         QTest::keyClick(ui_->window, Qt::Key_Left);
         QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
-        QCOMPARE(ui_->endpoint.calls.last().toMap()["action"].toString(), QString("crossfader"));
+        QCOMPARE(ui_->endpoint.calls.last().toMap()["action"].toString(), QString("crossfaderStep"));
+        QCOMPARE(ui_->endpoint.calls.last().toMap()["delta"].toDouble(), -.01);
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 

@@ -2165,9 +2165,8 @@ bool DeckController::submit(audio::RenderCore::Command command)
         fail("Audio output is not ready.");
         return false;
     }
-    const bool global = command.type == audio::RenderCore::Command::Type::MasterGain ||
-                        command.type == audio::RenderCore::Command::Type::Crossfader ||
-                        command.type == audio::RenderCore::Command::Type::CueGain;
+    const bool global = command.type == Type::MasterGain || command.type == Type::Crossfader ||
+                        command.type == Type::CrossfaderStep || command.type == Type::CueGain;
     if (!global && command.deck < replacing_.size() && replacing_[command.deck]) {
         failedTransport();
         fail("Wait for this deck's prepared track to finish installing.");
@@ -2536,6 +2535,18 @@ void DeckController::setCrossfader(double position)
     audio::RenderCore::Command command;
     command.type = audio::RenderCore::Command::Type::Crossfader;
     command.gain = float(position);
+    submit(command);
+}
+
+void DeckController::stepCrossfader(double delta)
+{
+    if (!std::isfinite(delta) || std::abs(delta) > 1.) {
+        fail("Crossfader step must be between minus one and one.");
+        return;
+    }
+    audio::RenderCore::Command command;
+    command.type = audio::RenderCore::Command::Type::CrossfaderStep;
+    command.gain = float(delta);
     submit(command);
 }
 

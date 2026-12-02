@@ -1024,6 +1024,7 @@ public:
         if (!ready()) return false;
         const bool global = command.type == RenderCore::Command::Type::MasterGain ||
                             command.type == RenderCore::Command::Type::Crossfader ||
+                            command.type == RenderCore::Command::Type::CrossfaderStep ||
                             command.type == RenderCore::Command::Type::CueGain;
         if (!global && handoff_.busy() && command.deck == replacementDeck_ &&
             replacementKind_ == SourceHandoff::Kind::Replacement) return false;
@@ -1155,6 +1156,7 @@ public:
             case Type::DeckGain:
             case Type::MasterGain:
             case Type::Crossfader:
+            case Type::CrossfaderStep:
             case Type::EqGain:
                 deferMix = true;
                 break;

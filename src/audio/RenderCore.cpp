@@ -746,6 +746,9 @@ bool RenderCore::apply(const Command& command) noexcept
     case Command::Type::EqGain: return setEqGainDb(command.deck, command.band, command.eqGainDb);
     case Command::Type::MasterGain: return setMasterGain(command.gain);
     case Command::Type::Crossfader: return setCrossfader(command.gain);
+    case Command::Type::CrossfaderStep:
+        if (!std::isfinite(command.gain) || std::abs(command.gain) > 1.F) return false;
+        return setCrossfader(std::clamp(crossfader_ + command.gain, 0.F, 1.F));
     case Command::Type::CuePress: return cuePress(command.deck);
     case Command::Type::CueRelease: return cueRelease(command.deck);
     case Command::Type::HotCue: return hotCue(command.deck, command.hotCue);
