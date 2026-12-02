@@ -104,16 +104,15 @@ def detuned_unison(samples):
     """Distinguish a split oscillator peak from separate notes."""
     import numpy as np
 
-    if len(samples) != WINDOW:
-        return False
-    # The full window resolves close voices that appear as one peak in the
-    # shorter chroma transforms. Use the same upper bound and include bass
-    # fundamentals below the chroma band's 55 Hz floor.
+    length = len(samples)
+    # Use the complete available interval, including a final partial window.
+    # Close voices may resolve across it when they overlap in the shorter
+    # chroma transforms. Include bass fundamentals below the 55 Hz floor.
     signal = samples.astype(np.float64)
     signal -= signal.mean(axis=0)
-    bins = np.fft.rfftfreq(WINDOW, 1 / RATE)
+    bins = np.fft.rfftfreq(length, 1 / RATE)
     band = (bins >= 25) & (bins <= 3520)
-    power = (np.abs(np.fft.rfft(signal * np.hanning(WINDOW)[:, None], axis=0)) ** 2).sum(axis=1)[band]
+    power = (np.abs(np.fft.rfft(signal * np.hanning(length)[:, None], axis=0)) ** 2).sum(axis=1)[band]
     peaks = np.flatnonzero((power[1:-1] > power[:-2]) & (power[1:-1] >= power[2:])) + 1
     if not len(peaks):
         return False
@@ -125,7 +124,7 @@ def detuned_unison(samples):
     curvature = left - 2 * middle + right
     offset = np.divide(.5 * (left - right), curvature,
                        out=np.zeros_like(curvature), where=curvature < 0)
-    center = bins[band][peaks] + RATE / WINDOW * offset
+    center = bins[band][peaks] + RATE / length * offset
     first = center[prominent][0]
     order = np.maximum(1, np.rint(center / first)).astype(int)
     midi = np.rint(69 + 12 * np.log2(first / 440))

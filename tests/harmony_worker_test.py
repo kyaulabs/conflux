@@ -101,7 +101,7 @@ class HarmonyWorkerTest(unittest.TestCase):
 
     def test_detuned_unison_voices_do_not_supply_a_musical_key(self):
         time = np.arange(h.WINDOW) / h.RATE
-        for midi, spread in ((21, 7), (36, 12), (48, 20), (60, 25)):
+        for midi, spread, tail_seconds in ((21, 7, 3.95), (36, 12, 2.5), (48, 20, 1.5), (60, 25, .7)):
             with self.subTest(midi=midi, spread=spread):
                 fundamental = 440 * 2 ** ((midi - 69) / 12)
                 offsets = (-spread, 0, spread)
@@ -122,8 +122,20 @@ class HarmonyWorkerTest(unittest.TestCase):
                 chord = .05 * sum(
                     np.sin(2 * np.pi * fundamental * 2 ** (interval / 12) * harmonic * time)
                     / harmonic for interval in (4, 7) for harmonic in (1, 2, 3))
-                _, rows, _ = records(voices + chord[:, None] * [1., .72])
+                with_chord = voices + chord[:, None] * [1., .72]
+                _, rows, _ = records(with_chord)
                 self.assertEqual(rows[0]["status"], "Estimated")
+
+                tail = round(tail_seconds * h.RATE)
+                intro = cadence()
+                _, rows, _ = records(np.concatenate((intro, voices[:tail])))
+                self.assertEqual((rows[1]["first_frame"], rows[1]["end_frame"]),
+                                 (h.WINDOW, h.WINDOW + tail))
+                self.assertEqual((rows[1]["status"], rows[1]["reason"]),
+                                 ("Ambiguous", "single-pitch-evidence"))
+                self.assertEqual(rows[1]["confidence"], "Unknown")
+                _, rows, _ = records(np.concatenate((intro, with_chord[:tail])))
+                self.assertEqual(rows[1]["status"], "Estimated")
 
     def test_one_noise_burst_does_not_turn_a_sustained_note_into_a_key(self):
         time = np.arange(h.WINDOW) / h.RATE
