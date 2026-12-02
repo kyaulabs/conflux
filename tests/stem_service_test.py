@@ -634,6 +634,90 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue(replacement.closed)
         self.assertFalse(any(event.get("event") in ("chunk", "error") for event in harness.remaining()))
 
+    def test_obsolete_preroll_fault_keeps_completed_seek_target(self):
+        release_target, release_preroll = threading.Event(), threading.Event()
+
+        class Backend:
+            def __init__(self, inject_fault=False):
+                self.inject_fault = inject_fault
+                self.calls = []
+                self.closed = False
+
+            def start(self):
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                self.calls.append(request_id)
+                if self.inject_fault:
+                    release = release_target if request_id == 1 else release_preroll
+                    if not release.wait(4):
+                        raise TimeoutError("test did not release native inference")
+                    if request_id == 2:
+                        raise RuntimeError("obsolete preroll failed")
+                return np.stack((samples, -samples, samples[:, ::-1], samples * np.float32(0.25))), {
+                    "elapsed_ms": 1.0}
+
+            def close(self):
+                self.closed = True
+
+            def abort(self):
+                release_target.set()
+                release_preroll.set()
+
+        def start_service(*backends):
+            instances = iter(backends)
+
+            def factory(*args, **kwargs):
+                kwargs["_backend_factory"] = lambda *_: next(instances)
+                return StemWorker(*args, **kwargs)
+
+            harness = Harness(self, frames=HOP + OVERLAP + 137, worker_factory=factory).start()
+            harness.event("ready")
+            return harness
+
+        frame = HOP + 37
+        reference = start_service(Backend())
+        reference.event("accepted", identifier=reference.send("load", frame=frame))
+        reference_chunk = reference.event("chunk")
+        expected = (reference.directory / reference_chunk["file"]).read_bytes()
+        reference.event("accepted", identifier=reference.ack(reference_chunk))
+        reference.event("complete")
+        reference.close_clean()
+
+        original, replacement = Backend(True), Backend()
+        harness = start_service(original, replacement)
+        self.addCleanup(original.abort)
+        target = harness.event("accepted", identifier=harness.send("load", frame=HOP + OVERLAP))
+        initial = harness.event("runtime")
+        first_request = harness.event("started")
+        self.assertEqual((first_request["generation"], first_request["window_start_frame"]),
+                         (target["generation"], HOP))
+
+        obsolete = harness.event("accepted", identifier=harness.send("seek", frame=HOP + 17))
+        release_target.set()
+        preroll = harness.event("started")
+        self.assertEqual((preroll["generation"], preroll["window_start_frame"], preroll["preroll"]),
+                         (obsolete["generation"], 0, True))
+
+        current = harness.event("accepted", identifier=harness.send("seek", frame=frame))
+        release_preroll.set()
+        restarted = harness.event("runtime")
+        self.assertEqual((restarted["worker_generation"], restarted["replaces_generation"], restarted["ready"]),
+                         (current["generation"], obsolete["generation"], initial["ready"]))
+        self.assertTrue(original.closed)
+
+        chunk = harness.event("chunk")
+        self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["final"]),
+                         (current["generation"], frame, True))
+        self.assertEqual((harness.directory / chunk["file"]).read_bytes(), expected)
+        self.assertEqual(chunk["sha256"], hashlib.sha256(expected).hexdigest())
+        harness.event("accepted", identifier=harness.ack(chunk))
+        self.assertEqual(harness.event("complete")["generation"], current["generation"])
+        self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+        self.assertTrue(replacement.closed)
+        self.assertFalse(any(item["event"] in ("chunk", "error") for item in harness.remaining()))
+        self.assertEqual((chunk["request_id"], original.calls, replacement.calls), (1, [1, 2], [3]))
+
     def test_repeat_seek_serves_completed_obsolete_window_while_native_request_waits(self):
         entered = {index: threading.Event() for index in (2, 3)}
         release = {index: threading.Event() for index in entered}

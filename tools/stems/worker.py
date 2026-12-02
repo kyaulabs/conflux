@@ -696,7 +696,9 @@ class StemWorker:
                 self._opening_weighted_window = None
                 self._weighted_windows.clear()
                 self._weighted_overlaps.clear()
-            self._retained_target = None
+                self._retained_target = None
+            # A parked reply completed before the obsolete inference failed.
+            # Keep it with the other verified PCM across a pinned restart.
             native = self._native
         if native is not None:
             try:
