@@ -46,6 +46,42 @@ class AnalyzeBpmTest(unittest.TestCase):
         self.assertEqual(bpm.remove_fast_subdivisions(beats, true_bars, beat_logits, downbeat_logits, span),
                          (beats, true_bars))
 
+    def test_doubling_can_start_on_a_new_bar_phase(self):
+        period = .275
+        anchor_beats = 13
+        start = 2 * (anchor_beats - 1)
+        end = start + 48
+        slots = [round(slot * period / 2 * bpm.FPS) for slot in range(end + 1)]
+        primary = slots[::2]
+        dense = primary[:anchor_beats] + slots[start + 1:]
+        old_bars = slots[::8]
+        beat_logits = [-9.] * (dense[-1] + 1)
+        for tick in dense:
+            beat_logits[tick] = 4.
+        span = [(0, len(beat_logits))]
+        beats = [tick / bpm.FPS for tick in dense]
+
+        # The older bar phase still has model support. New bars can land on
+        # either a primary beat or a subdivision, including near the window end.
+        for offset in (1, 2, 3, 15):
+            with self.subTest(offset=offset):
+                bar_ticks = sorted(set(old_bars + slots[start + offset:end:4]))
+                bar_logits = [-9.] * len(beat_logits)
+                for tick in bar_ticks:
+                    bar_logits[tick] = 4.
+                bars = [tick / bpm.FPS for tick in bar_ticks]
+                self.assertEqual(bpm.remove_fast_subdivisions(beats, bars, beat_logits, bar_logits, span),
+                                 (beats, bars))
+
+        # A single unexpected downbeat does not establish another bar clock.
+        bar_ticks = sorted(old_bars + [slots[start + 1]])
+        bar_logits = [-9.] * len(beat_logits)
+        for tick in bar_ticks:
+            bar_logits[tick] = 4.
+        self.assertEqual(bpm.remove_fast_subdivisions(
+            beats, [tick / bpm.FPS for tick in bar_ticks], beat_logits, bar_logits, span),
+            ([tick / bpm.FPS for tick in primary], [tick / bpm.FPS for tick in old_bars]))
+
     def test_long_subdivision_passage_rechecks_each_window(self):
         period = .275
         anchor_beats = 13

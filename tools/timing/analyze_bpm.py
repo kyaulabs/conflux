@@ -348,7 +348,9 @@ def subdivision_anchor(frames, downbeats, start):
 
 def subdivision_slots(frames, origin, period, start):
     grid = {}
-    for slot in range(2 * start, 2 * (start + SUBDIVISION_WINDOW_BEATS) + 1):
+    # A four-beat bar on the faster grid can start near the end of this
+    # window and only be corroborated by the next downbeat beyond it.
+    for slot in range(2 * start, 2 * (start + SUBDIVISION_WINDOW_BEATS) + 4):
         predicted = origin + slot * period / 2
         where = bisect_left(frames, predicted)
         choices = frames[max(0, where - 1):where + 1]
@@ -399,6 +401,14 @@ def fast_subdivisions_in_span(frames, downbeats, beat_logits, bar_logits):
             if (len(bar_marks) != 2 or len(half_bars) != 2
                     or not all(subdivision_bar_peak(frame, bar_logits) > 0 for frame in bar_marks)
                     or any(subdivision_bar_peak(frame, bar_logits) > 0 for frame in half_bars)):
+                break
+            # Two decoded and independently supported downbeats one fast bar
+            # apart can establish a new phase even if the old phase persists.
+            original_phase = 2 * bar_phase % 4
+            shifted_bars = {slot for slot, frame in grid.items()
+                            if slot % 4 != original_phase and frame in downbeats
+                            and subdivision_bar_peak(frame, bar_logits) > 0}
+            if any(slot < 2 * stop and slot + 4 in shifted_bars for slot in shifted_bars):
                 break
             mid = [index for index in range(2 * start + 1, 2 * stop, 2)
                    if index in grid and index - 1 in grid and index + 1 in grid]
