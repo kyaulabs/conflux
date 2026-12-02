@@ -1470,7 +1470,7 @@ Item {
                 + (!available ? unavailableReason
                    : stoppingAtEnd ? "Clear the play request and leave the cursor at the end of the track."
                    : surface.deck.playing ? "Pause playback." : "Start playback.")
-            onPressed: surface.controller.setPlaying(surface.deckIndex, !surface.deck.playing)
+            onPressed: surface.controller.togglePlaying(surface.deckIndex)
         }
         Label { anchors.horizontalCenter: parent.horizontalCenter; text: "PLAY / PAUSE"; color: Brand.ConfluxTheme.muted; font.family: Brand.ConfluxTheme.displayFont; font.pixelSize: Brand.ConfluxTheme.textPixels(9) }
     }

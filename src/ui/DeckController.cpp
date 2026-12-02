@@ -2151,8 +2151,8 @@ bool DeckController::submit(audio::RenderCore::Command command)
 {
     using Type = audio::RenderCore::Command::Type;
     const bool transportEndsScratch = command.deck < scratchGestures_.size() &&
-        (command.type == Type::Play || command.type == Type::Pause || command.type == Type::Seek ||
-         command.type == Type::Jog || command.type == Type::CuePress || command.type == Type::HotCue ||
+        (command.type == Type::Play || command.type == Type::Pause || command.type == Type::TogglePlayback ||
+         command.type == Type::Seek || command.type == Type::Jog || command.type == Type::CuePress || command.type == Type::HotCue ||
          command.type == Type::RetrySource);
     const auto failedTransport = [&] {
         if (transportEndsScratch) {
@@ -2418,14 +2418,28 @@ void DeckController::cueRelease(int deck)
 
 void DeckController::setPlaying(int deck, bool playing)
 {
+    using Type = audio::RenderCore::Command::Type;
+    submitPlayback(deck, playing ? Type::Play : Type::Pause);
+}
+
+void DeckController::togglePlaying(int deck)
+{
+    submitPlayback(deck, audio::RenderCore::Command::Type::TogglePlayback);
+}
+
+void DeckController::submitPlayback(int deck, audio::RenderCore::Command::Type type)
+{
     if (deck < 0 || deck >= int(clips_.size()) || !clips_[deck]) {
         fail("Load this deck before playing.");
         return;
     }
     audio::RenderCore::Command command;
-    command.type = playing ? audio::RenderCore::Command::Type::Play : audio::RenderCore::Command::Type::Pause;
+    command.type = type;
     command.deck = std::uint32_t(deck);
-    const auto authorized = playing && residentAuthorizations_[deck].clip == clips_[deck].get() &&
+    // A toggle can start playback. The callback receipt must prove that
+    // this request actually started the same source before recovery is armed.
+    const auto authorized = type != audio::RenderCore::Command::Type::Pause &&
+        residentAuthorizations_[deck].clip == clips_[deck].get() &&
         residentAuthorizations_[deck].phase == ResidentAuthorization::Phase::NextPlay;
     const auto generation = state_.sourceGeneration[deck], revision = state_.transportRevision[deck];
     if (submit(command) && authorized && submitted_ < UINT32_MAX &&

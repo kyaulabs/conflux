@@ -2540,7 +2540,7 @@ void residentScenario(const QString& output, const QString& privateRoot, QJsonAr
         for (int role = 0; role < 4; ++role) controller.setStemGain(0, role, role == 1 ? 1. : 0.);
         await(evidence, [&] { return controller.audioState().stemGain[0] == bassOnly; }, "Bass selection was not acknowledged");
         const auto beforePlay = controller.audioState(); const auto sessions = controller.completedSessions();
-        controller.setPlaying(0, true); const auto playId = controller.submittedCommands();
+        controller.togglePlaying(0); const auto playId = controller.submittedCommands();
         insist(hold()["status"] == "Pending", "First accepted Play waits for a real callback acknowledgement");
         controller.setPlaying(1, true);
         await(evidence, [&] { const auto s = controller.audioState(); return s.residentHold[0].armed &&

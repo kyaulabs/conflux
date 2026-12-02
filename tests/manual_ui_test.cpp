@@ -148,6 +148,12 @@ public:
     void snapshotCueGain(double value) { cue_ = value; emit stateChanged(); }
     void setNumericAcknowledgement(bool value) { acknowledgeNumeric_ = value; }
     void deferCueAcknowledgement() { acknowledgeCue_ = false; }
+    void deferPlaybackAcknowledgement()
+    {
+        acknowledgePlayback_ = false;
+        for (int deck = 0; deck < 2; ++deck)
+            pendingPlayback_[deck] = decks_[deck].toMap()["playing"].toBool();
+    }
     QVariantMap meters() const { return meters_; }
     QVariantMap audioRouting() const { return routing_; }
     QVariantMap recording() const { return recording_; }
@@ -318,9 +324,19 @@ public:
         auto state = decks_[deck].toMap();
         calls.append(QVariantMap{{"action", "playing"}, {"deck", deck}, {"value", playing},
                                  {"previewBefore", state["cuePreview"]}});
+        if (!acknowledgePlayback_) {
+            pendingPlayback_[deck] = playing;
+            return;
+        }
         state["playing"] = playing;
         decks_[deck] = state;
         emit stateChanged();
+    }
+    Q_INVOKABLE void togglePlaying(int deck)
+    {
+        const auto playing = acknowledgePlayback_ ? decks_[deck].toMap()["playing"].toBool()
+                                                   : pendingPlayback_[deck];
+        setPlaying(deck, !playing);
     }
     Q_INVOKABLE void seekSeconds(int deck, double seconds)
     {
@@ -531,6 +547,8 @@ private:
     bool acceptCue_ = true, acceptJog_ = true;
     bool acknowledgeNumeric_ = true;
     bool acknowledgeCue_ = true;
+    bool acknowledgePlayback_ = true;
+    std::array<bool, 2> pendingPlayback_{};
     bool acceptScratchBegin_ = true, acceptScratchMove_ = true;
     quint64 scratchSerial_ = 0;
     std::array<QString, 2> scratchTokens_{};
@@ -4075,6 +4093,34 @@ private slots:
             QCoreApplication::processEvents();
             QCOMPARE(ui_->endpoint.calls.size(), before + 1);
             QVERIFY(!ui_->endpoint.decks()[deck].toMap()["cueHeld"].toBool());
+        }
+    }
+
+    void playAndPauseComposeBeforeAcknowledgement()
+    {
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.snapshotDeck(1, {{"playing", true}});
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.deferPlaybackAcknowledgement();
+        for (int deck = 0; deck < 2; ++deck) {
+            const bool wasPlaying = deck == 1;
+            auto* play = ui_->item(QString("deck%1Play").arg(deck).toUtf8().constData());
+            QTRY_VERIFY(play->isEnabled());
+            play->forceActiveFocus();
+            QTRY_VERIFY(play->hasActiveFocus());
+            const auto before = ui_->endpoint.calls.size();
+            QTest::keyClick(ui_->window, Qt::Key_Space);
+            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(play));
+            QTRY_COMPARE(ui_->endpoint.calls.size(), before + 2);
+            QCOMPARE(ui_->endpoint.decks()[deck].toMap()["playing"].toBool(), wasPlaying);
+            const auto first = ui_->endpoint.calls[before].toMap();
+            const auto second = ui_->endpoint.calls[before + 1].toMap();
+            QCOMPARE(first["deck"].toInt(), deck);
+            QCOMPARE(second["deck"].toInt(), deck);
+            QCOMPARE(first["value"].toBool(), !wasPlaying);
+            QVERIFY2(second["value"].toBool() == wasPlaying,
+                     "Two presses must restore the original playback request");
         }
     }
 

@@ -741,6 +741,7 @@ bool RenderCore::apply(const Command& command) noexcept
     case Command::Type::ResidentHoldCancel: return residentHoldControl(command.deck,AudioResidentHoldCommand::Cancel,command.residentHoldToken,command.transportRevision);
     case Command::Type::Play: return setPlaying(command.deck, true);
     case Command::Type::Pause: return setPlaying(command.deck, false);
+    case Command::Type::TogglePlayback: return setPlaying(command.deck, !isPlaying(command.deck));
     case Command::Type::Seek: return seek(command.deck, command.frame);
     case Command::Type::DeckGain: return setDeckGain(command.deck, command.gain);
     case Command::Type::EqGain: return setEqGainDb(command.deck, command.band, command.eqGainDb);

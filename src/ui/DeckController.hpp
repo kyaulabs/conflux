@@ -104,6 +104,7 @@ public:
                                      const QString& generation, const QString& revision);
     Q_INVOKABLE bool cancelPreparation();
     Q_INVOKABLE void setPlaying(int deck, bool playing);
+    Q_INVOKABLE void togglePlaying(int deck);
     Q_INVOKABLE void seekSeconds(int deck, double seconds);
     Q_INVOKABLE bool jogFrames(int deck, qint64 deltaFrames);
     Q_INVOKABLE QString beginScratch(int deck);
@@ -317,6 +318,7 @@ private:
     void finalizeRecording();
     void poll();
     bool submit(audio::RenderCore::Command command);
+    void submitPlayback(int deck, audio::RenderCore::Command::Type type);
     void submitCueSelection(int deck, audio::RenderCore::Command::Type type);
     bool flushCueReleases();
     bool submitHotCue(int deck, int slot, bool clear);

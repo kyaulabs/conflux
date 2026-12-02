@@ -255,6 +255,42 @@ bool crossfaderMixing()
     return passed;
 }
 
+bool queuedPlaybackTogglesFollowTheAudioOwner()
+{
+    RenderCore core(sourceA, sourceB);
+    TransportQueue queue;
+    if (!require(core.apply({Type::Pause, 0}) && core.apply({Type::Play, 1}),
+                 "Playback toggle fixture did not start"))
+        return false;
+
+    const auto revision = core.transportRevision(0);
+    const auto peerRevision = core.transportRevision(1);
+    if (!require(queue.tryPush({Type::TogglePlayback, 0}) && queue.tryPush({Type::TogglePlayback, 0}),
+                 "Playback request queue did not accept both edges"))
+        return false;
+    Command next;
+    bool passed = require(queue.tryPop(next) && core.apply(next) && core.isPlaying(0) &&
+                              queue.tryPop(next) && core.apply(next) && !core.isPlaying(0) &&
+                              core.transportRevision(0) == revision + 2 &&
+                              core.transportRevision(1) == peerRevision && core.isPlaying(1),
+                          "Pending playback toggles lost order or changed the peer");
+
+    const auto anchor = core.cueFrame(0);
+    passed &= require(core.apply({Type::CuePress, 0}) && core.isCuePreviewing(0),
+                      "Playback toggle fixture could not hold a CUE preview");
+    std::array<float, 2> audio{};
+    passed &= require(core.render(audio) && core.sourceFrame(0) > anchor &&
+                              core.apply({Type::TogglePlayback, 0}) && core.isPlaying(0) &&
+                              !core.isCuePreviewing(0) && core.apply({Type::CueRelease, 0}) &&
+                              core.sourceFrame(0) > anchor,
+                      "Playback toggle did not promote the held preview without rewinding");
+    const auto eof = core.sourceFrames(0);
+    passed &= require(core.apply({Type::Seek, 0, eof}) && core.apply({Type::TogglePlayback, 0}) &&
+                              !core.isPlaying(0) && core.sourceFrame(0) == eof && core.isPlaying(1),
+                      "Clearing the play request at EOF moved the cursor or affected the peer");
+    return passed;
+}
+
 bool commandsAndRejectedState()
 {
     bool passed = true;
@@ -309,7 +345,7 @@ bool commandsAndRejectedState()
         passed &= reject([&] { return actual.apply({Type::MasterGain, 0, 0, bad}); });
         passed &= reject([&] { return actual.apply({Type::Crossfader, 0, 0, bad}); });
     }
-    for (const Command bad : {Command{Type::Play, 2}, Command{Type::Pause, 2},
+    for (const Command bad : {Command{Type::Play, 2}, Command{Type::Pause, 2}, Command{Type::TogglePlayback, 2},
                               Command{Type::Seek, 2, 0}, Command{Type::DeckGain, 2, 0, .5F},
                               Command{Type::Seek, 0, 1025}, Command{static_cast<Type>(255), 0}})
         passed &= reject([&] { return actual.apply(bad); });
@@ -500,6 +536,7 @@ int main()
         passed &= numericHeadroomAndFiniteOverflow();
         passed &= crossfaderMixing();
         passed &= commandsAndRejectedState();
+        passed &= queuedPlaybackTogglesFollowTheAudioOwner();
         passed &= legacyAndPartitionParity();
         passed &= queueCapacityAndWrap();
         passed &= queueConcurrentFIFO();
