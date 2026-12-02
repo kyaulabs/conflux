@@ -100,8 +100,8 @@ def single_pitch_evidence(blocks, frequencies):
                for _, spectrum in unresolved)
 
 
-def detuned_unison(samples):
-    """Distinguish a split oscillator peak from separate notes."""
+def harmonic_peaks(samples):
+    """Resolve the prepared interval's spectral peaks."""
     import numpy as np
 
     length = len(samples)
@@ -115,16 +115,23 @@ def detuned_unison(samples):
     power = (np.abs(np.fft.rfft(signal * np.hanning(length)[:, None], axis=0)) ** 2).sum(axis=1)[band]
     peaks = np.flatnonzero((power[1:-1] > power[:-2]) & (power[1:-1] >= power[2:])) + 1
     if not len(peaks):
-        return False
+        return np.empty(0), np.empty(0)
     weight = power[peaks]
-    prominent = weight >= .0025 * weight.sum()
-    if not prominent.any():
-        return False
     left, middle, right = np.log(np.maximum(power[peaks[:, None] + [-1, 0, 1]], 1e-300)).T
     curvature = left - 2 * middle + right
     offset = np.divide(.5 * (left - right), curvature,
                        out=np.zeros_like(curvature), where=curvature < 0)
     center = bins[band][peaks] + RATE / length * offset
+    return center, weight
+
+
+def detuned_unison(center, weight):
+    """Distinguish a split oscillator peak from separate notes."""
+    import numpy as np
+
+    prominent = weight >= .0025 * weight.sum()
+    if not prominent.any():
+        return False
     first = center[prominent][0]
     order = np.maximum(1, np.rint(center / first)).astype(int)
     midi = np.rint(69 + 12 * np.log2(first / 440))
@@ -146,6 +153,30 @@ def detuned_unison(samples):
     expected = order[:, None] * np.array(recurring)
     supported = (np.abs(center[:, None] - expected) <= np.maximum(.32, expected * .00175)).any(axis=1)
     return bool(weight[supported].sum() >= .98 * weight.sum())
+
+
+def root_and_fifth(center, weight):
+    """Detect when octaves and overtones can explain a power chord."""
+    import numpy as np
+
+    total = weight.sum()
+    prominent = weight >= .0075 * total
+    if prominent.sum() < 3:
+        return False
+    first = center[prominent][0]
+    interval = (12 * np.log2(center / first)) % 12
+    fifths = center[prominent & ((np.abs(interval - 7) <= .26) | (np.abs(interval - 5) <= .26))]
+
+    def series(frequency):
+        expected = np.maximum(1, np.rint(center / frequency)) * frequency
+        return np.abs(center - expected) <= np.maximum(.35, expected * .00175)
+
+    root = series(first)
+    for fifth in fifths:
+        covered = root | series(fifth)
+        if covered[prominent].all() and weight[covered].sum() >= .98 * total:
+            return True
+    return False
 
 
 def window_result(raw,first,end):
@@ -211,10 +242,16 @@ def window_result(raw,first,end):
     if int(np.count_nonzero(chroma>=chroma.max()*.1))<3:
         result.update(status='Ambiguous',reason='insufficient-key-context')
     elif candidates[0]['correlation']>=.6 and candidates[0]['correlation']-candidates[1]['correlation']>=.1:
-        if single_pitch_evidence(active,band_frequencies) or detuned_unison(samples):
-            result.update(status='Ambiguous',reason='single-pitch-evidence')
+        if single_pitch_evidence(active, band_frequencies):
+            result.update(status='Ambiguous', reason='single-pitch-evidence')
         else:
-            result.update(status='Estimated',reason='profile-match')
+            centers, weights = harmonic_peaks(samples)
+            if detuned_unison(centers, weights):
+                result.update(status='Ambiguous', reason='single-pitch-evidence')
+            elif root_and_fifth(centers, weights):
+                result.update(status='Ambiguous', reason='root-and-fifth-evidence')
+            else:
+                result.update(status='Estimated', reason='profile-match')
     else:result.update(status='Ambiguous',reason='competing-keys')
     return result
 

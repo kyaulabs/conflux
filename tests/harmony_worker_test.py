@@ -70,6 +70,25 @@ class HarmonyWorkerTest(unittest.TestCase):
         _,rows,_=records(np.column_stack((mono,mono)).astype('<f4'))
         self.assertIn(rows[0]['status'],('Ambiguous','Unknown'))
 
+    def test_low_power_chord_does_not_claim_a_mode(self):
+        for seconds in (1.15, 4.0):
+            with self.subTest(seconds=seconds):
+                time = np.arange(round(seconds * h.RATE)) / h.RATE
+                stereo = np.zeros((len(time), 2))
+                envelope = np.minimum(1., np.minimum(time, seconds - time) * 140)
+                for index, (offset, gain, channels) in enumerate((
+                        (0, 1., (1., .62)), (7, .83, (.68, -.96)), (12, .48, (.8, .7)))):
+                    root = 440 * 2 ** ((29 + offset - 69) / 12)
+                    signal = sum(np.sin(2 * np.pi * root * order * time + .13 * order * index)
+                                 / order ** .64 for order in range(1, 13))
+                    stereo += (signal * gain * envelope * .05)[:, None] * channels
+                _, rows, _ = records(stereo.astype("<f4"))
+                result, = rows
+                self.assertEqual((result["status"], result["reason"]),
+                                 ("Ambiguous", "root-and-fifth-evidence"))
+                self.assertEqual(result["confidence"], "Unknown")
+                self.assertEqual(len(result["candidates"]), 2)
+
     def test_sustained_note_overtones_do_not_supply_a_musical_key(self):
         time = np.arange(h.WINDOW) / h.RATE
         for midi, harmonics, exponent in ((60, range(1, 17), .5), (48, range(2, 9), 1.)):

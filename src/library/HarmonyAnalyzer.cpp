@@ -78,9 +78,9 @@ bool validWindow(const HarmonyWindow& window) noexcept
         return window.status == "Ambiguous" && window.reason == "insufficient-key-context";
     const bool matched = window.candidates[0].correlation >= .6 &&
         window.candidates[0].correlation - window.candidates[1].correlation >= .1;
-    // A coherent single pitch can explain multiple chroma bins. This
-    // source-side guard may withhold a match, never promote a weak score.
-    if (window.reason == "single-pitch-evidence")
+    // Source-side harmonic checks may withhold an otherwise valid
+    // profile match when octave and overtone energy explains the chroma.
+    if (window.reason == "single-pitch-evidence" || window.reason == "root-and-fifth-evidence")
         return matched && window.status == "Ambiguous";
     return matched ? window.status == "Estimated" && window.reason == "profile-match" :
         window.status == "Ambiguous" && window.reason == "competing-keys";

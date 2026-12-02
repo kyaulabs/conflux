@@ -152,6 +152,10 @@ for i in range(count):
             row.update(status='Ambiguous',reason='single-pitch-evidence')
         if MODE=='single-pitch-estimated':row['reason']='single-pitch-evidence'
         if MODE=='single-pitch-weak':row['candidates'][0]['correlation']=.55
+        if MODE in ('root-fifth-ambiguous','root-fifth-weak','root-fifth-estimated'):
+            row['reason']='root-and-fifth-evidence'
+            if MODE!='root-fifth-estimated':row['status']='Ambiguous'
+            if MODE=='root-fifth-weak':row['candidates'][0]['correlation']=.55
     if MODE=='overlap':row['first_frame']=1
     if MODE=='confidence':row['confidence']='High'
     if MODE=='nan' and row['candidates']:row['candidates'][0]['correlation']=float('nan')
@@ -2406,12 +2410,12 @@ private slots:
         // including when callers pass an in-memory map directly to the query.
         for (const auto* mode : {"sparse-estimated", "flat-estimated", "sparse-competing", "wrong-context",
                                  "flat-ambiguous", "matched-competing", "wrong-non-tonal", "weak-estimated",
-                                 "single-pitch-weak", "single-pitch-estimated"}) {
+                                 "single-pitch-weak", "single-pitch-estimated", "root-fifth-weak", "root-fifth-estimated"}) {
             fixture.setMode(mode);
             const auto failed = conflux::library::analyzeHarmony(*fixture.pcm, fixture.engine);
             QCOMPARE(failed.status, QString("Failed")); QVERIFY(failed.windows.empty());
         }
-        for (const auto* mode : {"sparse-ambiguous", "flat-unknown", "competing-good", "single-pitch-ambiguous"}) {
+        for (const auto* mode : {"sparse-ambiguous", "flat-unknown", "competing-good", "single-pitch-ambiguous", "root-fifth-ambiguous"}) {
             fixture.setMode(mode);
             const auto accepted = conflux::library::analyzeHarmony(*fixture.pcm, fixture.engine);
             QCOMPARE(accepted.status, QString("Estimated"));
