@@ -19,7 +19,7 @@ import argparse
 from bisect import bisect_left, bisect_right
 from collections import Counter
 import hashlib
-from itertools import pairwise
+from itertools import groupby, pairwise
 import json
 import math
 import os
@@ -655,25 +655,33 @@ def fast_quantized_period(beat_frames, periods):
 def summarize_beats(seconds, frames, gap_starts=(), *, silent_cores=()):
     beat_frames = source_beat_frames(seconds, frames)
     unmeasured = unmeasured_intervals(beat_frames, silent_cores)
-    if not any(unmeasured) and not gap_starts:
-        period = fast_quantized_period(beat_frames, [b - a for a, b in pairwise(beat_frames)])
-        if period is not None:
-            return (None if period < RATE * 15 // 100 else round(60 * RATE / period, 1)), len(beat_frames)
     periods = []
-    for index, (first, last) in enumerate(zip(beat_frames, beat_frames[1:]), 1):
-        period = last - first
-        # Use the same supported range as the deck's source-local tempo.
-        # Store an explicit gap so a window cannot bridge a silent break.
-        if (unmeasured[index] or not RATE * 15 // 100 <= period <= RATE * 3 or
-                (gap_starts and bisect_right(gap_starts, first) != bisect_right(gap_starts, last))):
-            periods.append(None)
-        else:
-            periods.append(period)
-    measured = [period for period in periods if period is not None]
+    for index, (first, last) in enumerate(pairwise(beat_frames), 1):
+        # An unsupported edge separates audible passages before fitting.
+        crosses_gap = gap_starts and bisect_right(gap_starts, first) != bisect_right(gap_starts, last)
+        periods.append(None if unmeasured[index] or crosses_gap else last - first)
+
+    fastest = RATE * 15 // 100
+    tick = RATE // FPS
+    short = fastest // tick * tick
+    summary_periods = [period if period is not None and fastest <= period <= RATE * 3 else None
+                       for period in periods]
+    position = 0
+    # Fit each contiguous run before removing short rounded periods. A miss,
+    # a measured change outside this band, or a confirmed gap ends the run.
+    for compatible, run in groupby(periods, key=lambda period: period in (short, short + tick)):
+        segment = list(run)
+        end = position + len(segment)
+        if compatible:
+            fitted = fast_quantized_period(beat_frames[position:end + 1], segment)
+            if fitted is not None:
+                summary_periods[position:end] = [fitted if fitted >= fastest else None] * len(segment)
+        position = end
+    measured = [period for period in summary_periods if period is not None]
     if not measured:
         return None, len(beat_frames)
-    steady = steady_tempo_period(periods, statistics.median(measured), len(measured))
-    if steady is None and len(measured) == len(periods):
+    steady = steady_tempo_period(summary_periods, statistics.median(measured), len(measured))
+    if steady is None and len(measured) == len(periods) and summary_periods == periods:
         steady = short_steady_period(beat_frames)
     summary = 60 * RATE / steady if steady is not None else statistics.median(60 * RATE / period for period in measured)
     return round(summary, 1), len(beat_frames)

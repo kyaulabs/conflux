@@ -156,7 +156,34 @@ class AnalyzeBpmTest(unittest.TestCase):
         # The same clock must not be fitted across a withheld timing interval.
         beats = [round(i * 7.5) / bpm.FPS for i in range(24)]
         frames = round((beats[-1] + 1.) * bpm.RATE)
-        self.assertEqual(bpm.summarize_beats(beats, frames, (round(beats[13] * bpm.RATE),))[0], 375.)
+        self.assertEqual(bpm.summarize_beats(beats, frames, (round(beats[12] * bpm.RATE),))[0], 375.)
+
+    def test_fast_passages_survive_an_unmeasured_interval_or_different_tempo(self):
+        def clock(count, target=399, start_tick=50):
+            return [round(start_tick + i * 60 * bpm.FPS / target) / bpm.FPS for i in range(count)]
+
+        fast = clock(90)
+        intro = [1. + i / 2 for i in range(10)]
+        first = clock(48)
+        second = clock(48, start_tick=800)
+        for name, beats, gaps, silence in (
+                ("missed prediction", fast[:43] + fast[44:], (), ()),
+                ("decoder gap", first + second, (12 * bpm.RATE,), ()),
+                ("silent core", first + second, (), ((9 * bpm.RATE, 15 * bpm.RATE),)),
+                ("slower intro", intro + clock(100, start_tick=350), (), ())):
+            with self.subTest(name=name):
+                summary, count = bpm.summarize_beats(beats, 30 * bpm.RATE, gaps, silent_cores=silence)
+                self.assertEqual(count, len(beats))
+                self.assertAlmostEqual(summary, 399., delta=.6)
+
+        # Neither supported flank should borrow the other tempo. An excessive
+        # inferred tempo is discarded even when another passage is admissible.
+        different = clock(48, target=395) + clock(48, target=400, start_tick=800)
+        summary, _ = bpm.summarize_beats(different, 30 * bpm.RATE, (12 * bpm.RATE,))
+        self.assertAlmostEqual(summary, 397.5, delta=.6)
+        excessive = clock(48, target=415, start_tick=350)
+        self.assertEqual(bpm.summarize_beats(intro + excessive, 30 * bpm.RATE, (6 * bpm.RATE,)),
+                         (120., len(intro) + len(excessive)))
 
     def test_summary_averages_quantized_intervals_on_a_steady_track(self):
         # The 122 BPM positions alternate between 480 ms and 500 ms gaps at
