@@ -267,6 +267,26 @@ public:
         preparedGeneration_ = ownerGeneration_;
         return view;
     }
+    bool canReadPreparedLinear(std::size_t frames) noexcept
+    {
+        if (stream_.cacheLoop || !frames || frames > blockFrames) return false;
+        const auto view = peekPrepared();
+        if (!view || view.errorCode || view.terminal) return false;
+        if (view.frames >= frames) return true;
+
+        const auto first = consumed_.load(std::memory_order_relaxed);
+        const auto end = written_.load(std::memory_order_acquire);
+        for (auto position = first; position < end && position - first < slotCount; ++position) {
+            const auto& slot = slots_[position % liveSlotCount];
+            if (slot.generation != ownerGeneration_ || slot.error) return false;
+            const auto available = slot.frames - (position == first ? offset_ : 0U);
+            if (available >= frames) return true;
+            // A terminal packet with PCM needs another iteration to consume EOF.
+            if (slot.terminal) return !available || position - first + 1U < slotCount;
+            frames -= available;
+        }
+        return false;
+    }
     bool consume(std::size_t frames) noexcept
     {
         const auto view = peek();
@@ -805,6 +825,7 @@ bool PreparedTempoSource::outputConfigurationCurrent() const noexcept { return i
 bool PreparedTempoSource::cancel() noexcept { return impl_->cancel(); }
 PreparedTempoSource::View PreparedTempoSource::peek() noexcept { return impl_->peek(); }
 PreparedTempoSource::View PreparedTempoSource::peekPrepared() noexcept { return impl_->peekPrepared(); }
+bool PreparedTempoSource::canReadPreparedLinear(std::size_t frames) noexcept { return impl_->canReadPreparedLinear(frames); }
 bool PreparedTempoSource::consume(std::size_t frames) noexcept { return impl_->consume(frames); }
 double PreparedTempoSource::nominalPosition() const noexcept { return impl_->nominalPosition(); }
 std::uint64_t PreparedTempoSource::loopWraps() const noexcept { return impl_->ownerWraps_; }

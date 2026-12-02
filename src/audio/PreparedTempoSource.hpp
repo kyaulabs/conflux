@@ -103,6 +103,9 @@ public:
     // once per generation, or a shorter EOF/error. Never consumes PCM and
     // never reprimes later reads. Same single-owner borrow rules as peek().
     View peekPrepared() noexcept;
+    // Linear queue only. Check that one bounded read can supply the requested
+    // PCM, or a nonempty shorter tail ending at clean EOF, without consuming it.
+    bool canReadPreparedLinear(std::size_t frames) noexcept;
     // Acknowledge only the returned prefix; reject over-consumption unchanged.
     // consume(0) acknowledges a zero-frame EOF/error marker. Finished becomes
     // true only after EOF consumption, after every queued actual tail frame.

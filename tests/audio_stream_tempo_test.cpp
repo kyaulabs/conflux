@@ -330,12 +330,25 @@ void readyPrefixAtLowReserve(std::size_t remainingSlots)
         const auto packet = source.peekPrepared();
         require(packet.frames == PreparedTempoSource::blockFrames, "Retained reserve was fragmented");
         exact(packet, first);
-        require(source.consume(packet.frames), "Cannot drain the retained reserve");
+        if (first + packet.frames == reserve) {
+            constexpr std::size_t suffix = 64;
+            require(source.consume(packet.frames - suffix), "Cannot drain the continuous block prefix");
+            const auto cursor = source.nominalPosition();
+            require(source.canReadPreparedLinear(suffix + readyFrames) &&
+                    !source.canReadPreparedLinear(suffix + readyFrames + 1) &&
+                    source.nominalPosition() == cursor,
+                    "Readiness did not add the current slot remainder and the fragmented next slot");
+            require(source.consume(suffix), "Cannot drain the continuous block suffix");
+        } else require(source.consume(packet.frames), "Cannot drain the retained reserve");
     }
     const auto view = source.peekPrepared();
     require(view.frames == readyFrames, "Ready prefix withheld when the active queue ran low");
     exact(view, reserve);
-    require(source.consume(view.frames) && !source.peekPrepared(), "Ready prefix was duplicated");
+    require(source.canReadPreparedLinear(readyFrames) && !source.canReadPreparedLinear(readyFrames + 1) &&
+            source.nominalPosition() == double(reserve),
+            "Linear readiness counted missing PCM or consumed the fragment");
+    require(source.consume(view.frames) && !source.peekPrepared() && !source.canReadPreparedLinear(1),
+            "Ready prefix was duplicated");
 }
 void preparedTerminal()
 {
@@ -343,15 +356,19 @@ void preparedTerminal()
     PreparedTempoSource shortSource(shortInput.descriptor());
     require(shortSource.request(0, 0, false), "Short prepared request rejected");
     auto view = preparedNext(shortSource); exact(view, 0);
-    require(view.frames == 31 && !view.terminal && shortSource.consume(31),
+    require(view.frames == 31 && !view.terminal &&
+            shortSource.canReadPreparedLinear(PreparedTempoSource::blockFrames) &&
+            shortSource.nominalPosition() == 0 && shortSource.consume(31),
             "A short source was stranded waiting for a full startup queue");
     view = preparedNext(shortSource);
     require(view.terminal && !view.frames && shortSource.consume(0) && shortSource.status().finished,
             "Short prepared EOF was lost or consumed before its audio");
     require(shortSource.request(31, 0, false), "Exact prepared EOF request rejected");
     view = preparedNext(shortSource);
-    require(view.terminal && !view.frames && shortSource.consume(0) && shortSource.status().finished,
-            "An empty EOF waited for a full startup queue");
+    require(view.terminal && !view.frames &&
+            !shortSource.canReadPreparedLinear(PreparedTempoSource::blockFrames) &&
+            shortSource.consume(0) && shortSource.status().finished,
+            "An empty EOF counted as returnable PCM or waited for a full startup queue");
     shortSource.stop();
 
     Input partialFailure; partialFailure.leaves = 1; partialFailure.maximumRead = 37;
@@ -384,8 +401,8 @@ void preparedTerminal()
     require(view.frames == PreparedTempoSource::blockFrames && faulty.consume(view.frames),
             "A startup error discarded an already queued valid prefix");
     view = preparedNext(faulty);
-    require(view.errorCode == EIO && !view.terminal && !view.frames && faulty.consume(0) &&
-                !faulty.status().finished && faulty.errorCode() == EIO,
+    require(view.errorCode == EIO && !view.terminal && !view.frames && !faulty.canReadPreparedLinear(1) &&
+                faulty.consume(0) && !faulty.status().finished && faulty.errorCode() == EIO,
             "Startup failure was hidden or reported as successful EOF");
     faulty.stop();
 }

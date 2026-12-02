@@ -997,7 +997,10 @@ AudioReadResult PreparedPlayback::readResidentTempo(std::span<float> output) noe
     // The immutable view ends at OUT. A source read can cross it once.
     for (std::size_t part = 0; part < 2 && result.frames < wanted; ++part) {
         if (live_->holdOffset == length) {
-            if (live_->holdExit && !live_->code() && !tempoSource_->errorCode()) {
+            // Return at OUT only when linear PCM can complete this block (or
+            // reach EOF). An isolated fragment must not end an audible hold.
+            if (live_->holdExit && !live_->code() && !tempoSource_->errorCode() &&
+                tempoSource_->canReadPreparedLinear(wanted - result.frames)) {
                 const auto offset = result.frames;
                 const auto linear = readTempo(output.subspan(offset*2));
                 if (linear.frames || bank_->hasReadFailure()) {
