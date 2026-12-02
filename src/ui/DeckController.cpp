@@ -2721,12 +2721,23 @@ void DeckController::setCueGain(double gain)
 
 void DeckController::setCueSelected(int deck, bool selected)
 {
+    using Type = audio::RenderCore::Command::Type;
+    submitCueSelection(deck, selected ? Type::CueOn : Type::CueOff);
+}
+
+void DeckController::toggleCueSelected(int deck)
+{
+    submitCueSelection(deck, audio::RenderCore::Command::Type::CueToggle);
+}
+
+void DeckController::submitCueSelection(int deck, audio::RenderCore::Command::Type type)
+{
     if (deck < 0 || deck >= int(clips_.size()) || !clips_[deck]) {
         fail("Load this deck before selecting headphone cue.");
         return;
     }
     audio::RenderCore::Command command;
-    command.type = selected ? audio::RenderCore::Command::Type::CueOn : audio::RenderCore::Command::Type::CueOff;
+    command.type = type;
     command.deck = std::uint32_t(deck);
     submit(command);
 }

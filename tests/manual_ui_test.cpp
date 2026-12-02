@@ -450,12 +450,12 @@ public:
     { calls.append(QVariantMap{{"action", "masterTempo"}, {"deck", deck}}); }
     Q_INVOKABLE void resetTempo(int deck)
     { calls.append(QVariantMap{{"action", "tempoReset"}, {"deck", deck}}); }
-    Q_INVOKABLE void setCueSelected(int deck, bool selected)
+    Q_INVOKABLE void toggleCueSelected(int deck)
     {
-        calls.append(QVariantMap{{"action", "cueSelected"}, {"deck", deck}, {"value", selected}});
+        calls.append(QVariantMap{{"action", "cueToggle"}, {"deck", deck}});
         if (!acknowledgeCue_) return;
         auto state = decks_[deck].toMap();
-        state["cueSelected"] = selected;
+        state["cueSelected"] = !state["cueSelected"].toBool();
         decks_[deck] = state;
         emit stateChanged();
     }
@@ -5899,13 +5899,12 @@ private slots:
             QTest::keyClick(ui_->window, Qt::Key_Space);
             QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
             auto call = ui_->endpoint.calls.last().toMap();
-            QCOMPARE(call["action"].toString(), QString("cueSelected"));
+            QCOMPARE(call["action"].toString(), QString("cueToggle"));
             QCOMPARE(call["deck"].toInt(), deck);
-            QVERIFY(call["value"].toBool());
             QTRY_VERIFY(cue->property("checked").toBool());
             QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(cue));
             QTRY_COMPARE(ui_->endpoint.calls.size(), before + 2);
-            QVERIFY(!ui_->endpoint.calls.last().toMap()["value"].toBool());
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["action"].toString(), QString("cueToggle"));
             QTRY_VERIFY(!cue->property("checked").toBool());
         }
         auto* gain = ui_->item("cueGain");
@@ -5959,9 +5958,8 @@ private slots:
                 }
                 QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
                 const auto call = ui_->endpoint.calls.last().toMap();
-                QCOMPARE(call["action"].toString(), QString("cueSelected"));
+                QCOMPARE(call["action"].toString(), QString("cueToggle"));
                 QCOMPARE(call["deck"].toInt(), deck);
-                QCOMPARE(call["value"].toBool(), selected);
                 QCOMPARE(cue->property("checked").toBool(), !selected);
                 QCOMPARE(accessible->state().checked, !selected);
                 ui_->endpoint.snapshotDeck(deck, {{"cueSelected", selected}});
@@ -5975,6 +5973,37 @@ private slots:
             action->doAction(QAccessibleActionInterface::toggleAction());
             QCOMPARE(ui_->endpoint.calls.size(), before);
             QVERIFY(!cue->property("checked").toBool());
+        }
+    }
+
+    void headphoneCueDoublePressBeforeAcknowledgement()
+    {
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.deferCueAcknowledgement();
+        for (int deck = 0; deck < 2; ++deck) {
+            auto* cue = ui_->item(QString("deck%1CueSelect").arg(deck).toUtf8().constData());
+            QTRY_VERIFY(cue->isEnabled());
+            cue->forceActiveFocus();
+            QTRY_VERIFY(cue->hasActiveFocus());
+            const auto before = ui_->endpoint.calls.size();
+            QTest::keyClick(ui_->window, Qt::Key_Space);
+            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(cue));
+            QTRY_COMPARE(ui_->endpoint.calls.size(), before + 2);
+            QVERIFY(!cue->property("checked").toBool());
+            bool selected = false;
+            for (auto index = before; index < before + 2; ++index) {
+                const auto call = ui_->endpoint.calls[index].toMap();
+                QCOMPARE(call["deck"].toInt(), deck);
+                if (call["action"] == "cueToggle")
+                    selected = !selected;
+                else {
+                    QCOMPARE(call["action"].toString(), QString("cueSelected"));
+                    selected = call["value"].toBool();
+                }
+            }
+            QVERIFY2(!selected, "Two cue presses must restore the original audio-owner selection");
         }
     }
 

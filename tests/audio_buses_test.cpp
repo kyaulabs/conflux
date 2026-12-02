@@ -316,19 +316,21 @@ bool retainedCuePreservesMasterAcrossOrderedChanges()
     const auto originalCue = cue;
     const auto originalMeters = retained.meters();
     const auto calls = readA.calls + readB.calls;
-    const std::array first{Command{Type::CueOff, 0}, Command{Type::CueGain, 0, 0, .31F}};
-    const std::array invalid{Command{Type::CueOff, 1}, Command{Type::Seek, 0, 768}};
-    const std::array second{Command{Type::CueOn, 0}, Command{Type::CueOff, 1}};
+    const std::array first{Command{Type::CueToggle, 0}, Command{Type::CueGain, 0, 0, .31F}};
+    const std::array invalid{Command{Type::CueToggle, 1}, Command{Type::Seek, 0, 768}};
+    const std::array second{Command{Type::CueToggle, 0}, Command{Type::CueToggle, 0},
+                            Command{Type::CueToggle, 1}, Command{Type::CueToggle, 0}};
     bool passed = require(!retained.remixCue(held, invalid, cue) && sameBits(cue, originalCue) &&
                           sameMeters(retained.meters(), originalMeters) && retained.isCueSelected(1),
                           "a mixed transport batch partially modified retained CUE");
 
     passed &= require(retained.remixCue(held, first, cue) && retained.remixCue(held, second, cue),
                       "successive CUE changes could not update the same retained block");
-    for (const auto& command : first)
-        passed &= require(reference.apply(command), "normal CUE command was rejected");
-    for (const auto& command : second)
-        passed &= require(reference.apply(command), "normal second CUE command was rejected");
+    passed &= require(reference.setCueSelected(0, false) && reference.setCueGain(.31F) &&
+                      reference.setCueSelected(0, true) && reference.setCueSelected(0, false) &&
+                      reference.setCueSelected(1, false) && reference.setCueSelected(0, true) &&
+                      retained.isCueSelected(0) && !retained.isCueSelected(1),
+                      "queued CUE toggles did not apply in order to the audio owner's selection");
     passed &= require(reference.renderBuses(referenceMaster, referenceCue) && sameBits(master, referenceMaster) &&
                       sameBits(cue, referenceCue) && sameMeters(retained.meters(), reference.meters()) &&
                       retained.sourceFrame(0) == reference.sourceFrame(0) &&

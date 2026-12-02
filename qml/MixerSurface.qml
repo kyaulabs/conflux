@@ -181,7 +181,7 @@ Rectangle {
                             focusPolicy: Qt.StrongFocus
                             function requestSelection() {
                                 if (enabled)
-                                    root.controller.setCueSelected(strip.audioDeck, !Boolean(strip.deck.cueSelected))
+                                    root.controller.toggleCueSelected(strip.audioDeck)
                             }
                             onClicked: requestSelection()
                             Accessible.checkable: true

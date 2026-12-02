@@ -41,7 +41,7 @@ public:
     };
 
     struct Command {
-        enum class Type { Play, Pause, Seek, DeckGain, MasterGain, CuePress, CueRelease, HotCue, HotCueClear, CueOn, CueOff, CueGain, Jog, StemGain, RetrySource, Crossfader, LoopIn, LoopOut, LoopToggle, TempoPercent, MasterTempo, TempoReset, ScratchBegin, ScratchMove, ScratchEnd, EqGain, ResidentHoldArm, ResidentHoldEnter, ResidentHoldExit, ResidentHoldCancel, CrossfaderStep };
+        enum class Type { Play, Pause, Seek, DeckGain, MasterGain, CuePress, CueRelease, HotCue, HotCueClear, CueOn, CueOff, CueGain, Jog, StemGain, RetrySource, Crossfader, LoopIn, LoopOut, LoopToggle, TempoPercent, MasterTempo, TempoReset, ScratchBegin, ScratchMove, ScratchEnd, EqGain, ResidentHoldArm, ResidentHoldEnter, ResidentHoldExit, ResidentHoldCancel, CrossfaderStep, CueToggle };
         Type type = Type::Play;
         std::uint32_t deck = 0;
         std::uint64_t frame = 0;

@@ -755,6 +755,7 @@ bool RenderCore::apply(const Command& command) noexcept
     case Command::Type::HotCueClear: return clearHotCue(command.deck, command.hotCue);
     case Command::Type::CueOn: return setCueSelected(command.deck, true);
     case Command::Type::CueOff: return setCueSelected(command.deck, false);
+    case Command::Type::CueToggle: return setCueSelected(command.deck, !isCueSelected(command.deck));
     case Command::Type::CueGain: return setCueGain(command.gain);
     case Command::Type::Jog: return jog(command.deck, command.deltaFrames);
     case Command::Type::StemGain: return setStemGain(command.deck, command.stem, command.gain);
@@ -858,8 +859,8 @@ bool RenderCore::remixCue(CueBlock& held, std::span<const Command> commands, std
         if (command.type == Type::CueGain) {
             if (!std::isfinite(command.gain) || command.gain < 0.F || command.gain > 1.F)
                 return false;
-        } else if ((command.type != Type::CueOn && command.type != Type::CueOff) || command.deck >= deckCount ||
-                   !decks_[command.deck].source.frames) {
+        } else if ((command.type != Type::CueOn && command.type != Type::CueOff && command.type != Type::CueToggle) ||
+                   command.deck >= deckCount || !decks_[command.deck].source.frames) {
             return false;
         }
     }

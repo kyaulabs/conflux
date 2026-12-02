@@ -3228,6 +3228,8 @@ private slots:
             controller.setCueSelected(deck, true);
             controller.setCueSelected(deck, false);
             QVERIFY(!controller.error().isEmpty());
+            controller.toggleCueSelected(deck);
+            QVERIFY(!controller.error().isEmpty());
         }
         controller.configureAudioRouting("missing", "missing", {}, {});
         QVERIFY(!controller.error().isEmpty());

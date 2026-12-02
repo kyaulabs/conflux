@@ -128,6 +128,7 @@ public:
     Q_INVOKABLE void resetTempo(int deck);
     Q_INVOKABLE void setCueGain(double gain);
     Q_INVOKABLE void setCueSelected(int deck, bool selected);
+    Q_INVOKABLE void toggleCueSelected(int deck);
     Q_INVOKABLE void refreshAudioRouting();
     // Empty master keys select the current default; empty cue keys disable cue.
     Q_INVOKABLE void configureAudioRouting(const QString& masterLeft, const QString& masterRight,
@@ -316,6 +317,7 @@ private:
     void finalizeRecording();
     void poll();
     bool submit(audio::RenderCore::Command command);
+    void submitCueSelection(int deck, audio::RenderCore::Command::Type type);
     bool flushCueReleases();
     bool submitHotCue(int deck, int slot, bool clear);
     struct ScratchIdentity {

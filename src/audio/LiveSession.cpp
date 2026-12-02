@@ -1150,6 +1150,7 @@ public:
             switch (command.type) {
             case Type::CueOn:
             case Type::CueOff:
+            case Type::CueToggle:
             case Type::CueGain:
                 pending[cueCount++] = command;
                 break;
