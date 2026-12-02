@@ -990,20 +990,26 @@ class StemWorker:
                 return
             if start and len(self._weighted_windows) >= _SEEK_CACHE_WINDOWS:
                 latest = self._command
-                if latest is None or latest.start >= source.frames:
+                if latest is None:
                     return
-                first = _first_contributing_window(latest.start) * HOP
-                target = latest.start // HOP * HOP
-                if start == target + HOP:
-                    # A clipped first hop can be too short to resume playback.
-                    # Keep its completed successor if the first hop is ready.
-                    if any(not self._has_cached_contributor_locked(frame, source, frame < target)
-                           for frame in range(first, target + HOP, HOP)):
+                if latest.start >= source.frames:
+                    # Keep the most recent source windows for a rewind from EOF.
+                    evict = min(self._weighted_windows)
+                    if start <= evict or source.frames - start > _SEEK_CACHE_WINDOWS * HOP:
                         return
-                elif not first <= start <= target:
-                    return
-                # The successor cannot evict any first-hop contributor.
-                evict = next(window for window in self._weighted_windows if not first <= window <= target)
+                else:
+                    first = _first_contributing_window(latest.start) * HOP
+                    target = latest.start // HOP * HOP
+                    if start == target + HOP:
+                        # A clipped first hop can be too short to resume playback.
+                        # Keep its completed successor if the first hop is ready.
+                        if any(not self._has_cached_contributor_locked(frame, source, frame < target)
+                               for frame in range(first, target + HOP, HOP)):
+                            return
+                    elif not first <= start <= target:
+                        return
+                    # The successor cannot evict any first-hop contributor.
+                    evict = next(window for window in self._weighted_windows if not first <= window <= target)
                 self._evict_window_locked(evict)
             self._remember_window_locked(start, source, pending.event["request_id"], weighted)
             # Give unconsumed work lower priority than normally published windows.

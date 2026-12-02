@@ -1075,6 +1075,87 @@ class ServiceTest(unittest.TestCase):
     def test_tail_seek_reuses_native_reply_that_completed_while_at_eof(self):
         self._check_eof_and_tail_seek(finishes_while_idle=True)
 
+    def test_eof_rewind_uses_completed_tail_with_full_cache(self):
+        entered, release = threading.Event(), threading.Event()
+        final_window = stem_worker._SEEK_CACHE_WINDOWS + 1
+        frames = final_window * HOP + 64
+        rewind_frame = frames - 30 * RATE
+
+        class Backend:
+            def __init__(self):
+                self.calls = []
+
+            def start(self):
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                self.calls.append(request_id)
+                if request_id == final_window + 1:
+                    entered.set()
+                    if not release.wait(4):
+                        raise TimeoutError("test did not release the final window")
+                return np.repeat(samples[None], len(STEMS), axis=0), {"elapsed_ms": 1.0}
+
+            def close(self):
+                release.set()
+
+            abort = close
+
+        backend = Backend()
+
+        def worker_factory(*args, **kwargs):
+            kwargs["_backend_factory"] = lambda *_: backend
+            return StemWorker(*args, **kwargs)
+
+        harness = Harness(self, frames=frames, worker_factory=worker_factory).start()
+        self.addCleanup(release.set)
+        harness.event("ready")
+        load = harness.event("accepted", identifier=harness.send("load", frame=0))
+        harness.event("source")
+        prefix_hashes = {}
+        for index in range(final_window):
+            chunk = harness.event("chunk")
+            self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["request_id"]),
+                             (load["generation"], index * HOP, index + 1))
+            if index >= rewind_frame // HOP:
+                samples = np.fromfile(harness.directory / chunk["file"], dtype="<f4")
+                samples = samples.reshape(len(STEMS), chunk["frames"], CHANNELS)
+                trim = max(0, rewind_frame - index * HOP)
+                prefix_hashes[index] = hashlib.sha256(samples[:, trim:].tobytes()).digest()
+            harness.event("accepted", identifier=harness.ack(chunk))
+        self.assertTrue(entered.wait(3), "The final window never started")
+        eof = harness.event("accepted", identifier=harness.send("seek", frame=frames))
+        complete = harness.event("complete", timeout=0.75)
+        self.assertEqual((complete["generation"], complete["frame_start"]), (eof["generation"], frames))
+
+        release.set()
+        worker, = harness.workers
+        with worker._condition:
+            self.assertTrue(worker._condition.wait_for(
+                lambda: worker.statistics()["discarded_count"] == 1, timeout=3),
+                "The final in-flight window did not complete while parked")
+
+        rewind = harness.event("accepted", identifier=harness.send("seek", frame=rewind_frame))
+        for index in range(rewind_frame // HOP, final_window + 1):
+            chunk = harness.event("chunk")
+            start = max(rewind_frame, index * HOP)
+            self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["request_id"]),
+                             (rewind["generation"], start, index + 1))
+            self.assertTrue(chunk["inference_reused"])
+            output = harness.directory / chunk["file"]
+            if index in prefix_hashes:
+                self.assertEqual(hashlib.sha256(output.read_bytes()).digest(), prefix_hashes[index])
+            else:
+                samples = np.fromfile(output, dtype="<f4")
+                samples = samples.reshape(len(STEMS), chunk["frames"], CHANNELS)
+                expected = harness.audio[start:]
+                np.testing.assert_allclose(samples, np.broadcast_to(expected, samples.shape),
+                                           atol=1e-6, rtol=0)
+            harness.event("accepted", identifier=harness.ack(chunk))
+        self.assertEqual(harness.event("complete")["generation"], rewind["generation"])
+        self.assertEqual(backend.calls, list(range(1, final_window + 2)))
+        self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+
     def _check_eof_and_tail_seek(self, *, finishes_while_idle):
         entered, release = threading.Event(), threading.Event()
 
