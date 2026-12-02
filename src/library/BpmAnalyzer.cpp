@@ -663,6 +663,40 @@ double centeredLocalPeriod(const std::vector<BpmBeat>& beats, std::size_t interv
     return std::abs(estimates[1] - adjacent) <= tick ? estimates[1] : adjacent;
 }
 
+std::optional<double> fastQuantizedPeriod(const std::vector<BpmBeat>& beats, std::size_t interval) noexcept
+{
+    constexpr std::uint32_t tick = 48000U / 50U;
+    constexpr std::uint32_t shortPeriod = minimumTempoPeriod / tick * tick;
+    constexpr std::size_t flank = 16, minimumIntervals = 12;
+    const auto compatible = [&](std::size_t index) {
+        const auto span = beats[index + 1].frame - beats[index].frame;
+        return !beats[index + 1].unmeasuredBefore && (span == shortPeriod || span == shortPeriod + tick);
+    };
+    if (!compatible(interval)) return {};
+    auto left = interval;
+    auto right = interval + 1;
+    while (left > 0 && interval - left < flank && compatible(left - 1)) --left;
+    while (right < beats.size() - 1 && right - interval <= flank && compatible(right)) ++right;
+    if (right - left < minimumIntervals) return {};
+
+    // Adjacent intervals can be 7 or 8 ticks at a legal 7.5-tick period.
+    // Intersect their exact rounding envelopes before deciding the tempo.
+    bool crossesBoundary = false;
+    double low = shortPeriod, high = shortPeriod + tick;
+    for (auto first = left; first < right; ++first) {
+        crossesBoundary |= beats[first + 1].frame - beats[first].frame == shortPeriod;
+        for (auto end = first + 1; end <= right; ++end) {
+            const auto span = double(beats[end].frame - beats[first].frame);
+            low = std::max(low, (span - tick) / (end - first));
+            high = std::min(high, (span + tick) / (end - first));
+        }
+        if (high < low) return {};
+    }
+    if (!crossesBoundary || high - low > .01 * (low + high) / 2.) return {};
+    return high < minimumTempoPeriod ? (low + high) / 2. :
+        (std::max(low, double(minimumTempoPeriod)) + high) / 2.;
+}
+
 std::optional<BpmTempoInterval> findTimingInterval(const BpmEstimate& estimate, std::uint64_t frame) noexcept
 {
     const auto& beats = estimate.beats;
@@ -671,8 +705,15 @@ std::optional<BpmTempoInterval> findTimingInterval(const BpmEstimate& estimate, 
     if (next == beats.begin() || next == beats.end() || next->unmeasuredBefore) return {};
     const auto first = next - 1;
     const auto adjacent = next->frame - first->frame;
-    if (adjacent < minimumTempoPeriod || adjacent > maximumTempoPeriod) return {};
     const auto interval = std::size_t(first - beats.begin());
+    constexpr std::uint32_t modelTick = 48000U / 50U;
+    if (adjacent >= minimumTempoPeriod - modelTick && adjacent <= minimumTempoPeriod + modelTick) {
+        if (const auto period = fastQuantizedPeriod(beats, interval)) {
+            if (*period < minimumTempoPeriod) return {};
+            return BpmTempoInterval{first->frame, next->frame, framesPerMinute / *period};
+        }
+    }
+    if (adjacent < minimumTempoPeriod || adjacent > maximumTempoPeriod) return {};
     auto period = steadyLocalPeriod(beats, interval, adjacent);
     if (period == adjacent) period = centeredLocalPeriod(beats, interval, adjacent);
     return BpmTempoInterval{first->frame, next->frame, framesPerMinute / period};

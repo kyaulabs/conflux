@@ -1093,6 +1093,32 @@ private slots:
         QVERIFY(!library::localTempoAt(estimate, estimate.beats[4].frame));
     }
 
+    void fastQuantizedLocalTempoFitsLegalClocksAndRejectsFasterRuns()
+    {
+        for (const double target : {395., 400., 415.})
+            for (const double phase : {0., .31}) {
+                library::BpmEstimate estimate{};
+                estimate.analysisFrames = 480000;
+                for (unsigned index = 0; index < 48; ++index)
+                    estimate.beats.push_back({unsigned(std::nearbyint(phase + index * 3000. / target)) * 960, false});
+                estimate.beats[24].unmeasuredBefore = true;
+                const library::BpmTiming timing(estimate);
+                for (std::size_t index = 0; index + 1 < estimate.beats.size(); ++index) {
+                    const auto first = estimate.beats[index].frame;
+                    const auto result = timing.at(first);
+                    if (index == 23 || target > 400.) {
+                        QVERIFY(!result);
+                    } else {
+                        QVERIFY(result);
+                        QCOMPARE(result->firstFrame, first);
+                        QCOMPARE(result->endFrame, estimate.beats[index + 1].frame);
+                        QVERIFY(std::abs(result->bpm - target) <= 1.5);
+                        QVERIFY(result->bpm <= 400.);
+                    }
+                }
+            }
+    }
+
     void localTempoReportsUnknownWhereTheWorkerWithholdsSupport()
     {
         Fixture fixture("support-good", 172800);

@@ -613,9 +613,52 @@ def short_steady_period(beat_frames):
     return period if high - low <= .01 * period else None
 
 
+def fast_quantized_period(beat_frames, periods):
+    """Fit a steady clock straddling the 400 BPM limit on the model grid."""
+    tick = RATE // FPS
+    fastest = RATE * 15 // 100
+    short = fastest // tick * tick
+    if len(beat_frames) < 13 or short not in periods or any(
+            period not in (short, short + tick) for period in periods):
+        return None
+    # Limit pairwise work on a long track. Use the full duration in the
+    # fit and check phase compatibility on every beat before using it.
+    last = len(beat_frames) - 1
+    indexes = [i * last // min(last, 95) for i in range(min(last, 95) + 1)]
+    low, high = float(short), float(short + tick)
+    for position, first in enumerate(indexes[:-1]):
+        for end in indexes[position + 1:]:
+            span = beat_frames[end] - beat_frames[first]
+            low = max(low, (span - tick) / (end - first))
+            high = min(high, (span + tick) / (end - first))
+        if high < low:
+            return None
+    # Unselected timestamps can tighten the sampled envelope. Each
+    # incompatible trial supplies a pair that excludes it.
+    for _ in range(12):
+        midpoint = (low + high) / 2
+        if high < low or high - low > .01 * midpoint:
+            return None
+        candidate = (max(low, fastest) + high) / 2 if high >= fastest else midpoint
+        offsets = [frame - beat_frames[0] - index * candidate for index, frame in enumerate(beat_frames)]
+        earliest_phase = min(range(len(offsets)), key=offsets.__getitem__)
+        latest_phase = max(range(len(offsets)), key=offsets.__getitem__)
+        if offsets[latest_phase] - offsets[earliest_phase] <= tick + 1e-6:
+            return candidate
+        first, end = sorted((earliest_phase, latest_phase))
+        span = beat_frames[end] - beat_frames[first]
+        low = max(low, (span - tick) / (end - first))
+        high = min(high, (span + tick) / (end - first))
+    return None
+
+
 def summarize_beats(seconds, frames, gap_starts=(), *, silent_cores=()):
     beat_frames = source_beat_frames(seconds, frames)
     unmeasured = unmeasured_intervals(beat_frames, silent_cores)
+    if not any(unmeasured) and not gap_starts:
+        period = fast_quantized_period(beat_frames, [b - a for a, b in pairwise(beat_frames)])
+        if period is not None:
+            return (None if period < RATE * 15 // 100 else round(60 * RATE / period, 1)), len(beat_frames)
     periods = []
     for index, (first, last) in enumerate(zip(beat_frames, beat_frames[1:]), 1):
         period = last - first
