@@ -1070,6 +1070,12 @@ class ServiceTest(unittest.TestCase):
             restart_release.set()
 
     def test_exact_eof_completes_before_obsolete_native_inference(self):
+        self._check_eof_and_tail_seek(finishes_while_idle=False)
+
+    def test_tail_seek_reuses_native_reply_that_completed_while_at_eof(self):
+        self._check_eof_and_tail_seek(finishes_while_idle=True)
+
+    def _check_eof_and_tail_seek(self, *, finishes_while_idle):
         entered, release = threading.Event(), threading.Event()
 
         class Backend:
@@ -1113,6 +1119,14 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(backend.calls, 1)
         self.assertFalse(any(harness.directory.glob("slot*.f32")))
 
+        if finishes_while_idle:
+            release.set()
+            worker, = harness.workers
+            with worker._condition:
+                self.assertTrue(worker._condition.wait_for(
+                    lambda: worker.statistics()["discarded_count"] == 1, timeout=3),
+                    "The obsolete native request did not finish while at EOF")
+
         tail = harness.event("accepted", identifier=harness.send("seek", frame=frames - 1))
         release.set()
         chunk = harness.event("chunk")
@@ -1120,9 +1134,21 @@ class ServiceTest(unittest.TestCase):
                          (tail["generation"], frames - 1, 1))
         samples = np.fromfile(harness.directory / chunk["file"], dtype="<f4").reshape(4, 1, 2)
         np.testing.assert_allclose(samples, np.broadcast_to(harness.audio[-1:], samples.shape), atol=2e-7)
-        self.assertEqual(backend.calls, 1)  # The ordinary tail seek reuses its pending window.
+        self.assertEqual(chunk["request_id"], 1)
+        self.assertEqual(backend.calls, 1)
+        self.assertEqual(chunk.get("inference_reused", False), finishes_while_idle)
         harness.event("accepted", identifier=harness.ack(chunk))
         self.assertEqual(harness.event("complete")["generation"], tail["generation"])
+        if finishes_while_idle:
+            harness.event("accepted", identifier=harness.send("cancel"))
+            restarted = harness.event("accepted", identifier=harness.send("seek", frame=frames - 1))
+            chunk = harness.event("chunk")
+            self.assertEqual((chunk["generation"], chunk["request_id"], chunk["frame_start"]),
+                             (restarted["generation"], 2, frames - 1))
+            self.assertNotIn("inference_reused", chunk)
+            self.assertEqual(backend.calls, 2)
+            harness.event("accepted", identifier=harness.ack(chunk))
+            self.assertEqual(harness.event("complete")["generation"], restarted["generation"])
         self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
         self.assertTrue(backend.closed)
 

@@ -1146,12 +1146,15 @@ class StemWorker:
                         processed = command.generation
                         self._processing_generation = processed
                     else:
+                        recipient = command
                         pending = self._pending_inference
                         command = pending.command
                         obsolete = command.generation < self._generation
                 try:
                     if not producing:
-                        self._wait_inference()
+                        # An EOF seek can complete while an older window is
+                        # still running. Keep its result for a same-source seek.
+                        self._wait_inference(recipient if obsolete else None)
                         continue
                     retained_service = None
                     if self._pending_inference is not None:
