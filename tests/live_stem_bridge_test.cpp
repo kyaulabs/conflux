@@ -1670,6 +1670,30 @@ private slots:
         });
     }
 
+    void liveInputAdmissionChargesOnlyOneDecodedCopy()
+    {
+        checked([&] {
+            QTemporaryDir directory;
+            const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
+            writeSource(source, 211);
+            const auto fixture = conflux::test::makeStemServiceFixture(directory.path());
+            auto cap = limits();
+            auto observed = PreparedTrackStore(root, cap).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            const auto serviceOverhead = observed.reservedDiskBytes - observed.observations->setup().inputFrames44100 * 8;
+            stop(observed);
+            cap.maxPreparedBytes = 64 * 1024 * 1024;
+            cap.maxCacheBytes = cap.maxPreparedBytes + serviceOverhead - 1;
+            require(rejects<std::length_error>([&] {
+                (void)PreparedTrackStore(root, cap).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            }), "Live factory overspent its one-copy bound");
+            ++cap.maxCacheBytes;
+            auto admitted = PreparedTrackStore(root, cap).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            require(admitted.playback->prime(0, std::chrono::seconds(10)), "Direct live input did not pass service verification");
+            stop(admitted);
+            require(rootNames(root).isEmpty(), "Direct live preparation retained a private job");
+        });
+    }
+
     void concurrentLiveAdmissionsCannotOverspend()
     {
         checked([&] {

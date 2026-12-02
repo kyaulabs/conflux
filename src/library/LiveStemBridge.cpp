@@ -1116,11 +1116,11 @@ PreparedLiveStemTrack PreparedTrackStore::prepareLiveStem(const QString& sourceP
     job->root = std::make_unique<Descriptor>(open(QFile::encodeName(rootPath).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (job->root->get() < 0) ioError("Cannot open prepared cache root");
     if (fchmod(job->root->get(), 0700) != 0) ioError("Cannot protect prepared cache root");
-    // All operands have existing <=2GiB/256MiB ceilings. Reserve both decoder
-    // copies during capture and the larger possible future fixed service job.
+    // The decoder writes the retained input directly. Reserve its bound, the
+    // future fixed service job, and both resident PCM allocations up front.
     const auto serviceOverhead = slotBytes * 2 + spoolBytes + engine.maxDiagnosticBytes;
-    const auto initialCharge = std::max(std::uint64_t(limits_.maxPreparedBytes) * 2,
-        std::uint64_t(limits_.maxPreparedBytes) + serviceOverhead) + metadataBytes + residentBytes;
+    const auto initialCharge = std::uint64_t(limits_.maxPreparedBytes) + serviceOverhead +
+        metadataBytes + residentBytes;
     {
         QLockFile lock(QDir(rootPath).filePath(".lock")); lockRoot(lock, stop);
         const auto usage = cacheUsage(job->root->get(), limits_, stop);
@@ -1153,22 +1153,26 @@ PreparedLiveStemTrack PreparedTrackStore::prepareLiveStem(const QString& sourceP
         job->publishRecord(initialCharge, stop);
         if (fsync(job->root->get()) != 0) ioError("Cannot synchronize live stem admission");
     }
-    const auto jobPath = QDir(rootPath).filePath(QString::fromStdString(job->name));
-    std::vector<float> overview;
+    QCryptographicHash decodedHash(QCryptographicHash::Sha256);
+    struct stat decodedStatus{};
     {
-        auto prepared = audio::prepareStemInput(original.get(), limits_.maxPreparedBytes, stop,
-            std::filesystem::path(QFile::encodeName(jobPath).constData()));
-        job->inputFrames = prepared.frames();
         Descriptor named(openat(job->directory->get(), "input.f32", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
         if (named.get() < 0) ioError("Cannot create named live stem input");
-        auto observed = scan(prepared.descriptor(), job->inputFrames * 8, stop, job->inputFrames, named.get(), true);
-        job->inputDigest = std::move(observed.sha256); overview = std::move(observed.peaks);
+        job->inputFrames = audio::writeStemInput(original.get(), named.get(), limits_.maxPreparedBytes, stop,
+            [&](std::span<const char> bytes) { decodedHash.addData(QByteArrayView(bytes.data(), qsizetype(bytes.size()))); });
         if (fsync(named.get()) != 0) ioError("Cannot synchronize live stem input");
-    } // Anonymous decoder duplicate closes before reducing the shared charge.
+        decodedStatus = statusOf(named.get());
+    }
     job->input = std::make_unique<Descriptor>(openCacheFile(job->directory->get(), "input.f32"));
     const auto inputBefore = statusOf(job->input->get());
-    if (inputBefore.st_size <= 0 || std::uint64_t(inputBefore.st_size) != job->inputFrames * 8)
-        throw std::runtime_error("Named live input geometry changed");
+    if (!unchanged(decodedStatus, inputBefore) || inputBefore.st_size <= 0 ||
+        std::uint64_t(inputBefore.st_size) != job->inputFrames * 8)
+        throw std::runtime_error("Named live stem input changed before verification");
+    auto observed = scan(job->input->get(), job->inputFrames * 8, stop, job->inputFrames, -1, true);
+    job->inputDigest = decodedHash.result().toHex();
+    if (observed.sha256 != job->inputDigest || !unchanged(inputBefore, statusOf(job->input->get())))
+        throw std::runtime_error("Named live stem input differs from decoded PCM");
+    auto overview = std::move(observed.peaks);
     setup.inputCapturedNs = LiveStemObservationWriter::stamp(*observations);
     Converter::FramePlan plan = [&] {
         try { return Converter::countFrames(job->inputFrames, limits_.maxPreparedBytes / 8, stop); }
@@ -1186,7 +1190,8 @@ PreparedLiveStemTrack PreparedTrackStore::prepareLiveStem(const QString& sourceP
         job->publishRecord(job->serviceBytes + metadataBytes + residentBytes, stop);
     }
     verifySource(original.get(), originalBefore, originalDigest, stop);
-    verifySource(job->input->get(), inputBefore, job->inputDigest, stop);
+    if (!unchanged(inputBefore, statusOf(job->input->get())))
+        throw std::runtime_error("Named live stem input changed before service launch");
     verifyEngine(job->files, stop); verifyStemFile(job->service, stop);
     struct FactoryUse {
         std::shared_ptr<LiveJob> job;

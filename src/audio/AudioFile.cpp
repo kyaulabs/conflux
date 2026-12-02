@@ -250,7 +250,8 @@ int anonymousPcm(std::size_t maximumBytes, std::stop_token stop,
     return result.release();
 }
 
-void writePcm(int fd, std::span<const float> block, std::stop_token stop, bool littleEndian = false)
+void writePcm(int fd, std::span<const float> block, std::stop_token stop, bool littleEndian = false,
+              const std::function<void(std::span<const char>)>& observe = {})
 {
     static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
     [[maybe_unused]] std::array<char, 4096 * RenderCore::channels * sizeof(float)> encoded;
@@ -270,6 +271,7 @@ void writePcm(int fd, std::span<const float> block, std::stop_token stop, bool l
         (void)littleEndian;
     }
     auto remaining = block.size_bytes();
+    if (observe) observe({bytes, remaining});
     while (remaining) {
         checkStop(stop);
         const auto count = write(fd, bytes, remaining);
@@ -531,10 +533,26 @@ PreparedStemInput prepareStemInput(int sourceDescriptor, std::size_t maximumByte
                                    const std::filesystem::path& spoolDirectory)
 {
     PreparedStemInput result(anonymousPcm(maximumBytes, stop, spoolDirectory));
-    result.frames_ = convertFile(sourceDescriptor, maximumBytes, stop, [&](std::span<const float> block) {
-        writePcm(result.descriptor_, block, stop, true);
-    }, PreparedStemInput::sampleRate);
+    result.frames_ = writeStemInput(sourceDescriptor, result.descriptor_, maximumBytes, stop);
     return result;
+}
+
+std::uint64_t writeStemInput(int sourceDescriptor, int outputDescriptor,
+    std::size_t maximumBytes, std::stop_token stop,
+    const std::function<void(std::span<const char>)>& observe)
+{
+    checkStop(stop);
+    if (maximumBytes > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()))
+        throw std::invalid_argument("Prepared PCM budget exceeds the addressable file size");
+    struct stat status{};
+    const auto flags = fcntl(outputDescriptor, F_GETFL);
+    if (flags < 0 || (flags & O_ACCMODE) == O_RDONLY || (flags & O_APPEND) ||
+        fstat(outputDescriptor, &status) != 0 || !S_ISREG(status.st_mode) ||
+        status.st_size != 0 || lseek(outputDescriptor, 0, SEEK_CUR) != 0)
+        throw std::invalid_argument("Stem output must be an empty writable regular file at offset zero");
+    return convertFile(sourceDescriptor, maximumBytes, stop, [&](std::span<const float> block) {
+        writePcm(outputDescriptor, block, stop, true, observe);
+    }, PreparedStemInput::sampleRate);
 }
 
 PreparedAudio prepareStemOutput(int rawDescriptor, std::uint64_t frames, std::size_t maximumBytes,
