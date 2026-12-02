@@ -1214,8 +1214,17 @@ private slots:
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
+    void keyboardPlayPauseRoutesBothDecks_data()
+    {
+        QTest::addColumn<int>("key");
+        QTest::newRow("space") << int(Qt::Key_Space);
+        QTest::newRow("return") << int(Qt::Key_Return);
+        QTest::newRow("keypad-enter") << int(Qt::Key_Enter);
+    }
+
     void keyboardPlayPauseRoutesBothDecks()
     {
+        QFETCH(int, key);
         ui_->endpoint.loadState(0);
         ui_->endpoint.loadState(1);
         ui_->endpoint.setReady(true);
@@ -1229,15 +1238,26 @@ private slots:
             button->forceActiveFocus();
             QTRY_VERIFY(button->hasActiveFocus());
             const auto before = ui_->endpoint.calls.size();
-            QTest::keyClick(ui_->window, Qt::Key_Space);
+            QTest::keyPress(ui_->window, Qt::Key(key));
             QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
+            if (key != Qt::Key_Space) {
+                QKeyEvent repeatedRelease(QEvent::KeyRelease, key, Qt::NoModifier, QString(), true, 1);
+                QKeyEvent repeatedPress(QEvent::KeyPress, key, Qt::NoModifier, QString(), true, 1);
+                QCoreApplication::sendEvent(ui_->window, &repeatedRelease);
+                QCoreApplication::sendEvent(ui_->window, &repeatedPress);
+                QCOMPARE(ui_->endpoint.calls.size(), before + 1);
+                QTest::keyRelease(ui_->window, key == Qt::Key_Return ? Qt::Key_Enter : Qt::Key_Return);
+                QCOMPARE(ui_->endpoint.calls.size(), before + 1);
+            }
+            QTest::keyRelease(ui_->window, Qt::Key(key));
+            QCOMPARE(ui_->endpoint.calls.size(), before + 1);
             auto call = ui_->endpoint.calls.last().toMap();
             QCOMPARE(call.value("action").toString(), QString("playing"));
             QCOMPARE(call.value("deck").toInt(), deck);
             QVERIFY(call.value("value").toBool());
             QTRY_COMPARE(button->property("text").toString(), QString("Pause"));
             QTRY_VERIFY(accessible->text(QAccessible::Description).endsWith(QStringLiteral("Pause playback.")));
-            QTest::keyClick(ui_->window, Qt::Key_Space);
+            QTest::keyClick(ui_->window, Qt::Key(key));
             QTRY_COMPARE(ui_->endpoint.calls.size(), before + 2);
             call = ui_->endpoint.calls.last().toMap();
             QCOMPARE(call.value("deck").toInt(), deck);
@@ -1245,6 +1265,27 @@ private slots:
             QTRY_COMPARE(button->property("text").toString(), QString("Play"));
             QTRY_VERIFY(accessible->text(QAccessible::Description).endsWith(QStringLiteral("Start playback.")));
         }
+    }
+
+    void keyboardBrowseClicksOnlyOnRelease_data()
+    {
+        keyboardPlayPauseRoutesBothDecks_data();
+    }
+
+    void keyboardBrowseClicksOnlyOnRelease()
+    {
+        QFETCH(int, key);
+        auto* browse = ui_->item("deck1Browse");
+        auto* library = ui_->object("libraryDrawer");
+        QVERIFY(browse && library);
+        browse->forceActiveFocus();
+        QTRY_VERIFY(browse->hasActiveFocus());
+        QTest::keyPress(ui_->window, Qt::Key(key));
+        QVERIFY(!library->property("visible").toBool());
+        QTest::keyRelease(ui_->window, Qt::Key(key));
+        QTRY_VERIFY(library->property("opened").toBool());
+        QTRY_VERIFY(ui_->item("deck1Path")->hasActiveFocus());
+        QVERIFY(ui_->endpoint.calls.isEmpty());
     }
 
     void keyboardShortcutsAndModalFocusReturnWithoutAudioCommands()

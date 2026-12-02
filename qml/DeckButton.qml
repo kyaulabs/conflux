@@ -152,23 +152,28 @@ Item {
         }
         onVisibleChanged: { if (!visible) control.finishPress(true) }
         onActiveFocusChanged: {
-            if (control.holdAction && !activeFocus && control.touchContactId < 0)
+            if (!activeFocus && control.touchContactId < 0
+                    && (control.holdAction || control.heldKey !== 0))
                 control.requestCancel(!control.available)
         }
-        // Hold keys keep their own release while the native button handles the pointer.
-        function isHoldKey(key) {
-            return control.holdAction && (key === Qt.Key_Space || key === Qt.Key_Return || key === Qt.Key_Enter)
+        // Keep Space native for ordinary buttons and preserve the key that
+        // owns a CUE hold or an explicit Return/Enter activation.
+        function isActivationKey(key) {
+            return key === Qt.Key_Return || key === Qt.Key_Enter || (control.holdAction && key === Qt.Key_Space)
         }
         Keys.priority: Keys.BeforeItem
         Keys.onPressed: function(event) {
-            event.accepted = face.isHoldKey(event.key)
+            event.accepted = face.isActivationKey(event.key)
             if (event.accepted && !event.isAutoRepeat && !control.physicalPress)
                 control.beginPress(event.key)
         }
         Keys.onReleased: function(event) {
-            event.accepted = face.isHoldKey(event.key)
-            if (event.accepted && !event.isAutoRepeat && control.heldKey === event.key)
+            event.accepted = face.isActivationKey(event.key)
+            if (event.accepted && !event.isAutoRepeat && control.heldKey === event.key) {
                 control.finishPress(false)
+                if (!control.holdAction)
+                    control.clicked()
+            }
         }
 
         background: Rectangle {
