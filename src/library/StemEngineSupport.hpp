@@ -35,13 +35,14 @@ void writeAll(int, const char*, std::size_t, std::stop_token);
 struct Scan {
     QByteArray sha256;
     std::vector<float> peaks;
-    VocalActivityMap vocalActivity;
+    std::vector<double> windowPower;
 };
 // Existing native PCM scan/copy. Wire input explicitly selects F32LE decoding.
 Scan scan(int, std::uint64_t, std::stop_token, std::uint64_t frames = 0, int copyTo = -1,
           bool littleEndian = false);
-// Native prepared vocal leaf only. Derives analysis from the same bytes as the digest.
-Scan scanVocalStem(int, std::uint64_t frames, std::stop_token);
+// Native prepared stem leaf. Measures power from the same bytes as the digest.
+Scan scanPreparedStem(int, std::uint64_t frames, std::stop_token);
+VocalActivityMap classifyVocalActivity(const std::array<std::vector<double>, 4>& stemPower);
 QByteArray finitePcmDigest(int, std::uint64_t frames, std::stop_token);
 void requireExpectedSource(const QByteArray& digest, const QString& expected);
 void verifySource(int, const struct stat&, const QByteArray&, std::stop_token);

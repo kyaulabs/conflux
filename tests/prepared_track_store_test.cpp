@@ -817,45 +817,59 @@ private slots:
             using conflux::library::VocalActivity;
             QTemporaryDir directory;
             QVERIFY(directory.isValid());
-            const auto source = directory.filePath("vocal-activity.wav"), root = directory.filePath("cache");
-            constexpr std::array levels{.0005F, .0005F, .3F, .0005F, .0135F, .0135F,
-                .0135F, .2F, .2F, .2F, .0005F};
-            std::vector<float> stereo;
-            constexpr int inputWindowFrames = 8820; // A fifth of a second in the 44.1 kHz fixture.
-            for (const auto level : levels) {
-                for (int frame = 0; frame < inputWindowFrames; ++frame) {
-                    stereo.push_back(level);
-                    stereo.push_back(-level);
-                }
-            }
-            stereo.insert(stereo.end(), 2000, .25F); // Loud but only a partial final interval.
-            wave(source, stereo, 44100);
-
-            const auto engine = stemEngine(directory.path());
-            const auto bank = PreparedTrackStore(root).prepareStemBank(source, engine);
-            QVERIFY(!bank.cacheHit);
-            auto cached = PreparedTrackStore(root).findPreparedStemBank(source, engine, {}, bank.artifactKey);
-            QVERIFY(cached.has_value() && cached->cacheHit);
+            const auto root = directory.filePath("cache");
+            const auto engine = stemEngine(directory.path(), "vocal-activity");
+            constexpr std::array levels{.0005F, .0005F, .23F, .0005F, .0135F, .0135F,
+                .0135F, .2F, .2F, .2F, .0001F, .0001F};
             constexpr std::array expected{VocalActivity::Inactive, VocalActivity::Inactive,
                 VocalActivity::Inactive, VocalActivity::Unknown, VocalActivity::Unknown,
                 VocalActivity::Unknown, VocalActivity::Unknown, VocalActivity::Active,
-                VocalActivity::Active, VocalActivity::Active, VocalActivity::Inactive};
-            for (const auto* candidate : {&bank, static_cast<const PreparedStemTrack*>(&*cached)}) {
-                QVERIFY(candidate->stems[3].frames() > 9600 * expected.size());
-                for (std::size_t i = 0; i < expected.size(); ++i) {
-                    QCOMPARE(candidate->vocalActivity.at(i * 9600), expected[i]);
-                    QCOMPARE(candidate->vocalActivity.at((i + 1) * 9600 - 1), expected[i]);
+                VocalActivity::Active, VocalActivity::Active, VocalActivity::Inactive,
+                VocalActivity::Inactive};
+            constexpr int inputWindowFrames = 8820; // A fifth of a second at 44.1 kHz.
+            for (const auto gainDb : {-12, 0, 12}) {
+                const auto gain = float(std::pow(10., gainDb / 20.));
+                const auto source = directory.filePath(QString("vocal-activity-%1.wav").arg(gainDb));
+                std::vector<float> stereo;
+                const auto appendInterval = [&](float vocals, float backing, int frames) {
+                    // Taper edges so resampling abrupt steps does not add a short
+                    // transient to the neighboring near-silent fixture interval.
+                    for (int frame = 0; frame < frames; ++frame) {
+                        const auto envelope = std::min({frame, frames - frame - 1, 256}) / 256.F;
+                        stereo.push_back(vocals * gain * envelope);
+                        stereo.push_back(backing * gain * envelope);
+                    }
+                };
+                // The exporter fixture assigns left to vocals and divides right's
+                // power among all three instrumental stems.
+                for (std::size_t i = 0; i < levels.size(); ++i)
+                    appendInterval(levels[i], i < 10 ? .125F : 0.F, inputWindowFrames);
+                appendInterval(.25F, .25F, 1000); // Incomplete final interval.
+                wave(source, stereo, 44100);
+                const auto bank = PreparedTrackStore(root).prepareStemBank(source, engine);
+                QVERIFY(!bank.cacheHit);
+                const auto cached = PreparedTrackStore(root).findPreparedStemBank(source, engine, {}, bank.artifactKey);
+                QVERIFY(cached.has_value() && cached->cacheHit);
+                for (const auto* candidate : {&bank, &*cached}) {
+                    QVERIFY(candidate->stems[3].frames() > 9600 * expected.size());
+                    for (std::size_t i = 0; i < expected.size(); ++i) {
+                        const auto atStart = candidate->vocalActivity.at(i * 9600);
+                        if (atStart != expected[i])
+                            qWarning("Vocal activity fixture gain=%d dB window=%zu cached=%d", gainDb, i, candidate->cacheHit);
+                        QCOMPARE(atStart, expected[i]);
+                        QCOMPARE(candidate->vocalActivity.at((i + 1) * 9600 - 1), expected[i]);
+                    }
+                    QCOMPARE(candidate->vocalActivity.at(9600 * expected.size()), VocalActivity::Unknown);
+                    QCOMPARE(candidate->vocalActivity.at(candidate->stems[3].frames()), VocalActivity::Unknown);
                 }
-                QCOMPARE(candidate->vocalActivity.at(9600 * expected.size()), VocalActivity::Unknown);
-                QCOMPARE(candidate->vocalActivity.at(candidate->stems[3].frames()), VocalActivity::Unknown);
+                const auto leaf = bankPath(root, bank, "bass.f32");
+                auto contents = readBytes(leaf);
+                contents[0] = char(contents[0] ^ 1);
+                writeBytes(leaf, contents);
+                QVERIFY(rejects<std::invalid_argument>([&] {
+                    (void)PreparedTrackStore(root).findPreparedStemBank(source, engine, {}, bank.artifactKey);
+                }, "digest"));
             }
-            const auto leaf = bankPath(root, bank, "vocals.f32");
-            auto contents = readBytes(leaf);
-            contents[0] = char(contents[0] ^ 1);
-            writeBytes(leaf, contents);
-            QVERIFY(rejects<std::invalid_argument>([&] {
-                (void)PreparedTrackStore(root).findPreparedStemBank(source, engine, {}, bank.artifactKey);
-            }, "digest"));
         });
     }
 

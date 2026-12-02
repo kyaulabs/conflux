@@ -82,21 +82,31 @@ void writeAll(int descriptor, const char* data, std::size_t count, std::stop_tok
     }
 }
 
-static VocalActivityMap classifyVocalActivity(const std::vector<double>& windowPower)
+VocalActivityMap classifyVocalActivity(const std::array<std::vector<double>, 4>& stemPower)
 {
-    // Prepared vocal-stem RMS, calibrated at -37 dBFS with a ±2 dB uncertainty
-    // band. The median of three source windows suppresses isolated stem bleed.
-    const auto inactivePower = std::pow(10., -39. / 10.);
-    const auto activePower = std::pow(10., -35. / 10.);
+    const auto& [drums, bass, other, vocals] = stemPower;
+    if (!std::ranges::all_of(stemPower, [&](const auto& stem) { return stem.size() == vocals.size(); }))
+        throw std::invalid_argument("Prepared stem power geometry differs");
+    const auto db = [](double power) { return 10. * std::log10(std::max(power, 1e-12)); };
     VocalActivityMap map;
-    map.windows.reserve(windowPower.size());
-    for (std::size_t i = 0; i < windowPower.size(); ++i) {
-        std::array neighbors{windowPower[i == 0 ? i : i - 1], windowPower[i],
-            windowPower[std::min(i + 1, windowPower.size() - 1)]};
-        std::ranges::sort(neighbors);
+    map.windows.reserve(vocals.size());
+    for (std::size_t i = 0; i < vocals.size(); ++i) {
+        const std::array neighbors{i == 0 ? i : i - 1, i, std::min(i + 1, vocals.size() - 1)};
+        std::array<double, 3> vocalDb, ratioDb;
+        for (std::size_t j = 0; j < neighbors.size(); ++j) {
+            const auto window = neighbors[j];
+            vocalDb[j] = db(vocals[window]);
+            const auto instrumental = drums[window] + bass[window] + other[window];
+            ratioDb[j] = vocalDb[j] - db(instrumental);
+        }
+        // Separate three-window medians suppress brief bleed and keep near-silence
+        // from appearing vocal when all four prepared stems have little energy.
+        std::ranges::sort(vocalDb);
+        std::ranges::sort(ratioDb);
+        const auto margin = std::min(ratioDb[1] + 18., vocalDb[1] + 55.);
         auto state = VocalActivity::Unknown;
-        if (neighbors[1] < inactivePower) state = VocalActivity::Inactive;
-        if (neighbors[1] > activePower) state = VocalActivity::Active;
+        if (margin < -2.) state = VocalActivity::Inactive;
+        if (margin > 2.) state = VocalActivity::Active;
         map.windows.push_back(state);
     }
     return map;
@@ -106,18 +116,17 @@ static VocalActivityMap classifyVocalActivity(const std::vector<double>& windowP
 // callers own the descriptor throughout; pread does not consume decoder offset.
 static Scan scanFile(int descriptor, std::uint64_t bytes, std::stop_token stop,
                      std::uint64_t frames, int copyTo, bool littleEndian, bool collectPeaks,
-                     bool collectVocals = false)
+                     bool collectPower = false)
 {
     QCryptographicHash hash(QCryptographicHash::Sha256);
     Scan result;
     if (frames && collectPeaks) result.peaks.assign(std::min<std::uint64_t>(512, frames), 0.F);
     std::array<float, 8192> buffer{};
     float maximum = 0;
-    constexpr std::size_t vocalWindowSamples = 2 * VocalActivityMap::windowFrames;
-    std::vector<double> vocalPower;
+    constexpr std::size_t activityWindowSamples = 2 * VocalActivityMap::windowFrames;
     std::size_t windowSamples = 0;
     double windowPower = 0;
-    if (collectVocals) vocalPower.reserve(frames / VocalActivityMap::windowFrames);
+    if (collectPower) result.windowPower.reserve(frames / VocalActivityMap::windowFrames);
     for (std::uint64_t position = 0; position < bytes;) {
         const auto wanted = std::size_t(std::min<std::uint64_t>(sizeof(buffer), bytes - position));
         auto* data = reinterpret_cast<char*>(buffer.data());
@@ -152,16 +161,16 @@ static Scan scanFile(int descriptor, std::uint64_t bytes, std::stop_token stop,
                 }
             }
         }
-        if (collectVocals) {
+        if (collectPower) {
             const auto samples = wanted / sizeof(float);
             for (std::size_t i = 0; i < samples;) {
-                const auto count = std::min(samples - i, vocalWindowSamples - windowSamples);
+                const auto count = std::min(samples - i, activityWindowSamples - windowSamples);
                 for (auto sample : std::span(buffer).subspan(i, count))
                     windowPower += double(sample) * sample;
                 i += count;
                 windowSamples += count;
-                if (windowSamples == vocalWindowSamples) {
-                    vocalPower.push_back(windowPower / vocalWindowSamples);
+                if (windowSamples == activityWindowSamples) {
+                    result.windowPower.push_back(windowPower / activityWindowSamples);
                     windowSamples = 0;
                     windowPower = 0;
                 }
@@ -174,7 +183,6 @@ static Scan scanFile(int descriptor, std::uint64_t bytes, std::stop_token stop,
     if (maximum > 0)
         for (auto& value : result.peaks) value /= maximum;
     result.sha256 = hash.result().toHex();
-    if (collectVocals) result.vocalActivity = classifyVocalActivity(vocalPower);
     checkStop(stop);
     return result;
 }
@@ -185,7 +193,7 @@ Scan scan(int descriptor, std::uint64_t bytes, std::stop_token stop,
     return scanFile(descriptor, bytes, stop, frames, copyTo, littleEndian, true);
 }
 
-Scan scanVocalStem(int descriptor, std::uint64_t frames, std::stop_token stop)
+Scan scanPreparedStem(int descriptor, std::uint64_t frames, std::stop_token stop)
 {
     return scanFile(descriptor, frames * frameBytes, stop, frames, -1, false, true, true);
 }

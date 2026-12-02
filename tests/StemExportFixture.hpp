@@ -92,7 +92,11 @@ for index, name in enumerate(NAMES):
     with pathlib.Path(v.input).open('rb') as source, leaf.open('xb') as target:
         while block := source.read(4096 * 8):
             values = struct.unpack('<' + 'f' * (len(block) // 4), block)
-            samples = [sample * (index + 1) / 4 for sample in values]
+            if MODE == 'vocal-activity':
+                mono = values[::2] if name == 'vocals' else [value / math.sqrt(3) for value in values[1::2]]
+                samples = [sample for value in mono for sample in (value, -value)]
+            else:
+                samples = [sample * (index + 1) / 4 for sample in values]
             if MODE == 'nonfinite' and index == 2 and source.tell() == input_bytes:
                 samples[-1] = float('nan')
             data = struct.pack('<' + 'f' * len(samples), *samples)
