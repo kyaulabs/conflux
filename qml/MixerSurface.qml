@@ -104,18 +104,23 @@ Rectangle {
 
                         Column {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 34
+                            Layout.preferredHeight: Math.max(34, implicitHeight)
                             Text {
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                text: "CH " + strip.modelData.channel + " / " + strip.modelData.name
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                                text: strip.modelData.channel + " / " + strip.modelData.name
+                                Accessible.name: "Channel " + strip.modelData.channel + ", deck " + strip.modelData.name
+                                elide: Text.ElideRight
                                 font.family: Brand.ConfluxTheme.displayFont
                                 font.pixelSize: Brand.ConfluxTheme.textPixels(14)
                                 font.weight: Font.DemiBold
                                 color: strip.deckColor
                             }
                             Text {
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                text: strip.audioDeck < 0 ? "RESERVED" : "DECK " + strip.modelData.name
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                                text: strip.audioDeck < 0 ? "Unused" : "DECK " + strip.modelData.name
+                                elide: Text.ElideRight
                                 font.family: Brand.ConfluxTheme.displayFont
                                 font.pixelSize: Brand.ConfluxTheme.textPixels(9)
                                 color: root.etched
@@ -583,8 +588,9 @@ Rectangle {
 
         Text {
             Layout.fillWidth: true
-            Layout.preferredHeight: 24
+            Layout.preferredHeight: Math.max(24, implicitHeight)
             text: "A / B LEVEL · EQ · HEADPHONE CUE · METERS\nTRIM · FILTER · FX INACTIVE"
+            wrapMode: Text.WordWrap
             horizontalAlignment: Text.AlignHCenter
             color: root.etched
             font.family: Brand.ConfluxTheme.displayFont

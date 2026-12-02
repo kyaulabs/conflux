@@ -6839,13 +6839,19 @@ private slots:
     void platformTextSizeGrowsWithoutScalingDeckGeometry_data()
     {
         QTest::addColumn<QSize>("viewport");
-        QTest::newRow("minimum") << QSize(1180, 760);
-        QTest::newRow("normal") << QSize(1680, 1020);
+        QTest::addColumn<int>("pixelSize");
+        QTest::newRow("minimum-19") << QSize(1180, 760) << 19;
+        QTest::newRow("normal-19") << QSize(1680, 1020) << 19;
+        QTest::newRow("minimum-22") << QSize(1180, 760) << 22;
+        QTest::newRow("minimum-24") << QSize(1180, 760) << 24;
+        QTest::newRow("laptop-24") << QSize(1280, 800) << 24;
+        QTest::newRow("normal-24") << QSize(1680, 1020) << 24;
     }
 
     void platformTextSizeGrowsWithoutScalingDeckGeometry()
     {
         QFETCH(QSize, viewport);
+        QFETCH(int, pixelSize);
         const auto originalFont = QGuiApplication::font();
         const auto restoreFont = qScopeGuard([this, originalFont] {
             ui_.reset();
@@ -6912,7 +6918,7 @@ private slots:
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
 
         ui_.reset();
-        platformFont.setPixelSize(19);
+        platformFont.setPixelSize(pixelSize);
         QGuiApplication::setFont(platformFont);
         ui_ = std::make_unique<UiFixture>();
         ui_->load();
@@ -7008,6 +7014,51 @@ private slots:
         verifyControlsFit({"deck0Cue", "deck0Play", "deck0Seek", "deck0Gain", "deck0Ownership", "deck0Jog",
                            "deck1Cue", "deck1Play", "deck1Seek", "deck1Gain", "deck1Ownership", "deck1Jog",
                            "masterGain", "cueGain", "crossfader", "audioSettingsOpen", "themeToggle"});
+        const auto sceneRect = [](const QQuickItem* item) {
+            return item->mapRectToScene(QRectF(QPointF{}, item->size()));
+        };
+        const auto findLabel = [](auto&& self, QQuickItem* item, const QString& longText,
+                                  const QString& shortText) -> QQuickItem* {
+            const auto text = item->property("text").toString();
+            if (item->isVisible() && (text == longText || text == shortText)) return item;
+            for (auto* child : item->childItems())
+                if (auto* found = self(self, child, longText, shortText)) return found;
+            return nullptr;
+        };
+        const auto find = [&](const QString& longText, const QString& shortText) {
+            return findLabel(findLabel, ui_->window->contentItem(), longText, shortText);
+        };
+        const auto panel = [](QQuickItem* item, int ancestors) {
+            while (item && ancestors-- > 0) item = item->parentItem();
+            return item;
+        };
+        const auto letters = QStringLiteral("CABD");
+        QStringList overflow;
+        for (int index = 0; index < letters.size(); ++index) {
+            const auto shortName = QString("%1 / %2").arg(index + 1).arg(letters[index]);
+            auto* label = find("CH " + shortName, shortName);
+            QVERIFY2(label, qPrintable(shortName));
+            auto* strip = panel(label, 3);
+            QVERIFY(strip);
+            const auto bounds = sceneRect(strip).adjusted(-.5, -.5, .5, .5);
+            if (!bounds.contains(sceneRect(label)) || label->implicitWidth() > label->width() + .5)
+                overflow.append(label->property("text").toString());
+            for (auto* sibling : label->parentItem()->childItems()) {
+                const auto caption = sibling->property("text").toString();
+                if (sibling == label || caption.isEmpty()) continue;
+                if (!bounds.contains(sceneRect(sibling)) || sibling->implicitWidth() > sibling->width() + .5)
+                    overflow.append(caption);
+            }
+        }
+        const auto footerText = QStringLiteral("A / B LEVEL · EQ · HEADPHONE CUE · METERS\nTRIM · FILTER · FX INACTIVE");
+        const auto* footer = find(footerText, footerText);
+        QVERIFY(footer);
+        const auto* mixer = panel(footer->parentItem(), 1);
+        QVERIFY(mixer);
+        if (!sceneRect(mixer).adjusted(-.5, -.5, .5, .5).contains(sceneRect(footer))
+            || footer->implicitHeight() > footer->height() + .5)
+            overflow.append("mixer footer");
+        QVERIFY2(overflow.isEmpty(), qPrintable(overflow.join(", ")));
         QVERIFY(ui_->endpoint.calls.isEmpty()); // Font/layout updates are never input requests.
         const auto captureDirectory = qEnvironmentVariable("CONFLUX_UI_CAPTURE_DIR");
         if (!captureDirectory.isEmpty()) {
@@ -7015,7 +7066,7 @@ private slots:
             const auto image = ui_->window->grabWindow();
             QVERIFY(!image.isNull());
             QVERIFY(image.save(QDir(captureDirectory).filePath(
-                QString("text-19px-%1x%2.png").arg(viewport.width()).arg(viewport.height()))));
+                QString("text-%1px-%2x%3.png").arg(pixelSize).arg(viewport.width()).arg(viewport.height()))));
         }
         const auto peer = ui_->endpoint.decks()[1];
         auto* seek = ui_->item("deck0Seek");
