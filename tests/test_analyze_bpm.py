@@ -46,6 +46,27 @@ class AnalyzeBpmTest(unittest.TestCase):
         self.assertEqual(bpm.remove_fast_subdivisions(beats, true_bars, beat_logits, downbeat_logits, span),
                          (beats, true_bars))
 
+    def test_disjoint_subdivision_passages_each_require_a_confirmed_bar_clock(self):
+        ticks, expected_ticks, bar_ticks = [], [], []
+        for origin, period, genuine in ((0, .275, False), (520, .280, True), (1030, .270, False)):
+            anchor = [origin + round(index * period * bpm.FPS) for index in range(13)]
+            dense = [origin + round((12 + index / 2) * period * bpm.FPS) for index in range(1, 49)]
+            ticks.extend(anchor + dense)
+            expected_ticks.extend(anchor + (dense if genuine else dense[1::2]))
+            bar_ticks.extend(anchor[::4] + (dense[3::4] if genuine else dense[7::8]))
+
+        beat_logits = [-9.] * (ticks[-1] + 1)
+        downbeat_logits = beat_logits.copy()
+        for tick in ticks:
+            beat_logits[tick] = 4.
+        for tick in bar_ticks:
+            downbeat_logits[tick] = 4.
+        beats, bars = [tick / bpm.FPS for tick in ticks], [tick / bpm.FPS for tick in bar_ticks]
+        expected = [tick / bpm.FPS for tick in expected_ticks]
+        spans = [(0, len(beat_logits))]
+        self.assertEqual(bpm.remove_fast_subdivisions(beats, bars, beat_logits, downbeat_logits, spans),
+                         (expected, bars))
+
     def test_summary_averages_quantized_intervals_on_a_steady_track(self):
         # The 122 BPM positions alternate between 480 ms and 500 ms gaps at
         # the detector's 50 Hz resolution. The old single-gap median is 120.

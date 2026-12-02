@@ -365,12 +365,22 @@ def subdivision_bar_peak(frame, logits):
 
 
 def fast_subdivisions_in_span(frames, downbeats, beat_logits, bar_logits):
-    for anchor_start in range(len(frames) - SUBDIVISION_ANCHOR_BEATS + 1):
+    rejected = set()
+    confirmed_through = -1
+    # A proposed subdivision needs three distinct events between its primary
+    # beats. The largest span is one primary period plus both match tolerances.
+    max_primary_span = 2 * FASTEST_LOCAL_PERIOD + 4 * SUBDIVISION_TICK
+    last_triplet = next((index for index in range(len(frames) - 3, -1, -1)
+                         if frames[index + 2] - frames[index] <= max_primary_span), -1)
+    anchor_count = min(last_triplet + 1, len(frames) - SUBDIVISION_ANCHOR_BEATS + 1)
+    for anchor_start in range(anchor_count):
+        # Start a later episode from a fresh anchor outside the confirmed clock.
+        if frames[anchor_start] <= confirmed_through:
+            continue
         anchored = subdivision_anchor(frames, downbeats, anchor_start)
         if anchored is None:
             continue
         points, bar_phase, (origin, period) = anchored
-        rejected = set()
         for start in range(SUBDIVISION_ANCHOR_BEATS - 1,
                            SUBDIVISION_ANCHOR_BEATS - 1 + SUBDIVISION_WINDOW_BEATS * MAX_SUBDIVISION_WINDOWS,
                            SUBDIVISION_WINDOW_BEATS):
@@ -395,7 +405,9 @@ def fast_subdivisions_in_span(frames, downbeats, beat_logits, bar_logits):
                        if min(beat_logits[grid[index - 1] // SUBDIVISION_TICK],
                               beat_logits[grid[index + 1] // SUBDIVISION_TICK])
                        > beat_logits[grid[index] // SUBDIVISION_TICK] + 1.]
-            rejected.update(grid[index] for index in mid)
+            if mid:
+                rejected.update(grid[index] for index in mid)
+                confirmed_through = grid[2 * stop]
             # Refresh only from confirmed primary beats. Keep the previous
             # window to reduce drift without using any of the suspected extras.
             points = [point for point in points if point[0] < start] + main
@@ -403,9 +415,7 @@ def fast_subdivisions_in_span(frames, downbeats, beat_logits, bar_logits):
             if not FASTEST_LOCAL_PERIOD <= period <= (
                     2 * FASTEST_LOCAL_PERIOD - SUBDIVISION_TICK / (SUBDIVISION_ANCHOR_BEATS - 1)):
                 break
-        if rejected:
-            return rejected
-    return set()
+    return rejected
 
 
 def remove_fast_subdivisions(beats, downbeats, beat_logits, bar_logits, ranges):
