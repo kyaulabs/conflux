@@ -1119,6 +1119,34 @@ private slots:
             }
     }
 
+    void localTempoRejectsQuantizedClocksBelowTheSupportedRange()
+    {
+        for (const double target : {19.9, 19.95, 20., 20.1, 21.})
+            for (const double phase : {0., .31, .875}) {
+                library::BpmEstimate estimate{};
+                for (unsigned index = 0; index < 49; ++index)
+                    estimate.beats.push_back({unsigned(std::nearbyint(phase + index * 3000. / target)) * 960, false});
+                estimate.analysisFrames = estimate.beats.back().frame + 48000;
+                estimate.beats[24].unmeasuredBefore = true;
+                const library::BpmTiming timing(estimate);
+                for (std::size_t index = 0; index + 1 < estimate.beats.size(); ++index) {
+                    const auto first = estimate.beats[index].frame;
+                    const auto end = estimate.beats[index + 1].frame;
+                    const auto result = timing.at(first);
+                    QCOMPARE(bool(library::localTempoAt(estimate, end - 1)), bool(result));
+                    if (index == 23 || target < 20.) {
+                        QVERIFY(!result);
+                    } else {
+                        QVERIFY(result);
+                        QCOMPARE(result->firstFrame, first);
+                        QCOMPARE(result->endFrame, end);
+                        QVERIFY(std::abs(result->bpm - target) <= .15);
+                        QVERIFY(result->bpm >= 20.);
+                    }
+                }
+            }
+    }
+
     void localTempoReportsUnknownWhereTheWorkerWithholdsSupport()
     {
         Fixture fixture("support-good", 172800);

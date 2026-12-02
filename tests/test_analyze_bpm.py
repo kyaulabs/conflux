@@ -185,6 +185,29 @@ class AnalyzeBpmTest(unittest.TestCase):
         self.assertEqual(bpm.summarize_beats(intro + excessive, 30 * bpm.RATE, (6 * bpm.RATE,)),
                          (120., len(intro) + len(excessive)))
 
+    def test_quantized_slow_clocks_respect_the_supported_range(self):
+        def clock(count, target, phase):
+            return [round(phase + i * 60 * bpm.FPS / target) / bpm.FPS for i in range(count)]
+
+        for count in (29, 97, 181):
+            for target in (19.9, 19.95, 20., 20.1, 21.):
+                for phase in (0., .31, .875):
+                    with self.subTest(count=count, target=target, phase=phase):
+                        beats = clock(count, target, phase)
+                        frames = round((beats[-1] + 1.) * bpm.RATE)
+                        found, observed = bpm.summarize_beats(beats, frames)
+                        self.assertEqual(observed, count)
+                        if target < 20.:
+                            self.assertIsNone(found)
+                        else:
+                            self.assertAlmostEqual(found, target, delta=.1)
+
+        # The out-of-range passage must not outweigh the supported intro.
+        intro = [i / 2 for i in range(10)]
+        beats = intro + clock(54, 19.9, 500.)
+        frames = round((beats[-1] + 1.) * bpm.RATE)
+        self.assertEqual(bpm.summarize_beats(beats, frames, (6 * bpm.RATE,)), (120., len(beats)))
+
     def test_summary_averages_quantized_intervals_on_a_steady_track(self):
         # The 122 BPM positions alternate between 480 ms and 500 ms gaps at
         # the detector's 50 Hz resolution. The old single-gap median is 120.

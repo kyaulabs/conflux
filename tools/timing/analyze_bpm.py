@@ -613,13 +613,10 @@ def short_steady_period(beat_frames):
     return period if high - low <= .01 * period else None
 
 
-def fast_quantized_period(beat_frames, periods):
-    """Fit a steady clock straddling the 400 BPM limit on the model grid."""
+def edge_quantized_period(beat_frames, periods, short):
+    """Fit a steady clock whose rounded intervals straddle a tempo limit."""
     tick = RATE // FPS
-    fastest = RATE * 15 // 100
-    short = fastest // tick * tick
-    if len(beat_frames) < 13 or short not in periods or any(
-            period not in (short, short + tick) for period in periods):
+    if len(beat_frames) < 13 or short not in periods or short + tick not in periods:
         return None
     # Limit pairwise work on a long track. Use the full duration in the
     # fit and check phase compatibility on every beat before using it.
@@ -639,7 +636,9 @@ def fast_quantized_period(beat_frames, periods):
         midpoint = (low + high) / 2
         if high < low or high - low > .01 * midpoint:
             return None
-        candidate = (max(low, fastest) + high) / 2 if high >= fastest else midpoint
+        supported_low = max(low, RATE * 15 // 100)
+        supported_high = min(high, RATE * 3)
+        candidate = (supported_low + supported_high) / 2 if supported_low <= supported_high else midpoint
         offsets = [frame - beat_frames[0] - index * candidate for index, frame in enumerate(beat_frames)]
         earliest_phase = min(range(len(offsets)), key=offsets.__getitem__)
         latest_phase = max(range(len(offsets)), key=offsets.__getitem__)
@@ -661,21 +660,29 @@ def summarize_beats(seconds, frames, gap_starts=(), *, silent_cores=()):
         crosses_gap = gap_starts and bisect_right(gap_starts, first) != bisect_right(gap_starts, last)
         periods.append(None if unmeasured[index] or crosses_gap else last - first)
 
-    fastest = RATE * 15 // 100
+    fastest, slowest = RATE * 15 // 100, RATE * 3
     tick = RATE // FPS
-    short = fastest // tick * tick
-    summary_periods = [period if period is not None and fastest <= period <= RATE * 3 else None
+    fast_short = fastest // tick * tick
+    summary_periods = [period if period is not None and fastest <= period <= slowest else None
                        for period in periods]
+
+    def edge_band(period):
+        if period in (fast_short, fast_short + tick):
+            return fast_short
+        if period in (slowest, slowest + tick):
+            return slowest
+        return None
+
     position = 0
-    # Fit each contiguous run before removing short rounded periods. A miss,
-    # a measured change outside this band, or a confirmed gap ends the run.
-    for compatible, run in groupby(periods, key=lambda period: period in (short, short + tick)):
+    # Fit each contiguous run before removing rounded periods. A miss,
+    # a measured change outside its band, or a confirmed gap ends the run.
+    for band, run in groupby(periods, key=edge_band):
         segment = list(run)
         end = position + len(segment)
-        if compatible:
-            fitted = fast_quantized_period(beat_frames[position:end + 1], segment)
+        if band is not None:
+            fitted = edge_quantized_period(beat_frames[position:end + 1], segment, band)
             if fitted is not None:
-                summary_periods[position:end] = [fitted if fitted >= fastest else None] * len(segment)
+                summary_periods[position:end] = [fitted if fastest <= fitted <= slowest else None] * len(segment)
         position = end
     measured = [period for period in summary_periods if period is not None]
     if not measured:
