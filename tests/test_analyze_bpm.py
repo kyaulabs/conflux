@@ -332,6 +332,27 @@ class AnalyzeBpmTest(unittest.TestCase):
                 modified[position, 1] *= .995
                 self.assertFalse(bpm.exact_pulse_repetition(modified, beat_times))
 
+    def test_gain_repeat_checks_later_lags_with_identical_signs(self):
+        import numpy as np
+
+        period, count = 23606, 24
+        pulse = np.full((period, 2), .004, dtype=np.float64)
+        pulse[100:520] = [.45, .325]
+        pulse[520:860] = [.125, .252]
+        beat_times = [round(index * period / 960) / bpm.FPS for index in range(count)]
+        for ratio in (.96, 1.021):
+            envelope = ratio ** (np.arange(period * count) / period)
+            source = (np.tile(pulse, (count, 1)) * envelope[:, None]).astype("<f4")
+            self.assertTrue(bpm.exact_pulse_repetition(source, beat_times))
+            self.assertTrue(bpm.exact_pulse_repetition(source[370:-800], beat_times[:-1]))
+
+            accented = source.copy()
+            accented[-period:] *= 1.2
+            self.assertFalse(bpm.exact_pulse_repetition(accented, beat_times))
+            changed = source.copy()
+            changed[-period + 501, 1] *= .94
+            self.assertFalse(bpm.exact_pulse_repetition(changed, beat_times))
+
     def test_dither_between_active_passages_leaves_quiet_music_supported(self):
         import numpy as np
 

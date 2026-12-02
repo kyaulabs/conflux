@@ -456,34 +456,36 @@ def steady_tempo_period(periods, typical, measured):
 
 
 def scaled_pulse_repetition(stereo, low, high):
-    # A constant positive gain multiplier preserves the sign of both channels.
-    # Match those frame codes before evaluating every sample at one bounded lag.
+    # Positive gain preserves the sign of both channels. Several nearby
+    # lags can share those signs, especially on one-sided or clipped pulses.
     import numpy as np
 
     signs = np.sign(stereo[:2 * high]).astype(np.int8)
     pattern = (signs[:, 0] + 1 + 3 * (signs[:, 1] + 1)).tobytes()
-    lag = pattern.find(pattern[:high], low)
-    if lag < 0:
-        return False
-    frame, channel = divmod(int(np.abs(stereo[:lag]).argmax()), CHANNELS)
-    anchor = float(stereo[frame, channel])
-    if anchor == 0:
-        return False
-    ratio = float(stereo[frame + lag, channel]) / anchor
-    if ratio <= 0 or not math.isfinite(ratio):
-        return False
-
-    # Verify the complete source, including any partial cycles. A constant
-    # gain ratio accounts for a smooth dB fade. Metrical accents or changes
-    # in pulse shape cannot be explained by that ratio.
+    prefix = pattern[:high]
     tolerance = 2 * np.finfo(np.float32).eps
     block_frames = 1 << 16
-    for start in range(0, len(stereo) - lag, block_frames):
-        end = min(start + block_frames, len(stereo) - lag)
-        expected = stereo[start:end].astype(np.float64) * ratio
-        if not np.all(np.abs(stereo[start + lag:end + lag] - expected) <= tolerance * np.abs(expected)):
-            return False
-    return True
+
+    def matches_gain(lag, ratio, begin, stop):
+        for start in range(begin, stop, block_frames):
+            end = min(start + block_frames, stop)
+            expected = stereo[start:end].astype(np.float64) * ratio
+            if not np.all(np.abs(stereo[start + lag:end + lag] - expected) <= tolerance * np.abs(expected)):
+                return False
+        return True
+
+    lag = pattern.find(prefix, low)
+    while lag >= 0:
+        frame, channel = divmod(int(np.abs(stereo[:lag]).argmax()), CHANNELS)
+        anchor = float(stereo[frame, channel])
+        if anchor != 0:
+            ratio = float(stereo[frame + lag, channel]) / anchor
+            if ratio > 0 and math.isfinite(ratio) and matches_gain(lag, ratio, 0, high):
+                # The bounded prefix spans every candidate cycle. Check the
+                # remaining source once, so a late accent still preserves bars.
+                return matches_gain(lag, ratio, high, len(stereo) - lag)
+        lag = pattern.find(prefix, lag + 1)
+    return False
 
 
 def exact_pulse_repetition(stereo, beat_seconds):
