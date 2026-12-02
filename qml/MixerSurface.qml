@@ -184,6 +184,32 @@ Rectangle {
                                     root.controller.toggleCueSelected(strip.audioDeck)
                             }
                             onClicked: requestSelection()
+                            property int heldCueKey: 0
+                            function isCueEnterKey(key) {
+                                return key === Qt.Key_Return || key === Qt.Key_Enter
+                            }
+                            // Keep Qt's pointer and Space behavior. Return and keypad Enter
+                            // select cue only when the key that began the gesture is released.
+                            Keys.priority: Keys.BeforeItem
+                            Keys.onPressed: event => {
+                                if (!isCueEnterKey(event.key))
+                                    return
+                                event.accepted = true
+                                if (!event.isAutoRepeat && !pressed && heldCueKey === 0)
+                                    heldCueKey = event.key
+                            }
+                            Keys.onReleased: event => {
+                                if (!isCueEnterKey(event.key))
+                                    return
+                                event.accepted = true
+                                if (!event.isAutoRepeat && heldCueKey === event.key) {
+                                    heldCueKey = 0
+                                    requestSelection()
+                                }
+                            }
+                            onPressed: heldCueKey = 0
+                            onActiveFocusChanged: { if (!activeFocus) heldCueKey = 0 }
+                            onEnabledChanged: { if (!enabled) heldCueKey = 0 }
                             Accessible.checkable: true
                             Accessible.name: "Deck " + strip.modelData.name + " headphone cue"
                             Accessible.description: "Select the pre-fader deck for the separate headphone output."

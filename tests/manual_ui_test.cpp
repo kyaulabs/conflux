@@ -6008,7 +6008,9 @@ private slots:
     void headphoneCueReportsAcknowledgedSelection_data()
     {
         QTest::addColumn<QString>("input");
-        QTest::newRow("keyboard") << QString("keyboard");
+        QTest::newRow("keyboard-space") << QString("keyboard-space");
+        QTest::newRow("keyboard-return") << QString("keyboard-return");
+        QTest::newRow("keyboard-enter") << QString("keyboard-enter");
         QTest::newRow("pointer") << QString("pointer");
         QTest::newRow("accessible-press") << QAccessibleActionInterface::pressAction();
         QTest::newRow("accessible-toggle") << QAccessibleActionInterface::toggleAction();
@@ -6034,10 +6036,30 @@ private slots:
             for (const bool selected : {true, false}) {
                 QCOMPARE(accessible->state().checked, !selected);
                 const auto before = ui_->endpoint.calls.size();
-                if (input == QStringLiteral("keyboard")) {
+                if (input.startsWith(QStringLiteral("keyboard-"))) {
                     cue->forceActiveFocus();
                     QTRY_VERIFY(cue->hasActiveFocus());
-                    QTest::keyClick(ui_->window, Qt::Key_Space);
+                    const auto key = input.endsWith(QStringLiteral("-space")) ? Qt::Key_Space
+                        : input.endsWith(QStringLiteral("-return")) ? Qt::Key_Return : Qt::Key_Enter;
+                    if (selected && key != Qt::Key_Space) {
+                        QTest::keyPress(ui_->window, key);
+                        auto* gain = ui_->item("cueGain");
+                        gain->forceActiveFocus();
+                        QTRY_VERIFY(gain->hasActiveFocus());
+                        cue->forceActiveFocus();
+                        QTRY_VERIFY(cue->hasActiveFocus());
+                        QTest::keyRelease(ui_->window, key);
+                        QCOMPARE(ui_->endpoint.calls.size(), before);
+                    }
+                    QTest::keyPress(ui_->window, key);
+                    QCOMPARE(ui_->endpoint.calls.size(), before);
+                    if (key != Qt::Key_Space) {
+                        QKeyEvent repeat(QEvent::KeyPress, key, Qt::NoModifier, QString(), true, 1);
+                        QCoreApplication::sendEvent(ui_->window, &repeat);
+                        QTest::keyRelease(ui_->window, key == Qt::Key_Return ? Qt::Key_Enter : Qt::Key_Return);
+                        QCOMPARE(ui_->endpoint.calls.size(), before);
+                    }
+                    QTest::keyRelease(ui_->window, key);
                 } else if (input == QStringLiteral("pointer")) {
                     QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(cue));
                 } else {
