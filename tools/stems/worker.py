@@ -848,25 +848,28 @@ class StemWorker:
 
         keep_pending = source.source_format == "f32le"
         pending = self._pending_inference
-        if self._matches_window(pending, command, source, start):
-            # The pending request used this exact grid window and normalization.
-            # Keep its real request timings and charge the new hop for the wait.
-            output, metrics, elapsed = self._wait_inference(command, adopt=True, keep_pending=keep_pending)
-            if _signature(source.path) != source.signature:
-                raise RuntimeError("stem source changed during pending inference")
-            return output, metrics, elapsed, pending.event["request_id"], pending.source_read_ms
-
-        # A cached seek prefix can already be playing while an unrelated
-        # request from an older generation finishes on the one native transport.
+        matching = self._matches_window(pending, command, source, start)
+        # A cached seek prefix can already be playing while an older request
+        # finishes. Reuse an exact successful reply, but retire an obsolete
+        # failure even when its window matches the new seek's next hop.
         try:
-            self._wait_inference(command)
+            reply = self._wait_inference(command, adopt=matching, keep_pending=matching)
         except _Superseded:
             raise
         except Exception as error:
-            if pending is None or pending.command.generation >= command.generation:
+            # Replacing a matching request after releasing its prefix requires
+            # the same verified executable and model.
+            if (pending is None or pending.command.generation >= command.generation
+                    or (matching and self._runtime_pin is None)):
                 raise
             if not self._retire_obsolete_failure(pending, error):
                 raise _Superseded from error
+        else:
+            if matching:
+                if _signature(source.path) != source.signature:
+                    raise RuntimeError("stem source changed during pending inference")
+                output, metrics, elapsed = reply
+                return output, metrics, elapsed, pending.event["request_id"], pending.source_read_ms
         self._ensure_runtime(command)
         self._check(command)
         read_started = time.monotonic()

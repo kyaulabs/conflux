@@ -801,6 +801,12 @@ class ServiceTest(unittest.TestCase):
             backend.abort()
 
     def test_unrelated_native_fault_does_not_invalidate_published_seek_prefix(self):
+        self._obsolete_native_fault_after_published_seek_prefix(3 * HOP + OVERLAP)
+
+    def test_matching_native_fault_does_not_invalidate_published_seek_prefix(self):
+        self._obsolete_native_fault_after_published_seek_prefix(2 * HOP + OVERLAP)
+
+    def _obsolete_native_fault_after_published_seek_prefix(self, obsolete_frame):
         entered = {request: threading.Event() for request in (2, 3)}
         release = {request: threading.Event() for request in entered}
         for event in release.values():
@@ -822,7 +828,7 @@ class ServiceTest(unittest.TestCase):
                     if not release[request_id].wait(6):
                         raise TimeoutError("test did not release native request")
                     if request_id == 3:
-                        raise RuntimeError("obsolete unrelated native request failed")
+                        raise RuntimeError("obsolete native successor request failed")
                 return np.repeat(samples[None], len(STEMS), axis=0), {"elapsed_ms": 1.0}
 
             def close(self):
@@ -851,7 +857,7 @@ class ServiceTest(unittest.TestCase):
             harness.event("accepted", identifier=harness.ack(first))
             self.assertTrue(entered[2].wait(3))
 
-            obsolete = harness.event("accepted", identifier=harness.send("seek", frame=3 * HOP + OVERLAP))
+            obsolete = harness.event("accepted", identifier=harness.send("seek", frame=obsolete_frame))
             release[2].set()
             self.assertTrue(entered[3].wait(3))
             self.assertEqual(harness.event("source")["generation"], obsolete["generation"])
@@ -885,12 +891,14 @@ class ServiceTest(unittest.TestCase):
             self.assertTrue(original.closed)
             verify_samples(prefix, offset, 2 * HOP)
             harness.event("accepted", identifier=harness.ack(prefix))
+            resumed_digests = {}
             for start, end, request in ((2 * HOP, 3 * HOP, 4), (3 * HOP, frames, 5)):
                 chunk = harness.event("chunk")
                 self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["request_id"]),
                                  (generation, start, request))
                 self.assertNotIn("inference_reused", chunk)
                 verify_samples(chunk, start, end)
+                resumed_digests[start] = chunk["sha256"]
                 harness.event("accepted", identifier=harness.ack(chunk))
             self.assertEqual(harness.event("complete")["generation"], generation)
 
@@ -909,6 +917,8 @@ class ServiceTest(unittest.TestCase):
                 if start == anchor:
                     suffix = samples[:, offset - anchor:].tobytes()
                     self.assertEqual(hashlib.sha256(suffix).hexdigest(), prefix["sha256"])
+                else:
+                    self.assertEqual(chunk["sha256"], resumed_digests[start])
                 harness.event("accepted", identifier=harness.ack(chunk))
             self.assertEqual(harness.event("complete")["generation"], rewind["generation"])
             self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
