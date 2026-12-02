@@ -313,7 +313,7 @@ SUBDIVISION_TICK = RATE // FPS
 FASTEST_LOCAL_PERIOD = RATE * 15 // 100
 SUBDIVISION_ANCHOR_BEATS = 13
 SUBDIVISION_WINDOW_BEATS = 8
-MAX_SUBDIVISION_WINDOWS = 16
+MAX_UNCONFIRMED_SUBDIVISION_WINDOWS = 16
 
 
 def fit_subdivision_clock(points):
@@ -381,9 +381,11 @@ def fast_subdivisions_in_span(frames, downbeats, beat_logits, bar_logits):
         if anchored is None:
             continue
         points, bar_phase, (origin, period) = anchored
-        for start in range(SUBDIVISION_ANCHOR_BEATS - 1,
-                           SUBDIVISION_ANCHOR_BEATS - 1 + SUBDIVISION_WINDOW_BEATS * MAX_SUBDIVISION_WINDOWS,
-                           SUBDIVISION_WINDOW_BEATS):
+        start = SUBDIVISION_ANCHOR_BEATS - 1
+        unconfirmed_windows = 0
+        # Keep the look-ahead bounded when there are no subdivisions to
+        # remove. A newly confirmed window can sustain the same clock.
+        while unconfirmed_windows < MAX_UNCONFIRMED_SUBDIVISION_WINDOWS:
             stop = start + SUBDIVISION_WINDOW_BEATS
             grid = subdivision_slots(frames, origin, period, start)
             main = [(slot // 2, grid[slot]) for slot in range(2 * start, 2 * stop + 1, 2) if slot in grid]
@@ -408,13 +410,17 @@ def fast_subdivisions_in_span(frames, downbeats, beat_logits, bar_logits):
             if mid:
                 rejected.update(grid[index] for index in mid)
                 confirmed_through = grid[2 * stop]
-            # Refresh only from confirmed primary beats. Keep the previous
-            # window to reduce drift without using any of the suspected extras.
-            points = [point for point in points if point[0] < start] + main
-            origin, period = fit_subdivision_clock(points[-(2 * SUBDIVISION_WINDOW_BEATS + 1):])
+                unconfirmed_windows = 0
+            else:
+                unconfirmed_windows += 1
+            # Refresh only from confirmed primary beats. Retain only the
+            # recent points used by the fit so a long passage stays bounded.
+            points = ([point for point in points if point[0] < start] + main)[-(2 * SUBDIVISION_WINDOW_BEATS + 1):]
+            origin, period = fit_subdivision_clock(points)
             if not FASTEST_LOCAL_PERIOD <= period <= (
                     2 * FASTEST_LOCAL_PERIOD - SUBDIVISION_TICK / (SUBDIVISION_ANCHOR_BEATS - 1)):
                 break
+            start = stop
     return rejected
 
 

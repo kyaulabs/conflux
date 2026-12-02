@@ -46,6 +46,42 @@ class AnalyzeBpmTest(unittest.TestCase):
         self.assertEqual(bpm.remove_fast_subdivisions(beats, true_bars, beat_logits, downbeat_logits, span),
                          (beats, true_bars))
 
+    def test_long_subdivision_passage_rechecks_each_window(self):
+        period = .275
+        anchor_beats = 13
+        subdivisions = 24 * 8
+        primary_count = anchor_beats + subdivisions
+        primary_ticks = [round(index * period * bpm.FPS) for index in range(primary_count)]
+        after_anchor = [(2 * (anchor_beats - 1) + step) / 2
+                        for step in range(1, 2 * subdivisions + 1)]
+        dense = [round(beat * period * bpm.FPS) for beat in after_anchor]
+        ticks = primary_ticks[:anchor_beats] + dense
+        beat_logits = [-9.] * (ticks[-1] + 1)
+        for tick in ticks:
+            beat_logits[tick] = 4.
+        beats = [tick / bpm.FPS for tick in ticks]
+
+        # After more than 16 supported windows, either keep correcting the
+        # subdivisions or keep the doubled beat rate if its own bars appear.
+        for change_at in (None, 172):
+            with self.subTest(change_at=change_at):
+                bar_ticks = [tick for index, tick in enumerate(primary_ticks)
+                             if index % (2 if change_at is not None and index >= change_at else 4) == 0]
+                bar_logits = [-9.] * len(beat_logits)
+                for tick in bar_ticks:
+                    bar_logits[tick] = 4.
+                bars = [tick / bpm.FPS for tick in bar_ticks]
+                if change_at is None:
+                    expected_ticks = primary_ticks
+                else:
+                    expected_ticks = primary_ticks[:change_at] + [
+                        tick for beat, tick in zip(after_anchor, dense, strict=True) if beat >= change_at
+                    ]
+                expected = [tick / bpm.FPS for tick in expected_ticks]
+                span = [(0, len(beat_logits))]
+                self.assertEqual(bpm.remove_fast_subdivisions(beats, bars, beat_logits, bar_logits, span),
+                                 (expected, bars))
+
     def test_disjoint_subdivision_passages_each_require_a_confirmed_bar_clock(self):
         ticks, expected_ticks, bar_ticks = [], [], []
         for origin, period, genuine in ((0, .275, False), (520, .280, True), (1030, .270, False)):
