@@ -6322,6 +6322,58 @@ private slots:
         QVERIFY(ui_->warnings.isEmpty());
     }
 
+    void outputPickerPreservesPendingSelectionAcrossRefresh_data()
+    {
+        QTest::addColumn<bool>("removeHighlighted");
+        QTest::newRow("reordered") << false;
+        QTest::newRow("removed") << true;
+    }
+
+    void outputPickerPreservesPendingSelectionAcrossRefresh()
+    {
+        QFETCH(bool, removeHighlighted);
+        QVERIFY(ui_->openAudioSettings());
+        ui_->endpoint.calls.clear();
+        choosePort("masterRightPort", 2);
+
+        auto* picker = ui_->item("masterLeftPort");
+        QVERIFY(picker);
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(picker));
+        auto* popup = picker->property("popup").value<QObject*>();
+        QVERIFY(popup);
+        QTRY_VERIFY(popup->property("opened").toBool());
+        QTest::keyClick(ui_->window, Qt::Key_Down);
+        QTRY_COMPARE(picker->property("highlightedIndex").toInt(), 1);
+
+        auto ports = ui_->endpoint.audioRouting()["ports"].toList();
+        const auto highlighted = ports.takeFirst();
+        QCOMPARE(highlighted.toMap()["key"].toString(), QString("port1"));
+        if (!removeHighlighted)
+            ports.append(highlighted);
+        ui_->endpoint.setPlaybackPorts(ports);
+        QCoreApplication::processEvents();
+
+        QTest::keyClick(ui_->window, Qt::Key_Return);
+        QTRY_VERIFY(!popup->property("visible").toBool());
+        auto* apply = ui_->item("audioRoutingApply");
+        QVERIFY(apply);
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        if (removeHighlighted) {
+            QTRY_COMPARE(picker->property("currentIndex").toInt(), -1);
+            QTRY_VERIFY(!apply->isEnabled());
+            QTRY_COMPARE(ui_->item("routingValidation")->property("text").toString(),
+                         QString("An output is unavailable. Select another playback port."));
+        } else {
+            QTRY_COMPARE(picker->property("currentText").toString(), QString("Interface output 1"));
+            QTRY_VERIFY(apply->isEnabled());
+            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(apply));
+            QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["masterLeft"].toString(), QString("port1"));
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["masterRight"].toString(), QString("port2"));
+        }
+        QVERIFY(ui_->warnings.isEmpty());
+    }
+
     void recordingHeaderIndicatorIsCentered_data()
     {
         QTest::addColumn<QSize>("viewport");
