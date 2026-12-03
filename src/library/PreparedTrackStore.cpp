@@ -608,7 +608,7 @@ PreparedTrack PreparedTrackStore::prepare(const QString& sourcePath, std::stop_t
         if (entry.get() < 0) ioError("Cannot open prepared cache entry");
         try {
             auto prepared = readEntry(entry.get(), sourceId, key, pipeline, limits_, stop);
-            verifySource(source.get(), sourceBefore, sourceId, stop);
+            verifySource(sourcePath, source.get(), sourceBefore, sourceId, stop);
             return {std::move(prepared), QString::fromLatin1(sourceId), QString::fromLatin1(key), true, presentation};
         } catch (const std::invalid_argument&) {
             removeEntry(root.get(), key.toStdString(), entry.get());
@@ -652,7 +652,7 @@ PreparedTrack PreparedTrackStore::prepare(const QString& sourcePath, std::stop_t
     if (metadata.get() < 0) ioError("Cannot create prepared cache manifest");
     writeAll(metadata.get(), manifest.constData(), std::size_t(manifest.size()), stop);
     if (fsync(metadata.get()) != 0) ioError("Cannot synchronize prepared cache manifest");
-    verifySource(source.get(), sourceBefore, sourceId, stop);
+    verifySource(sourcePath, source.get(), sourceBefore, sourceId, stop);
     checkStop(stop);
     stage.publish(key);
     return {std::move(persisted), QString::fromLatin1(sourceId), QString::fromLatin1(key), false, presentation};
@@ -685,7 +685,7 @@ std::optional<PreparedStemTrack> PreparedTrackStore::findPreparedStemBank(
     const auto pipeline = stemPipeline(engine, files, describe);
     const auto key = preparedArtifactKey(sourceId, pipeline);
     const auto verifyUsed = [&] {
-        verifySource(source.get(), sourceBefore, sourceId, stop);
+        verifySource(sourcePath, source.get(), sourceBefore, sourceId, stop);
         verifyEngine(files, stop);
         checkStop(stop);
     };
@@ -766,7 +766,7 @@ PreparedStemTrack PreparedTrackStore::prepareStemBank(const QString& sourcePath,
         try {
             auto prepared = readStemEntry(entry.get(), sourceId, key, pipeline, engine, files, describe, limits_, stop);
             prepared.presentation = presentation;
-            verifySource(source.get(), sourceBefore, sourceId, stop);
+            verifySource(sourcePath, source.get(), sourceBefore, sourceId, stop);
             verifyEngine(files, stop);
             return prepared;
         } catch (const std::invalid_argument&) {
@@ -887,7 +887,7 @@ PreparedStemTrack PreparedTrackStore::prepareStemBank(const QString& sourcePath,
         if (metadata.get() < 0) ioError("Cannot create prepared stem manifest");
         writeAll(metadata.get(), manifest.constData(), std::size_t(manifest.size()), stop);
         if (fsync(metadata.get()) != 0) ioError("Cannot synchronize prepared stem manifest");
-        verifySource(source.get(), sourceBefore, sourceId, stop);
+        verifySource(sourcePath, source.get(), sourceBefore, sourceId, stop);
         verifyEngine(files, stop);
         checkStop(stop);
         rawJobContents(raw.get(), true, true);

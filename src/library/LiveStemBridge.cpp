@@ -1189,7 +1189,7 @@ PreparedLiveStemTrack PreparedTrackStore::prepareLiveStem(const QString& sourceP
         // Both resident PCM allocations are C++ owned. Python service geometry is unchanged.
         job->publishRecord(job->serviceBytes + metadataBytes + residentBytes, stop);
     }
-    verifySource(original.get(), originalBefore, originalDigest, stop);
+    verifySource(sourcePath, original.get(), originalBefore, originalDigest, stop);
     if (!unchanged(inputBefore, statusOf(job->input->get())))
         throw std::runtime_error("Named live stem input changed before service launch");
     verifyEngine(job->files, stop); verifyStemFile(job->service, stop);
@@ -1227,7 +1227,7 @@ PreparedLiveStemTrack PreparedTrackStore::prepareLiveStem(const QString& sourceP
             artifactKey = QString::fromLatin1(preparedArtifactKey(originalDigest,
                 stemPipeline(job->engine, job->files, job->preparedDescription)));
         }
-        verifySource(original.get(), originalBefore, originalDigest, stop);
+        verifySource(sourcePath, original.get(), originalBefore, originalDigest, stop);
         // Producer owns the retained input after ready; its FD remains stable
         // while installed. Final factory verification cannot reopen a source.
         verifySource(job->input->get(), inputBefore, job->inputDigest, stop);

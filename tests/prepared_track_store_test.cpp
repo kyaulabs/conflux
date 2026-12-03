@@ -302,6 +302,68 @@ private:
 class PreparedTrackStoreTest : public QObject {
     Q_OBJECT
 private slots:
+    void retargetedSourceAliasRejectsPreparedAcceptance_data()
+    {
+        QTest::addColumn<QString>("mode");
+        for (const auto* mode : {"pcm-cold", "pcm-warm", "bank-cold", "bank-warm", "bank-lookup"})
+            QTest::newRow(mode) << QString::fromLatin1(mode);
+    }
+
+    void retargetedSourceAliasRejectsPreparedAcceptance()
+    {
+        QFETCH(QString, mode);
+        checked([&] {
+            QTemporaryDir directory;
+            QVERIFY(directory.isValid());
+            const auto root = directory.filePath("cache");
+            const auto original = directory.filePath("original.wav"), other = directory.filePath("other.wav");
+            const auto alias = directory.filePath("alias.wav"), nextAlias = directory.filePath("next.wav");
+            auto samples = stemSamples();
+            wave(original, samples, 44100);
+            samples[0] = .125F;
+            wave(other, samples, 44100);
+            QVERIFY(readBytes(original) != readBytes(other));
+            QCOMPARE(symlink(QFile::encodeName(original).constData(), QFile::encodeName(alias).constData()), 0);
+            QCOMPARE(symlink(QFile::encodeName(other).constData(), QFile::encodeName(nextAlias).constData()), 0);
+            QVERIFY(QDir().mkpath(root));
+            PreparedTrackStore store(root);
+            const auto engine = stemEngine(directory.path());
+            QString existing;
+            if (mode == "pcm-warm") existing = store.prepare(alias).artifactKey;
+            if (mode == "bank-warm" || mode == "bank-lookup")
+                existing = store.prepareStemBank(alias, engine).artifactKey;
+            const auto manifest = QDir(root).filePath(existing + "/manifest.json");
+            const auto previous = existing.isEmpty() ? QByteArray{} : readBytes(manifest);
+
+            QLockFile lock(QDir(root).filePath(".lock"));
+            QVERIFY(lock.tryLock(0));
+            SourceReadWatch read(original);
+            auto pending = std::async(std::launch::async, [&] {
+                return rejects<std::runtime_error>([&] {
+                    if (mode.startsWith("pcm")) (void)store.prepare(alias);
+                    else if (mode == "bank-lookup") (void)store.findPreparedStemBank(alias, engine);
+                    else (void)store.prepareStemBank(alias, engine);
+                }, "source path changed");
+            });
+            const auto observedOpenSource = read.wait();
+            const auto swapped = observedOpenSource &&
+                rename(QFile::encodeName(nextAlias).constData(), QFile::encodeName(alias).constData()) == 0;
+            lock.unlock();
+            const auto rejected = pending.get();
+            QVERIFY(observedOpenSource);
+            QVERIFY(swapped);
+            QVERIFY2(rejected, "Preparation accepted content from the old target at the changed source path");
+            const auto entries = QDir(root).entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden);
+            QCOMPARE(entries, existing.isEmpty() ? QStringList{} : QStringList{existing});
+            if (!existing.isEmpty()) QCOMPARE(readBytes(manifest), previous);
+            // The new target still works via the ordinary symlink path.
+            const auto actual = store.prepare(alias);
+            QCOMPARE(actual.sourceSha256, QString::fromLatin1(
+                QCryptographicHash::hash(readBytes(other), QCryptographicHash::Sha256).toHex()));
+            QVERIFY(!actual.cacheHit);
+        });
+    }
+
     void legacyNormalPipelineRebuildsAndRetainsExistingOwner()
     {
         checked([&] {

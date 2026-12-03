@@ -217,6 +217,15 @@ void verifySource(int descriptor, const struct stat& before, const QByteArray& d
         throw std::runtime_error("Audio source changed during preparation");
 }
 
+void verifySource(const QString& path, int descriptor, const struct stat& before,
+                  const QByteArray& digest, std::stop_token stop)
+{
+    verifySource(descriptor, before, digest, stop);
+    struct stat current{};
+    if (stat(QFile::encodeName(path).constData(), &current) != 0 || !unchanged(before, current))
+        throw PreparedSourceMismatch("Audio source path changed during preparation");
+}
+
 EngineFile pinStemFile(const QString& path, bool small, std::stop_token stop)
 {
     EngineFile file;

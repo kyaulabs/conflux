@@ -46,6 +46,7 @@ VocalActivityMap classifyVocalActivity(const std::array<std::vector<double>, 4>&
 QByteArray finitePcmDigest(int, std::uint64_t frames, std::stop_token);
 void requireExpectedSource(const QByteArray& digest, const QString& expected);
 void verifySource(int, const struct stat&, const QByteArray&, std::stop_token);
+void verifySource(const QString& path, int, const struct stat&, const QByteArray&, std::stop_token);
 struct EngineFile {
     QString path, invocation;
     std::unique_ptr<Descriptor> descriptor;

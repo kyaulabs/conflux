@@ -1171,6 +1171,38 @@ private slots:
         });
     }
 
+    void sourceAliasRetargetBeforeReadyRejectsAndReapsService()
+    {
+        checked([&] {
+            QTemporaryDir directory;
+            const auto root = directory.filePath("cache");
+            const auto original = directory.filePath("original.wav"), other = directory.filePath("other.wav");
+            const auto alias = directory.filePath("alias.wav"), nextAlias = directory.filePath("next.wav");
+            writeSource(original, 211);
+            writeSource(other, 212);
+            require(QFile::link(original, alias) && QFile::link(other, nextAlias), "Cannot create source aliases");
+            auto fixture = conflux::test::makeStemServiceFixture(directory.path(), "ready-gate");
+            std::stop_source cancellation;
+            auto load = std::async(std::launch::async, [&] {
+                return rejects<std::runtime_error>([&] {
+                    (void)PreparedTrackStore(root, limits()).prepareLiveStem(alias, fixture.engine,
+                        fixture.service, nextToken(), cancellation.get_token());
+                }, "source path changed");
+            });
+            const bool started = await([&] { return QFileInfo::exists(fixture.marker(".started")); });
+            const bool swapped = started &&
+                rename(QFile::encodeName(nextAlias).constData(), QFile::encodeName(alias).constData()) == 0;
+            if (swapped) conflux::test::writeFixtureBytes(fixture.marker(".release"), {});
+            else cancellation.request_stop();
+            const bool prompt = load.wait_for(std::chrono::seconds(6)) == std::future_status::ready;
+            if (!prompt) cancellation.request_stop();
+            const bool rejected = load.get();
+            require(swapped && prompt && rejected, "Factory accepted an old live source at the changed alias");
+            assertGone(fixture.marker(".started"));
+            require(rootNames(root).isEmpty(), "Rejected live source leaked a charged service job");
+        });
+    }
+
     void setupFailureWakesAndFactoryCancellationIsBounded_data()
     {
         QTest::addColumn<QByteArray>("mode");
