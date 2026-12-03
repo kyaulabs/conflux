@@ -3,7 +3,7 @@
 #include <QFontDatabase>
 #include <QDir>
 #include <QFileInfo>
-#include <QGuiApplication>
+#include <QApplication>
 #include <QIcon>
 #include <QImage>
 #include <QJsonDocument>
@@ -36,7 +36,8 @@ int main(int argc, char** argv) {
         !requestedPlatform.startsWith("offscreen") && !requestedPlatform.startsWith("minimal"))
         qputenv("QT_QPA_PLATFORMTHEME", "xdgdesktopportal");
 #endif
-    QGuiApplication app(argc, argv);
+    // A desktop's native file-dialog fallback may instantiate a QWidget.
+    QApplication app(argc, argv);
     // Qt Quick can defer Wayland touch motion until a render frame or release.
     // Mixing gestures must reach the audio controls even while frames stall.
     if (QGuiApplication::platformName().startsWith(QStringLiteral("wayland")))

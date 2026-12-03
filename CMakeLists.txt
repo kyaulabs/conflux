@@ -280,7 +280,7 @@ endif()
 option(CONFLUX_BUILD_UI "Build the Qt Quick manual audio window and runtime harness" ON)
 if(CONFLUX_BUILD_UI)
     pkg_check_modules(TagLib REQUIRED IMPORTED_TARGET taglib>=1.13)
-    find_package(Qt6 6.4 REQUIRED COMPONENTS Quick QuickControls2 QuickDialogs2 Svg Concurrent)
+    find_package(Qt6 6.4 REQUIRED COMPONENTS Quick QuickControls2 QuickDialogs2 Svg Concurrent Widgets)
     qt_standard_project_setup()
     add_library(conflux-library src/library/PreparedTrackStore.cpp src/library/TrackPresentation.cpp src/library/LibraryCatalog.cpp src/library/CueSheet.cpp
         src/library/StemServiceJsonl.cpp src/library/StemEngineSupport.cpp src/library/LiveStemBridge.cpp src/library/BpmAnalyzer.cpp src/library/HarmonyAnalyzer.cpp)
@@ -305,7 +305,7 @@ if(CONFLUX_BUILD_UI)
     endif()
     target_compile_definitions(conflux PRIVATE CONFLUX_HARMONY_WORKER_PATH="${conflux_harmony_worker}")
     configure_file(tools/timing/analyze_harmony.py analyze_harmony.py COPYONLY)
-    target_link_libraries(conflux PRIVATE conflux-ui Qt6::Quick Qt6::QuickControls2 Qt6::QuickDialogs2 Qt6::Svg)
+    target_link_libraries(conflux PRIVATE conflux-ui Qt6::Quick Qt6::QuickControls2 Qt6::QuickDialogs2 Qt6::Svg Qt6::Widgets)
     target_compile_options(conflux PRIVATE -Wall -Wextra -Wpedantic)
     qt_add_resources(conflux runtime-assets PREFIX "/" FILES
         qml/Main.qml
