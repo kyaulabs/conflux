@@ -1207,6 +1207,15 @@ ApplicationWindow {
         }
         component OutputPortPicker: ComboBox {
             id: picker
+            required property var availableOptions
+            property var popupOptions: null
+            model: popupOptions ?? availableOptions
+            // Keep the highlighted row bound to the same port until activation.
+            Connections {
+                target: picker.popup
+                function onAboutToShow() { picker.popupOptions = picker.availableOptions }
+                function onClosed() { picker.popupOptions = null }
+            }
             Layout.fillWidth: true
             Layout.minimumHeight: 40
             textRole: "label"
@@ -1324,7 +1333,7 @@ ApplicationWindow {
                         Label { text: "MASTER LEFT"; color: Brand.ConfluxTheme.text; font.family: Brand.ConfluxTheme.displayFont }
                         OutputPortPicker {
                             objectName: "masterLeftPort"
-                            model: audioSettings.masterOptions
+                            availableOptions: audioSettings.masterOptions
                             currentIndex: audioSettings.optionIndex(model, audioSettings.masterLeft)
                             onActivated: function(index) { audioSettings.masterLeft = model[index].key }
                             Accessible.name: "Master left playback port"
@@ -1332,7 +1341,7 @@ ApplicationWindow {
                         Label { text: "MASTER RIGHT"; color: Brand.ConfluxTheme.text; font.family: Brand.ConfluxTheme.displayFont }
                         OutputPortPicker {
                             objectName: "masterRightPort"
-                            model: audioSettings.masterOptions
+                            availableOptions: audioSettings.masterOptions
                             currentIndex: audioSettings.optionIndex(model, audioSettings.masterRight)
                             onActivated: function(index) { audioSettings.masterRight = model[index].key }
                             Accessible.name: "Master right playback port"
@@ -1340,7 +1349,7 @@ ApplicationWindow {
                         Label { text: "CUE LEFT"; color: Brand.ConfluxTheme.text; font.family: Brand.ConfluxTheme.displayFont }
                         OutputPortPicker {
                             objectName: "cueLeftPort"
-                            model: audioSettings.cueOptions
+                            availableOptions: audioSettings.cueOptions
                             currentIndex: audioSettings.optionIndex(model, audioSettings.cueLeft)
                             onActivated: function(index) { audioSettings.cueLeft = model[index].key }
                             Accessible.name: "Headphone cue left playback port"
@@ -1348,7 +1357,7 @@ ApplicationWindow {
                         Label { text: "CUE RIGHT"; color: Brand.ConfluxTheme.text; font.family: Brand.ConfluxTheme.displayFont }
                         OutputPortPicker {
                             objectName: "cueRightPort"
-                            model: audioSettings.cueOptions
+                            availableOptions: audioSettings.cueOptions
                             currentIndex: audioSettings.optionIndex(model, audioSettings.cueRight)
                             onActivated: function(index) { audioSettings.cueRight = model[index].key }
                             Accessible.name: "Headphone cue right playback port"
