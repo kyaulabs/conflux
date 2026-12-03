@@ -42,7 +42,13 @@ ApplicationWindow {
             field.forceActiveFocus()
         })
     }
-    Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
+    Shortcut {
+        sequence: "Ctrl+Q"
+        // Modal drawers can block window shortcuts until their closing animation ends.
+        context: Qt.ApplicationShortcut
+        enabled: window.active && !localFileDialog.visible && !cueFileDialog.visible
+        onActivated: Qt.quit()
+    }
     Shortcut { sequence: "F6"; onActivated: Brand.ConfluxTheme.dark = !Brand.ConfluxTheme.dark }
     Shortcut { sequence: "Ctrl+O"; onActivated: window.browse(0) }
 
