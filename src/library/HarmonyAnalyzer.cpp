@@ -80,7 +80,8 @@ bool validWindow(const HarmonyWindow& window) noexcept
         window.candidates[0].correlation - window.candidates[1].correlation >= .1;
     // Source-side harmonic checks may withhold an otherwise valid
     // profile match when octave and overtone energy explains the chroma.
-    if (window.reason == "single-pitch-evidence" || window.reason == "root-and-fifth-evidence")
+    if (window.reason == "single-pitch-evidence" || window.reason == "root-and-fifth-evidence" ||
+        window.reason == "two-pitch-evidence")
         return matched && window.status == "Ambiguous";
     return matched ? window.status == "Estimated" && window.reason == "profile-match" :
         window.status == "Ambiguous" && window.reason == "competing-keys";

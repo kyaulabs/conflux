@@ -770,6 +770,25 @@ class AnalyzeBpmTest(unittest.TestCase):
                     for index, t in enumerate(seconds)
                 ])
 
+    def test_detected_beats_inside_rest_with_one_stable_audible_flank(self):
+        rate = bpm.RATE
+        frames = 7 * rate
+        core = [(int(2.07 * rate), int(4.43 * rate))]
+        for seconds, withheld in (
+            ([.2, .7, 1.2, 1.7, 2.32, 2.82], [4, 5]),
+            ([3.64, 4.14, 4.7, 5.2, 5.7, 6.2], [1, 2]),
+            ([.2, .7, 1.2, 1.7], []),
+            ([4.7, 5.2, 5.7, 6.2], []),
+        ):
+            with self.subTest(beats=seconds):
+                summary, count = bpm.summarize_beats(seconds, frames, silent_cores=core)
+                self.assertEqual((summary, count), (120., len(seconds)))
+                output = bpm.encode_result(frames, "a" * 64, summary, seconds, seconds[:1], core)
+                _, *events = map(json.loads, output.splitlines())
+                self.assertEqual([event["frame"] for event in events],
+                                 bpm.source_beat_frames(seconds, frames))
+                self.assertEqual([i for i, event in enumerate(events) if event["unmeasured_before"]], withheld)
+
     def test_neighbouring_silence_cores_bound_audible_flank_clocks(self):
         import numpy as np
 

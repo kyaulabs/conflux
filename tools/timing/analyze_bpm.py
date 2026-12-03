@@ -724,8 +724,9 @@ def unmeasured_intervals(beat_frames, silent_cores):
         right = beat_frames[last:right_end]
         if len(left) < 3 or len(right) < 3:
             # One longer flank can establish the clock when all available
-            # audible intervals agree within one model tick.
-            if not left or not right:
+            # audible intervals agree within one model tick. With an empty
+            # flank, require a detection inside the confirmed silent core.
+            if (not left or not right) and (first == last or max(len(left), len(right)) < 3):
                 continue
             periods = [b - a for side in (left, right) for a, b in zip(side, side[1:])]
             if not periods:
@@ -753,7 +754,7 @@ def unmeasured_intervals(beat_frames, silent_cores):
             if not all(7200 <= period <= 144000 for period in periods) or end - begin < 2 * max(periods):
                 continue
         # An interval ending exactly at IN does not overlap the silent core.
-        for index in range(bisect_right(beat_frames, begin, first),
+        for index in range(max(1, bisect_right(beat_frames, begin, first)),
                            min(last + 1, len(beat_frames))):
             unmeasured[index] = True
     return unmeasured
