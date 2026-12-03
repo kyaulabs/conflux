@@ -1004,6 +1004,32 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(backend.calls, before + 2)
         self.assertNotEqual(from_new_source["source_id"], replay[0]["source_id"])
 
+    def test_midtrack_seek_after_eof_replay_reuses_preceding_overlap(self):
+        raw = self.root / "midtrack-after-replay.f32"
+        fixture(self.root / "midtrack-after-replay.wav", 16 * HOP).astype("<f4").tofile(raw)
+        worker, backend = self.worker(max_ready=1)
+        continuous = self.collect(worker, worker.load_f32(raw))
+
+        # Master Tempo can replay the retained opening locally and ask the
+        # worker for the suffix. Reproduce that history before the next seek.
+        for _ in range(2):
+            self.collect(worker, worker.seek(236082))
+        calls = backend.calls
+
+        target = 1355928
+        window, offset = divmod(target, HOP)
+        self.assertLess(offset, OVERLAP)
+        replay = worker.seek(target)
+        first = self.event(worker, "chunk", replay)
+        second = self.event(worker, "chunk", replay)
+
+        self.assertEqual(first["request_id"], calls + 1)
+        self.assertEqual(second["request_id"], calls + 2)
+        self.assertEqual(first["frame_start"], target)
+        self.assertEqual(second["frame_start"], (window + 1) * HOP)
+        np.testing.assert_array_equal(first["samples"], continuous[window]["samples"][:, offset:])
+        np.testing.assert_array_equal(second["samples"], continuous[window + 1]["samples"])
+
     def test_cold_preroll_is_reused_on_repeat_with_full_window_cache(self):
         target = 3
         raw = self.root / "new-preroll.f32"
