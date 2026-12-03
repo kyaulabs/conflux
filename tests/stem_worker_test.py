@@ -1229,6 +1229,48 @@ class WorkerTest(unittest.TestCase):
                 finally:
                     worker.close(timeout=0.05)
 
+    def test_cold_seek_reuses_completed_successor_with_full_cache(self):
+        capacity = _SEEK_CACHE_WINDOWS
+        target = capacity + 2
+        successor = target + 1
+        raw = self.root / "cold-seek-successor.f32"
+        fixture(self.root / "cold-seek-successor.wav", (successor + 1) * HOP).astype("<f4").tofile(raw)
+        reference, _ = self.worker()
+        continuous = self.collect(reference, reference.load_f32(raw))
+
+        worker, backend = self.worker(FakeRuntime(blocked=True), max_ready=1)
+        initial = worker.load_f32(raw, start_frame=HOP + OVERLAP)
+        for call in range(1, capacity + 1):
+            self.assertTrue(backend.wait_call(call))
+            backend.release()
+            self.event(worker, "chunk", initial)
+        self.assertTrue(backend.wait_call(capacity + 1))
+        with worker._condition:
+            self.assertEqual(set(worker._weighted_windows),
+                             {index * HOP for index in range(1, capacity + 1)})
+
+        forward = worker.seek(successor * HOP + OVERLAP)
+        backend.release()
+        pending = self.event(worker, "started", forward)
+        self.assertEqual(pending["window_start_frame"], successor * HOP)
+
+        offset = OVERLAP - 137
+        recovery = worker.seek(target * HOP + offset)
+        # Leave a permit for the regression's duplicate so the request
+        # identity can be compared after playback completes.
+        backend.release(4)
+        first, following = self.collect(worker, recovery)
+
+        self.assertEqual(first["frame_start"], target * HOP + offset)
+        self.assertEqual(following["frame_start"], successor * HOP)
+        self.assertEqual(following["request_id"], pending["request_id"])
+        self.assertTrue(following.get("inference_reused"))
+        self.assertEqual(backend.calls, capacity + 4)
+        np.testing.assert_array_equal(first["samples"], continuous[target]["samples"][:, offset:])
+        np.testing.assert_array_equal(following["samples"], continuous[successor]["samples"])
+        with worker._condition:
+            self.assertLessEqual(len(worker._weighted_windows), capacity)
+
     def test_seek_retains_active_target_while_filling_missing_preroll(self):
         raw = self.root / "seek-active-target-uncached-preroll.f32"
         self.audio.astype("<f4").tofile(raw)
