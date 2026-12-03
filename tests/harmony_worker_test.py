@@ -89,6 +89,26 @@ class HarmonyWorkerTest(unittest.TestCase):
                 self.assertEqual(result["confidence"], "Unknown")
                 self.assertEqual(len(result["candidates"]), 2)
 
+    def test_rich_two_note_intervals_do_not_supply_a_musical_key(self):
+        for root, interval, seconds in ((29, 2, 1.15), (52, 3, 4.0), (64, 4, 4.0)):
+            with self.subTest(root=root, interval=interval, seconds=seconds):
+                time = np.arange(round(seconds * h.RATE)) / h.RATE
+                stereo = np.zeros((len(time), 2))
+                envelope = np.minimum(1., np.minimum(time, seconds - time) * 140)
+                for index, (offset, gain, channels) in enumerate((
+                        (0, 1., (1., .62)), (interval, .83, (.68, -.96)), (12, .48, (.8, .7)))):
+                    root_hz = 440 * 2 ** ((root + offset - 69) / 12)
+                    signal = sum(np.sin(2 * np.pi * root_hz * order * time + .13 * order * index)
+                                 / order ** .64 for order in range(1, 13))
+                    stereo += (.05 * signal * gain * envelope)[:, None] * channels
+                _, rows, _ = records(stereo.astype("<f4"))
+                result, = rows
+                self.assertEqual((result["status"], result["reason"]),
+                                 ("Ambiguous", "two-pitch-evidence"))
+                self.assertEqual(result["confidence"], "Unknown")
+                self.assertEqual(len(result["candidates"]), 2)
+                self.assertEqual((result["first_frame"], result["end_frame"]), (0, len(time)))
+
     def test_sustained_note_overtones_do_not_supply_a_musical_key(self):
         time = np.arange(h.WINDOW) / h.RATE
         for midi, harmonics, exponent in ((60, range(1, 17), .5), (48, range(2, 9), 1.)):

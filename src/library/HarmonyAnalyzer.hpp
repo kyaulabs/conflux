@@ -11,7 +11,7 @@
 #include <vector>
 
 namespace conflux::library {
-inline constexpr char harmonyAnalysisRecipe[] = "local-chroma-krumhansl-v3";
+inline constexpr char harmonyAnalysisRecipe[] = "local-chroma-krumhansl-v4";
 inline constexpr std::uint64_t harmonyWindowFrames = 192000;
 struct HarmonyEngine {
     QString pythonExecutable, workerPath;

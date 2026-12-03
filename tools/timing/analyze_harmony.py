@@ -20,7 +20,7 @@ import sys
 RATE, CHANNELS, MAX_FRAMES = 48000, 2, 33554432
 WINDOW, FFT, HOP = 192000, 32768, 16384
 MAX_OUTPUT = 128*1024
-RECIPE = "local-chroma-krumhansl-v3"
+RECIPE = "local-chroma-krumhansl-v4"
 # C-relative semitone order. These are raw profile weights, not probabilities.
 MAJOR = (6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88)
 MINOR = (6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17)
@@ -155,28 +155,37 @@ def detuned_unison(center, weight):
     return bool(weight[supported].sum() >= .98 * weight.sum())
 
 
-def root_and_fifth(center, weight):
-    """Detect when octaves and overtones can explain a power chord."""
+def harmonic_dyad(center, weight):
+    """Recognize two sustained notes when their overtones explain the spectrum."""
     import numpy as np
 
     total = weight.sum()
     prominent = weight >= .0075 * total
     if prominent.sum() < 3:
-        return False
+        return None
     first = center[prominent][0]
-    interval = (12 * np.log2(center / first)) % 12
-    fifths = center[prominent & ((np.abs(interval - 7) <= .26) | (np.abs(interval - 5) <= .26))]
+    intervals = (12 * np.log2(center / first)) % 12
 
     def series(frequency):
         expected = np.maximum(1, np.rint(center / frequency)) * frequency
         return np.abs(center - expected) <= np.maximum(.35, expected * .00175)
 
     root = series(first)
-    for fifth in fifths:
-        covered = root | series(fifth)
-        if covered[prominent].all() and weight[covered].sum() >= .98 * total:
-            return True
-    return False
+    possible_dyad = None
+    for index in np.flatnonzero(prominent & ~root):
+        pitch = intervals[index]
+        if min(pitch, 12 - pitch) <= .26:
+            continue
+        other = series(center[index])
+        covered = root | other
+        if not covered[prominent].all() or weight[covered].sum() < .98 * total:
+            continue
+        if abs(pitch - 7) <= .26 or abs(pitch - 5) <= .26:
+            return "root-and-fifth-evidence"
+        if (np.count_nonzero(root & ~other & prominent) >= 2
+                and np.count_nonzero(other & ~root & prominent) >= 2):
+            possible_dyad = "two-pitch-evidence"
+    return possible_dyad
 
 
 def window_result(raw,first,end):
@@ -248,8 +257,8 @@ def window_result(raw,first,end):
             centers, weights = harmonic_peaks(samples)
             if detuned_unison(centers, weights):
                 result.update(status='Ambiguous', reason='single-pitch-evidence')
-            elif root_and_fifth(centers, weights):
-                result.update(status='Ambiguous', reason='root-and-fifth-evidence')
+            elif reason := harmonic_dyad(centers, weights):
+                result.update(status='Ambiguous', reason=reason)
             else:
                 result.update(status='Estimated', reason='profile-match')
     else:result.update(status='Ambiguous',reason='competing-keys')
