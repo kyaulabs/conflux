@@ -739,6 +739,14 @@ PreparedStemTrack PreparedTrackStore::prepareStemBank(const QString& sourcePath,
     const auto sourceId = scan(source.get(), std::uint64_t(sourceBefore.st_size), stop).sha256;
     if (!unchanged(sourceBefore, statusOf(source.get()))) throw std::runtime_error("Audio source changed during hashing");
     requireExpectedSource(sourceId, expectedSource);
+    const auto verifyCapturedSource = [&] {
+        // Direct exports deliberately finish the pinned snapshot. Catalog
+        // loads additionally require the selected path to keep that identity.
+        if (expectedSource.isEmpty())
+            verifySource(source.get(), sourceBefore, sourceId, stop);
+        else
+            verifySource(sourcePath, source.get(), sourceBefore, sourceId, stop);
+    };
     const auto presentation = readTrackPresentation(source.get(), sourcePath, stop);
     const auto files = pinEngine(engine, stop);
     const auto describe = describeEngine(engine, files, stop);
@@ -766,7 +774,7 @@ PreparedStemTrack PreparedTrackStore::prepareStemBank(const QString& sourcePath,
         try {
             auto prepared = readStemEntry(entry.get(), sourceId, key, pipeline, engine, files, describe, limits_, stop);
             prepared.presentation = presentation;
-            verifySource(sourcePath, source.get(), sourceBefore, sourceId, stop);
+            verifyCapturedSource();
             verifyEngine(files, stop);
             return prepared;
         } catch (const std::invalid_argument&) {
@@ -887,7 +895,7 @@ PreparedStemTrack PreparedTrackStore::prepareStemBank(const QString& sourcePath,
         if (metadata.get() < 0) ioError("Cannot create prepared stem manifest");
         writeAll(metadata.get(), manifest.constData(), std::size_t(manifest.size()), stop);
         if (fsync(metadata.get()) != 0) ioError("Cannot synchronize prepared stem manifest");
-        verifySource(sourcePath, source.get(), sourceBefore, sourceId, stop);
+        verifyCapturedSource();
         verifyEngine(files, stop);
         checkStop(stop);
         rawJobContents(raw.get(), true, true);

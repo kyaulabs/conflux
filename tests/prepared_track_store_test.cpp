@@ -323,6 +323,8 @@ private slots:
             samples[0] = .125F;
             wave(other, samples, 44100);
             QVERIFY(readBytes(original) != readBytes(other));
+            const auto sourceId = QString::fromLatin1(
+                QCryptographicHash::hash(readBytes(original), QCryptographicHash::Sha256).toHex());
             QCOMPARE(symlink(QFile::encodeName(original).constData(), QFile::encodeName(alias).constData()), 0);
             QCOMPARE(symlink(QFile::encodeName(other).constData(), QFile::encodeName(nextAlias).constData()), 0);
             QVERIFY(QDir().mkpath(root));
@@ -342,7 +344,7 @@ private slots:
                 return rejects<std::runtime_error>([&] {
                     if (mode.startsWith("pcm")) (void)store.prepare(alias);
                     else if (mode == "bank-lookup") (void)store.findPreparedStemBank(alias, engine);
-                    else (void)store.prepareStemBank(alias, engine);
+                    else (void)store.prepareStemBank(alias, engine, {}, sourceId);
                 }, "source path changed");
             });
             const auto observedOpenSource = read.wait();
