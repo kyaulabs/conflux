@@ -80,6 +80,16 @@ class AudioTransform:
             density[start:start + FFT] += window_power
         self.weights = density[CROP]
 
+        # The native worker runs requests serially. Reuse the input workspace
+        # after the previous inference and output write have completed.
+        self.time_input = np.empty((1, 2, FRAMES), dtype=np.float32)
+        self.reflected = np.empty((2, PADDED), dtype=np.float32)
+        self.input_windows = np.lib.stride_tricks.sliding_window_view(
+            self.reflected, FFT, axis=-1)[:, ::HOP, :]
+        self.windowed = np.empty(self.input_windows.shape, dtype=np.float32)
+        self.spectrum = np.empty((2, LANES, BINS + 1), dtype=np.complex64)
+        self.frequency_input = np.empty((1, 4, BINS, LANES), dtype=np.float32)
+
     def stats(self, values):
         np = self.np
         return np.float32(values.mean(dtype=np.float64)), np.float32(values.std(ddof=1, dtype=np.float64))
@@ -88,19 +98,26 @@ class AudioTransform:
         np = self.np
         if source.shape != (FRAMES, 2) or source.dtype != np.float32 or not np.isfinite(source).all():
             raise ValueError("expected one finite interleaved 7.8-second F32 stereo window")
-        planar = np.ascontiguousarray(source.T)
-        reflected = np.pad(planar, ((0, 0), (PAD, PADDED - PAD - FRAMES)), mode="reflect")
-        windows = np.lib.stride_tricks.sliding_window_view(reflected, FFT, axis=-1)[:, ::HOP, :]
-        spectrum = np.fft.rfft(windows * self.window, axis=-1, norm="ortho")[..., :BINS].transpose(0, 2, 1)
-        freq = np.stack((spectrum.real, spectrum.imag), axis=1).reshape(1, 4, BINS, LANES)
-        xt = planar[None]
-        freq_mean, freq_std = self.stats(freq)
-        time_mean, time_std = self.stats(xt)
-        return (
-            {"x": np.ascontiguousarray((freq - freq_mean) / (freq_std + self.epsilon)),
-             "xt": (xt - time_mean) / (time_std + self.epsilon)},
-            (freq_mean, freq_std, time_mean, time_std),
-        )
+        planar = self.time_input[0]
+        np.copyto(planar, source.T)
+        end = PAD + FRAMES
+        right_pad = PADDED - end
+        self.reflected[:, :PAD] = planar[:, PAD:0:-1]
+        self.reflected[:, PAD:end] = planar
+        self.reflected[:, end:] = planar[:, -2 : -right_pad - 2 : -1]
+        np.multiply(self.input_windows, self.window, out=self.windowed)
+        np.fft.rfft(self.windowed, axis=-1, norm="ortho", out=self.spectrum)
+        bins = self.spectrum[..., :BINS].transpose(0, 2, 1)
+        channels = self.frequency_input.reshape(2, 2, BINS, LANES)
+        np.copyto(channels[:, 0], bins.real)
+        np.copyto(channels[:, 1], bins.imag)
+        freq_mean, freq_std = self.stats(self.frequency_input)
+        time_mean, time_std = self.stats(self.time_input)
+        np.subtract(self.frequency_input, freq_mean, out=self.frequency_input)
+        np.divide(self.frequency_input, freq_std + self.epsilon, out=self.frequency_input)
+        np.subtract(self.time_input, time_mean, out=self.time_input)
+        np.divide(self.time_input, time_std + self.epsilon, out=self.time_input)
+        return {"x": self.frequency_input, "xt": self.time_input}, (freq_mean, freq_std, time_mean, time_std)
 
     def graph_output(self, freq, time, norm):
         np = self.np
@@ -200,7 +217,8 @@ def infer(transform, compiled, outputs, request):
     clip = np.frombuffer(raw, dtype="<f4").reshape(FRAMES, 2)
     inputs, norm = transform.graph_inputs(clip)
     prepared = monotonic()
-    result = compiled(inputs)
+    # Consume these views before the next request can overwrite them.
+    result = compiled(inputs, share_outputs=True)
     computed = monotonic()
     output = transform.graph_output(result[outputs[FREQ_SHAPE]], result[outputs[TIME_SHAPE]], norm)
     restored = monotonic()

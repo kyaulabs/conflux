@@ -3,6 +3,7 @@
 """Exercise the optional runtime's model and request contracts without its dependencies."""
 
 from hashlib import sha256
+from inspect import signature
 from io import BytesIO
 import json
 from pathlib import Path
@@ -79,6 +80,34 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(expected, revision("ov1", "np1"))
         self.assertNotEqual(expected, revision("ov2", "np1"))
         self.assertNotEqual(expected, revision("ov1", "np2"))
+
+
+class TransformTest(unittest.TestCase):
+    def test_input_buffers_clear_between_requests(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("NumPy is not installed")
+        if "out" not in signature(np.fft.rfft).parameters:
+            self.skipTest("OpenVINO audio transforms require NumPy's FFT output buffers")
+
+        transform = MODULE["AudioTransform"](np)
+        signal = np.zeros((MODULE["FRAMES"], 2), dtype=np.float32)
+        signal[0, 0] = 0.5
+        signal[-1, 1] = -0.75
+        inputs, normalization = transform.graph_inputs(signal)
+        original = {role: samples.copy() for role, samples in inputs.items()}
+        original_normalization = tuple(normalization)
+
+        silence, silent_normalization = transform.graph_inputs(np.zeros_like(signal))
+        for samples in silence.values():
+            self.assertFalse(np.any(samples))
+        self.assertTrue(all(value == 0 for value in silent_normalization))
+
+        repeated, normalization = transform.graph_inputs(signal)
+        for role, samples in repeated.items():
+            np.testing.assert_array_equal(samples, original[role])
+        self.assertEqual(tuple(normalization), original_normalization)
 
 
 if __name__ == "__main__":
