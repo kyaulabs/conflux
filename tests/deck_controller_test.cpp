@@ -1420,6 +1420,80 @@ private slots:
         QVERIFY(!bpm(reopened, 0)["manual"].toBool());
     }
 
+    void manualBpmPersistsAcrossStemFrameRounding()
+    {
+        QTemporaryDir directory, runtime;
+        QVERIFY(directory.isValid() && runtime.isValid());
+        RestoreEnvironment restore;
+        isolateLiveController(directory.path(), runtime.path());
+        const auto source = directory.filePath("stem-bpm-reference.wav");
+        const auto url = QUrl::fromLocalFile(source);
+        constexpr quint32 frames = 114561;
+        QVERIFY(writeWave(source, 2, 48000, frames));
+        const auto engineRoot = directory.filePath("engine");
+        QVERIFY(QDir().mkpath(engineRoot));
+        conflux::DeckController::PreparationOptions options;
+        options.stemEngine = conflux::test::makeStemEngineFixture(engineRoot);
+
+        QString identity;
+        const auto bpm = [](const conflux::DeckController& controller, int deck) {
+            return controller.decks()[deck].toMap()["bpm"].toMap();
+        };
+        {
+            conflux::DeckController controller(options);
+            QTRY_VERIFY_WITH_TIMEOUT(controller.libraryReady(), 5000);
+            controller.importTrack(url);
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
+            QCOMPARE(controller.libraryTracks().size(), qsizetype(1));
+            identity = controller.libraryTracks().front().toMap()["id"].toString();
+            controller.loadLibraryTrack(0, identity);
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
+            QVERIFY(controller.decks()[0].toMap()["loaded"].toBool());
+            QCOMPARE(controller.audioState().sourceFrames[0], std::uint64_t(frames));
+            controller.setBpmOverride(0, 128.4);
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
+            QCOMPARE(bpm(controller, 0)["reference"].toDouble(), 128.4);
+        }
+        {
+            conflux::DeckController controller(options);
+            QTRY_VERIFY_WITH_TIMEOUT(controller.libraryReady(), 5000);
+            controller.loadStemDeck(1, url);
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 10000);
+            QVERIFY2(controller.decks()[1].toMap()["stemBank"].toBool(), qPrintable(controller.error()));
+            QVERIFY(controller.audioState().sourceFrames[1] > 0);
+            QVERIFY(controller.audioState().sourceFrames[1] != frames);
+            QCOMPARE(bpm(controller, 1)["reference"].toDouble(), 128.4);
+            QVERIFY(bpm(controller, 1)["manual"].toBool());
+            QVERIFY(controller.decks()[1].toMap()["savedCue"].toMap()["saveReason"].toString().contains("source length"));
+
+            controller.loadLibraryTrack(0, identity);
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
+            QVERIFY(controller.decks()[0].toMap()["loaded"].toBool());
+            const auto commands = controller.submittedCommands();
+            controller.setBpmOverride(1, 132.25);
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
+            QVERIFY2(controller.libraryError().isEmpty(), qPrintable(controller.libraryError()));
+            QCOMPARE(bpm(controller, 0)["reference"].toDouble(), 132.25);
+            QCOMPARE(bpm(controller, 1)["reference"].toDouble(), 132.25);
+            QCOMPARE(controller.submittedCommands(), commands);
+        }
+        {
+            conflux::DeckController reopened(options);
+            QTRY_VERIFY_WITH_TIMEOUT(reopened.libraryReady(), 5000);
+            reopened.loadStemDeck(0, url);
+            QTRY_VERIFY_WITH_TIMEOUT(!reopened.busy(), 10000);
+            QVERIFY2(reopened.decks()[0].toMap()["stemBank"].toBool(), qPrintable(reopened.error()));
+            QCOMPARE(bpm(reopened, 0)["reference"].toDouble(), 132.25);
+            reopened.clearBpmOverride(0);
+            QTRY_VERIFY_WITH_TIMEOUT(!reopened.busy(), 5000);
+            QVERIFY2(reopened.libraryError().isEmpty(), qPrintable(reopened.libraryError()));
+            QVERIFY(!bpm(reopened, 0)["manual"].toBool());
+            reopened.loadLibraryTrack(1, identity);
+            QTRY_VERIFY_WITH_TIMEOUT(!reopened.busy(), 5000);
+            QVERIFY(!bpm(reopened, 1)["manual"].toBool());
+        }
+    }
+
     void libraryRefreshUpdatesSavedBpmOnBothLoadedDecks()
     {
         QTemporaryDir directory, runtime;
