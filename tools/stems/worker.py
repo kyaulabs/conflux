@@ -37,8 +37,9 @@ OVERLAP = WINDOW - HOP
 STEMS = ("drums", "bass", "other", "vocals")
 # A 30-second rewind at EOF can span six hops plus the preceding overlap.
 _SEEK_CACHE_WINDOWS = 7
-# Keep only the overlap of three extra preceding windows for rewind preroll.
-_SEEK_CACHE_OVERLAPS = 3
+# Keep weighted overlap tails for five evicted windows so a deeper rewind
+# can reuse its preroll without keeping additional full model results.
+_SEEK_CACHE_OVERLAPS = 5
 _WEIGHT = np.concatenate((np.arange(1, WINDOW // 2 + 1, dtype=np.float32),
                           np.arange(WINDOW - WINDOW // 2, 0, -1, dtype=np.float32)))
 _WEIGHT /= _WEIGHT.max()
