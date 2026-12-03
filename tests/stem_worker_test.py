@@ -1006,7 +1006,10 @@ class WorkerTest(unittest.TestCase):
 
     def test_midtrack_seek_after_eof_replay_reuses_preceding_overlap(self):
         raw = self.root / "midtrack-after-replay.f32"
-        fixture(self.root / "midtrack-after-replay.wav", 16 * HOP).astype("<f4").tofile(raw)
+        # Keep the target outside the full-window suffix so this exercises
+        # an evicted target whose preceding overlap is still retained.
+        frames = (_SEEK_CACHE_WINDOWS + 9) * HOP
+        fixture(self.root / "midtrack-after-replay.wav", frames).astype("<f4").tofile(raw)
         worker, backend = self.worker(max_ready=1)
         continuous = self.collect(worker, worker.load_f32(raw))
 
