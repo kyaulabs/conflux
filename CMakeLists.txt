@@ -264,6 +264,8 @@ if(BUILD_TESTING)
     add_test(NAME stem-export COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/stem_export_test.py)
     add_test(NAME stem-export-cli COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/stem_export_cli_test.py)
     add_test(NAME stem-service COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/stem_service_test.py)
+    add_test(NAME stem-openvino-runtime COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/openvino_runtime_test.py)
     set_tests_properties(stem-service PROPERTIES
         ENVIRONMENT "PYTHONPYCACHEPREFIX=${CMAKE_BINARY_DIR}/pycache" TIMEOUT 90)
     set_tests_properties(stem-worker stem-export stem-export-cli PROPERTIES
@@ -415,6 +417,9 @@ if(CONFLUX_BUILD_UI)
     install(FILES tools/timing/analyze_bpm.py tools/timing/analyze_harmony.py DESTINATION ${CMAKE_INSTALL_DATADIR}/conflux)
     install(FILES tools/stems/export.py tools/stems/service.py tools/stems/worker.py
         DESTINATION ${CMAKE_INSTALL_DATADIR}/conflux/tools/stems)
+    install(PROGRAMS tools/stems/openvino_runtime.py
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/conflux/tools/stems
+        RENAME conflux-stem-runtime-openvino)
     install(FILES packaging/com.kyaulabs.conflux.desktop
         DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
     install(FILES brand/assets/app-icons/conflux-app-dark.svg
