@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from time import monotonic
+from time import monotonic, process_time_ns
 
 
 # Intel's HTDemucs v4 IR and its unmodified weights are supplied locally.
@@ -215,6 +215,8 @@ def infer(transform, compiled, outputs, request):
     if len(raw) != expected:
         raise ValueError("native stem request has the wrong input extent")
     clip = np.frombuffer(raw, dtype="<f4").reshape(FRAMES, 2)
+    inference_cpu_started = process_time_ns()
+    inference_started = monotonic()
     inputs, norm = transform.graph_inputs(clip)
     prepared = monotonic()
     # Consume these views before the next request can overwrite them.
@@ -222,10 +224,12 @@ def infer(transform, compiled, outputs, request):
     computed = monotonic()
     output = transform.graph_output(result[outputs[FREQ_SHAPE]], result[outputs[TIME_SHAPE]], norm)
     restored = monotonic()
+    inference_cpu_ms = (process_time_ns() - inference_cpu_started) / 1_000_000
     with Path(request["output"]).open("xb") as stream:
         output.astype("<f4", copy=False).tofile(stream)
     send(event="result", id=request["id"], frames=FRAMES, stems=len(SOURCES),
-         elapsed_ms=1000 * (monotonic() - started), frontend_ms=1000 * (prepared - started),
+         elapsed_ms=1000 * (monotonic() - started), inference_wall_ms=1000 * (restored - inference_started),
+         inference_cpu_ms=inference_cpu_ms, frontend_ms=1000 * (prepared - started),
          graph_ms=1000 * (computed - prepared), postprocess_ms=1000 * (restored - computed))
 
 
