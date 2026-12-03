@@ -1001,15 +1001,10 @@ class StemWorker:
                 else:
                     first = _first_contributing_window(latest.start) * HOP
                     target = latest.start // HOP * HOP
-                    if start == target + HOP:
-                        # A clipped first hop can be too short to resume playback.
-                        # Keep its completed successor if the first hop is ready.
-                        if any(not self._has_cached_contributor_locked(frame, source, frame < target)
-                               for frame in range(first, target + HOP, HOP)):
-                            return
-                    elif not first <= start <= target:
+                    # A clipped cold hop may still need its completed successor
+                    # to fill the playback reserve. Pin the first-hop contributors.
+                    if not first <= start <= target + HOP:
                         return
-                    # The successor cannot evict any first-hop contributor.
                     evict = next(window for window in self._weighted_windows if not first <= window <= target)
                 self._evict_window_locked(evict)
             self._remember_window_locked(start, source, pending.event["request_id"], weighted)
