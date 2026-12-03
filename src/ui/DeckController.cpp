@@ -2616,7 +2616,9 @@ const library::LibraryTrack* DeckController::cataloguedDeck(std::size_t deck) co
 {
     if (!clips_[deck]) return nullptr;
     const auto found = std::ranges::find_if(libraryEntries_, [&](const auto& track) {
-        return track.sourceSha256 == sourceIds_[deck] && track.frames == clips_[deck]->frames();
+        // BPM belongs to the original source. Resampling a stem bank can
+        // round its endpoint differently without changing the song tempo.
+        return track.sourceSha256 == sourceIds_[deck];
     });
     return found == libraryEntries_.end() ? nullptr : &*found;
 }
