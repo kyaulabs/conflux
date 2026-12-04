@@ -2056,8 +2056,7 @@ void DeckController::installed()
             state_.meters.deck[deck] = {};
         }
         if (installingPreparation) preparationStatus_ = "Failed";
-        recordingStopRequested_ = true;
-        pollRecording();
+        requestRecordingStop(result->error);
         fail(result->error);
         return;
     }
@@ -2075,17 +2074,17 @@ void DeckController::installed()
         if (!session_->start(error, routingConfig_)) {
             if (installingPreparation) preparationStatus_ = "Failed";
             stopSession();
-            recordingStopRequested_ = true;
-            pollRecording();
-            fail(QString::fromStdString(error));
+            const auto detail = QString::fromStdString(error);
+            requestRecordingStop(detail);
+            fail(detail);
             return;
         }
     } catch (const std::exception& error) {
         if (installingPreparation) preparationStatus_ = "Failed";
         stopSession();
-        recordingStopRequested_ = true;
-        pollRecording();
-        fail(QString::fromUtf8(error.what()));
+        const auto detail = QString::fromUtf8(error.what());
+        requestRecordingStop(detail);
+        fail(detail);
         return;
     }
     if (installingPreparation && !busy_) preparationCompletedStages_ = preparationTotalStages_;
@@ -2133,8 +2132,7 @@ void DeckController::poll()
         for (const auto& clip : clips_)
             if (clip && clip->live()) detail = withLiveStemFailure(std::move(detail), clip->observations);
         stopSession();
-        recordingStopRequested_ = true;
-        pollRecording();
+        requestRecordingStop(detail);
         fail(detail);
         return;
     }
@@ -2860,6 +2858,7 @@ void DeckController::startRecording(const QUrl& url)
     }
     recordingPath_ = path;
     recordingError_.clear();
+    recordingInterruption_.clear();
     recordingStatus_ = "Starting";
     recordingStopRequested_ = false;
     recordingStartPending_ = true;
@@ -2895,12 +2894,18 @@ void DeckController::recordingStarted()
 
 void DeckController::stopRecording()
 {
-    if (closing_) return;
-    if (!recorder_ && !recordingStartPending_) return;
+    if (!closing_ && requestRecordingStop()) notifyStateChanged();
+}
+
+bool DeckController::requestRecordingStop(const QString& outputError)
+{
+    if (!recorder_ && !recordingStartPending_) return false;
+    if (!recordingStopRequested_ && !outputError.isEmpty())
+        recordingInterruption_ = QStringLiteral("Recording interrupted by audio output failure. ") + outputError;
     recordingStopRequested_ = true;
     recordingStatus_ = "Stopping";
     pollRecording();
-    notifyStateChanged();
+    return true;
 }
 
 void DeckController::pollRecording()
@@ -2932,11 +2937,15 @@ void DeckController::finalizeRecording()
     if (!writer) return;
     recordingStatus_ = "Finalizing";
     recordingFinalizationPending_ = true;
-    recordingFinalizer_.setFuture(QtConcurrent::run([writer = std::move(writer)]() -> RecordingCompletion {
-        writer->stop();
-        return {QString::fromStdString(writer->error()), writer->acceptedFrames(), writer->writtenFrames(),
-                writer->overflowCount(), writer->overflowFrames()};
-    }));
+    recordingFinalizer_.setFuture(QtConcurrent::run(
+        [writer = std::move(writer), interruption = std::move(recordingInterruption_)]() -> RecordingCompletion {
+            writer->stop();
+            auto error = QString::fromStdString(writer->error());
+            if (!interruption.isEmpty())
+                error = error.isEmpty() ? interruption : interruption + QChar(0x0a) + error;
+            return {error, writer->acceptedFrames(), writer->writtenFrames(),
+                    writer->overflowCount(), writer->overflowFrames()};
+        }));
 }
 
 void DeckController::recordingFinished()

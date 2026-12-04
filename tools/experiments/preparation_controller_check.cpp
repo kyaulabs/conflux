@@ -3449,11 +3449,11 @@ int main(int argc, char** argv)
         checks.append(message);
     };
     try {
-        bool functionalOnly = false, liveFailureOnly = false;
+        bool functionalOnly = false, liveFailureOnly = false, recordingOutputLossOnly = false;
         QString uiControlsBinary, uiControlsSha;
         bool uiControlsRequested = false, normalRedraw = false;
         std::optional<liveFailure::ContinuationCase> continuationCase;
-        const auto usage = "Usage: preparation-controller-check PRIVATE_RUNTIME EMPTY_RECORDING_DIR [--functional-only] [--live-failure-only | --continuation-case {takeover,miss,cancel,stop,foreground,resident-hold,resident-takeover,resident-cancel,resident-tempo-takeover} | --ui-controls-soak ABSOLUTE_BINARY SHA256]";
+        const auto usage = "Usage: preparation-controller-check PRIVATE_RUNTIME EMPTY_RECORDING_DIR [--functional-only] [--recording-output-loss-only | --live-failure-only | --continuation-case {takeover,miss,cancel,stop,foreground,resident-hold,resident-takeover,resident-cancel,resident-tempo-takeover} | --ui-controls-soak ABSOLUTE_BINARY SHA256]";
         if (argc < 3) throw std::runtime_error(usage);
         for (int argument = 3; argument < argc; ++argument) {
             const std::string_view option(argv[argument]);
@@ -3465,6 +3465,7 @@ int main(int argc, char** argv)
                 uiControlsBinary = QString::fromLocal8Bit(argv[++argument]);
                 uiControlsSha = QString::fromLocal8Bit(argv[++argument]);
             }
+            else if (option == "--recording-output-loss-only") recordingOutputLossOnly = true;
             else if (option == "--live-failure-only") liveFailureOnly = true;
             else if (option == "--continuation-case") {
                 if (continuationCase || ++argument == argc) throw std::runtime_error(usage);
@@ -3481,7 +3482,9 @@ int main(int argc, char** argv)
                 else throw std::runtime_error(usage);
             } else throw std::runtime_error(usage);
         }
-        if (liveFailureOnly && continuationCase) throw std::runtime_error(usage);
+        if ((liveFailureOnly && continuationCase) ||
+            (recordingOutputLossOnly && (liveFailureOnly || continuationCase || uiControlsRequested)))
+            throw std::runtime_error(usage);
         if (uiControlsRequested) {
             if (liveFailureOnly || continuationCase) throw std::runtime_error(usage);
             return uiControlsFixture(argc, argv, uiControlsBinary, uiControlsSha, functionalOnly, normalRedraw);
@@ -3561,6 +3564,57 @@ int main(int argc, char** argv)
         controller.setPlaying(0, true);
         wait([&] { return controller.audioState().playing[0] && controller.audioState().sourceFrame[0] >= 4096; },
              "A transport did not advance");
+        if (recordingOutputLossOnly) {
+            const auto awaitSamples = [&](const QString& path) {
+                controller.startRecording(QUrl::fromLocalFile(path));
+                wait([&] {
+                    const auto state = controller.recording();
+                    return state["status"].toString() == "Recording" && state["acceptedFrames"].toULongLong() >= 1024;
+                }, "Generated recording did not start");
+            };
+            const auto inspect = [&](const QString& path) {
+                wait([&] { return !controller.recording()["active"].toBool(); }, "Generated recording did not finalize");
+                const auto state = controller.recording();
+                const auto frames = state["writtenFrames"].toULongLong();
+                require(frames >= 1024 && state["acceptedFrames"].toULongLong() == frames &&
+                            state["overflowFrames"].toULongLong() == 0,
+                        "The WAV retains all accepted frames");
+                const auto wav = inspectStemRecording(path, frames, frames);
+                require(wav["maximum_prefix_or_tail_error"].toDouble() == 0.0,
+                        "The finalized WAV matches every accepted stereo sample");
+                return QJsonObject{{"recording", QJsonObject::fromVariantMap(state)}, {"wav", wav}};
+            };
+            const auto interrupted = QString::fromStdString((output / "generated-interrupted.wav").string());
+            awaitSamples(interrupted);
+            sink.disconnect();
+            wait([&] { return !controller.outputReady() && !controller.error().isEmpty(); },
+                 "Removing the private master did not report output loss");
+            observations["interrupted"] = inspect(interrupted);
+            const auto state = controller.recording();
+            require(state["status"].toString() == "Failed" &&
+                        state["error"].toString().contains("Recording interrupted by audio output failure"),
+                    "Output loss reports an interrupted take even though all accepted frames were saved");
+
+            controller.refreshAudioRouting();
+            wait([&] {
+                cuePorts = stereoSinkPorts(controller, routeCue);
+                return hasStereoPair(cuePorts);
+            }, "Replacement stereo output was not discovered");
+            controller.configureAudioRouting(cuePorts[0], cuePorts[1], {}, {});
+            wait([&] { return !controller.busy() && controller.outputReady() && controller.audioState().playing[0]; },
+                 "Deck A did not resume on the replacement output");
+            const auto normal = QString::fromStdString((output / "generated-recovered.wav").string());
+            awaitSamples(normal);
+            controller.stopRecording();
+            observations["recovered"] = inspect(normal);
+            require(controller.recording()["status"].toString() == "Complete" &&
+                        controller.recording()["error"].toString().isEmpty(),
+                    "A subsequent take on restored output reports a clean explicit stop");
+            controller.shutdown();
+            const QJsonObject result{{"passed", true}, {"checks", checks}, {"observations", observations}};
+            std::cout << QJsonDocument(result).toJson(QJsonDocument::Compact).constData() << '\n';
+            return 0;
+        }
         const auto initialSessions = controller.completedSessions();
         controller.configureAudioRouting(masterPorts[0], masterPorts[1], {}, {});
         require(!controller.busy() && controller.outputReady() && controller.audioState().playing[0] &&
