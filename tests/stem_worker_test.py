@@ -103,6 +103,31 @@ class RecordingRuntime(FakeRuntime):
         return super().infer(samples, request_id)
 
 
+class NativeRuntimeDiagnosticsTest(unittest.TestCase):
+    def test_keeps_ready_stderr_when_stdout_reaches_eof_first(self):
+        with (tempfile.TemporaryFile() as diagnostic,
+              tempfile.TemporaryFile() as stdout,
+              tempfile.TemporaryFile() as stderr):
+            stderr.write(b"previous diagnostic line\nreconstruction failed\n")
+            stderr.seek(0)
+            runtime = NativeRuntime.__new__(NativeRuntime)
+            runtime.process = SimpleNamespace(stdout=stdout, stderr=stderr)
+            runtime.timeout = 5
+            runtime.max_stderr_bytes = 22
+            runtime._stderr_tail = bytearray()
+            runtime.stderr = diagnostic
+            runtime.buffer = bytearray()
+            runtime.selector = Mock()
+            runtime.selector.select.return_value = [(SimpleNamespace(fileobj=stream), 1)
+                                                    for stream in (stdout, stderr)]
+
+            with self.assertRaisesRegex(RuntimeError, "reconstruction failed"):
+                runtime._receive_bounded()
+            diagnostic.seek(0)
+            self.assertEqual(diagnostic.read(), b"reconstruction failed\n")
+            runtime.selector.select.assert_called_once()
+
+
 class NativeRuntimeConstructionTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="conflux-native-init-test-")

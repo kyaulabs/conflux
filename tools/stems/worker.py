@@ -142,6 +142,7 @@ class NativeRuntime:
                 self._flush_diagnostics()
                 raise TimeoutError("native stem request timed out; child terminated")
             ready = self.selector.select(remaining)
+            output_closed = False
             # One fixed read per pipe/event: stderr cannot starve stdout or reset
             # the absolute request deadline, even when the child floods stderr.
             for key, _ in ready:
@@ -155,13 +156,17 @@ class NativeRuntime:
                     else:
                         self.selector.unregister(key.fileobj)
                 elif not data:
-                    self._flush_diagnostics()
-                    detail = self._stderr_tail[-4096:].decode(errors="replace")
-                    raise RuntimeError(f"native stem worker closed its output: {detail}")
+                    output_closed = True
                 else:
                     self.buffer.extend(data)
                     if len(self.buffer) > 65536:
                         raise RuntimeError("native stem protocol line exceeds limit")
+            if output_closed:
+                # The same readiness batch can contain the final child error.
+                # Read it before reporting EOF, regardless of event order.
+                self._flush_diagnostics()
+                detail = self._stderr_tail[-4096:].decode(errors="replace")
+                raise RuntimeError(f"native stem worker closed its output: {detail}")
         self._flush_diagnostics()
         line, _, remainder = self.buffer.partition(b"\n")
         self.buffer = bytearray(remainder)
