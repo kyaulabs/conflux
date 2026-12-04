@@ -2513,12 +2513,30 @@ void DeckController::setEqGainDb(int deck, int band, double db)
     submit(command);
 }
 
-void DeckController::setStemGain(int deck, int stem, double gain)
+void DeckController::stepEqGain(int deck, int band, double delta)
 {
+    if (deck < 0 || deck >= int(clips_.size()) || !clips_[deck] ||
+        band < 0 || band >= int(audio::RenderCore::eqBandCount) || !std::isfinite(delta) || std::abs(delta) > 1.) {
+        fail("Channel EQ requires a loaded deck and a knob step between minus one and one.");
+        return;
+    }
+    audio::RenderCore::Command command;
+    command.type = audio::RenderCore::Command::Type::EqGain;
+    command.deck = std::uint32_t(deck);
+    command.band = std::uint32_t(band);
+    command.gain = float(delta);
+    command.relativeGain = true;
+    submit(command);
+}
+
+void DeckController::setStemGain(int deck, int stem, double gain, bool relative)
+{
+    const double minimum = relative ? -1. : 0.;
     if (deck < 0 || deck >= int(clips_.size()) || !clips_[deck] || !clips_[deck]->stemBank() ||
         stem < 0 || stem >= int(audio::RenderCore::stemCount) ||
-        !std::isfinite(gain) || gain < 0 || gain > 1) {
-        fail("Stem gain must be between zero and one for a loaded stem bank.");
+        !std::isfinite(gain) || gain < minimum || gain > 1) {
+        fail(relative ? "Stem gain step must be between minus one and one for a loaded stem bank."
+                      : "Stem gain must be between zero and one for a loaded stem bank.");
         return;
     }
     audio::RenderCore::Command command;
@@ -2526,6 +2544,7 @@ void DeckController::setStemGain(int deck, int stem, double gain)
     command.deck = std::uint32_t(deck);
     command.stem = std::uint32_t(stem);
     command.gain = float(gain);
+    command.relativeGain = relative;
     submit(command);
 }
 

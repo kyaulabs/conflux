@@ -112,7 +112,8 @@ public:
     Q_INVOKABLE bool endScratch(int deck, const QString& token);
     Q_INVOKABLE void setDeckGain(int deck, double gain, bool relative = false);
     Q_INVOKABLE void setEqGainDb(int deck, int band, double db);
-    Q_INVOKABLE void setStemGain(int deck, int stem, double gain);
+    Q_INVOKABLE void stepEqGain(int deck, int band, double delta);
+    Q_INVOKABLE void setStemGain(int deck, int stem, double gain, bool relative = false);
     Q_INVOKABLE void setMasterGain(double gain, bool relative = false);
     Q_INVOKABLE void setCrossfader(double position);
     Q_INVOKABLE void stepCrossfader(double delta);

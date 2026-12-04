@@ -892,6 +892,17 @@ Item {
                 enabled: surface.canControl
                 Accessible.name: surface.deckName + " " + modelData.toLowerCase() + " stem gain"
                 Accessible.description: "Level from zero to one. Muted stems keep the shared track position."
+                Keys.onPressed: event => {
+                    if (event.key !== Qt.Key_Left && event.key !== Qt.Key_Right)
+                        return
+                    const increase = (event.key === Qt.Key_Right) !== mirrored
+                    surface.controller.setStemGain(surface.deckIndex, index, increase ? stepSize : -stepSize, true)
+                    event.accepted = true
+                }
+                Keys.onReleased: event => {
+                    if (event.key === Qt.Key_Left || event.key === Qt.Key_Right)
+                        event.accepted = true
+                }
                 property bool inputReady: false
                 property bool restoringAcknowledgement: false
                 property real acknowledgedValue: 1

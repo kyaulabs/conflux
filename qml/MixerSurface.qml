@@ -160,6 +160,7 @@ Rectangle {
                                     if (activeControl)
                                         root.controller.setEqGainDb(strip.audioDeck, eqBand, newValue <= .5 ? (newValue - .5) * 52 : (newValue - .5) * 12)
                                 }
+                                keyboardStep: delta => root.controller.stepEqGain(strip.audioDeck, eqBand, delta)
                                 Connections {
                                     target: strip.audioDeck >= 0 && eqKnob.eqBand >= 0 ? root.controller : null
                                     function onStateChanged() { eqKnob.refreshAcknowledgement(eqKnob.normalizedDb(eqKnob.acceptedDb)) }
