@@ -1214,6 +1214,13 @@ ApplicationWindow {
             Connections {
                 target: picker.popup
                 function onAboutToShow() { picker.popupOptions = picker.availableOptions }
+                function onOpened() {
+                    // Lay out the visible rows once the popup viewport is in place.
+                    Qt.callLater(() => {
+                        if (picker.popup.opened)
+                            picker.popup.contentItem.forceLayout()
+                    })
+                }
                 function onClosed() { picker.popupOptions = null }
             }
             Layout.fillWidth: true
