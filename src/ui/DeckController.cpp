@@ -2587,7 +2587,7 @@ void DeckController::stepCrossfader(double delta)
     submit(command);
 }
 
-void DeckController::setTempoPercent(int deck, double percent)
+void DeckController::setTempoPercent(int deck, double percent, bool relative)
 {
     if (deck < 0 || deck >= int(clips_.size()) || !clips_[deck] ||
         !std::isfinite(percent) || percent < -6.0 || percent > 6.0) {
@@ -2598,22 +2598,25 @@ void DeckController::setTempoPercent(int deck, double percent)
     command.type = audio::RenderCore::Command::Type::TempoPercent;
     command.deck = std::uint32_t(deck);
     command.tempoPercent = percent;
+    command.relativeTempo = relative;
     submit(command);
 }
 
-void DeckController::setTempoBpm(int deck, double bpm)
+void DeckController::setTempoBpm(int deck, double bpm, bool relative)
 {
     if (deck < 0 || deck >= int(clips_.size()) || !clips_[deck] || replacing_[deck]) {
         fail("Load a track before changing BPM.");
         return;
     }
     const auto reference = bpmOverrides_[deck].value_or(bpmTiming_[deck].estimate().bpm.value_or(0.));
-    const auto percent = library::tempoPercentForBpm(reference, bpm);
+    // A BPM step is relative to unity here. The audio owner adds it to the
+    // latest requested speed after processing any earlier commands.
+    const auto percent = library::tempoPercentForBpm(reference, relative ? reference + bpm : bpm);
     if (!percent) {
         fail("BPM needs a valid original reference and a target within the tempo range.");
         return;
     }
-    setTempoPercent(deck, *percent);
+    setTempoPercent(deck, *percent, relative);
 }
 
 void DeckController::setBpmOverride(int deck, double bpm)

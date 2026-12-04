@@ -793,7 +793,12 @@ bool RenderCore::apply(const Command& command) noexcept
     case Command::Type::LoopIn: return loopIn(command.deck);
     case Command::Type::LoopOut: return loopOut(command.deck);
     case Command::Type::LoopToggle: return loopToggle(command.deck);
-    case Command::Type::TempoPercent: return setTempoPercent(command.deck, command.tempoPercent);
+    case Command::Type::TempoPercent:
+        if (!command.relativeTempo)
+            return setTempoPercent(command.deck, command.tempoPercent);
+        if (!std::isfinite(command.tempoPercent) || std::abs(command.tempoPercent) > 6.) return false;
+        return setTempoPercent(command.deck, std::clamp(
+            tempoState(command.deck).percent + command.tempoPercent, -6., 6.));
     case Command::Type::MasterTempo: return toggleMasterTempo(command.deck);
     case Command::Type::TempoReset: return resetTempo(command.deck);
     case Command::Type::ScratchBegin: return beginScratch(command.deck, command.scratchToken);

@@ -1533,8 +1533,12 @@ Item {
                 if (surface.canTempo && surface.hasReferenceBpm && Number.isFinite(bpm))
                     surface.controller.setTempoBpm(surface.deckIndex, Math.max(minimumValue, Math.min(maximumValue, bpm)))
             }
+            // Override the Slider's existing accessibility actions by name.
+            function accessibleIncreaseAction() { requestStep(stepSize) }
+            function accessibleDecreaseAction() { requestStep(-stepSize) }
             function requestStep(delta) {
-                requestBpm(acknowledgedValue + delta)
+                if (enabled)
+                    surface.controller.setTempoBpm(surface.deckIndex, delta, true)
             }
             Keys.priority: Keys.BeforeItem
             Keys.onPressed: event => {

@@ -57,6 +57,7 @@ public:
         std::uint32_t hotCue = 0;
         std::uint64_t residentHoldToken = 0, transportRevision = 0;
         bool relativeGain = false;
+        bool relativeTempo = false;
     };
 
     explicit RenderCore(bool tone = false);

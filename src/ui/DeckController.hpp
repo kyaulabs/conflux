@@ -120,10 +120,10 @@ public:
     Q_INVOKABLE void loopIn(int deck);
     Q_INVOKABLE void loopOut(int deck);
     Q_INVOKABLE void loopToggle(int deck);
-    Q_INVOKABLE void setTempoPercent(int deck, double percent);
+    Q_INVOKABLE void setTempoPercent(int deck, double percent, bool relative = false);
     // Source-relative estimate from the installed, verified prepared vocal leaf.
     Q_INVOKABLE QString vocalActivityAt(int deck, qulonglong sourceFrame) const;
-    Q_INVOKABLE void setTempoBpm(int deck, double bpm);
+    Q_INVOKABLE void setTempoBpm(int deck, double bpm, bool relative = false);
     Q_INVOKABLE void setBpmOverride(int deck, double bpm);
     Q_INVOKABLE void clearBpmOverride(int deck);
     Q_INVOKABLE void toggleMasterTempo(int deck);

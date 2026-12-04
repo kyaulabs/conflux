@@ -472,8 +472,8 @@ public:
     // Like loop commands, tempo requests do not mutate acknowledged snapshots.
     Q_INVOKABLE void setTempoPercent(int deck, double percent)
     { calls.append(QVariantMap{{"action", "tempo"}, {"deck", deck}, {"value", percent}}); }
-    Q_INVOKABLE void setTempoBpm(int deck, double bpm)
-    { calls.append(QVariantMap{{"action", "tempoBpm"}, {"deck", deck}, {"value", bpm}}); }
+    Q_INVOKABLE void setTempoBpm(int deck, double bpm, bool relative = false)
+    { calls.append(QVariantMap{{"action", relative ? "tempoBpmStep" : "tempoBpm"}, {"deck", deck}, {"value", bpm}}); }
     Q_INVOKABLE void setBpmOverride(int deck, double bpm)
     { calls.append(QVariantMap{{"action", "bpmOverride"}, {"deck", deck}, {"value", bpm}}); }
     Q_INVOKABLE void clearBpmOverride(int deck)
@@ -4779,8 +4779,8 @@ private slots:
             QTRY_VERIFY(rail->hasActiveFocus());
             QTest::keyClick(ui_->window, Qt::Key_Down);
             QTRY_COMPARE(ui_->endpoint.calls.size(), count + 1);
-            verifyCueCall(count, "tempoBpm", deck);
-            QVERIFY(std::abs(ui_->endpoint.calls.last().toMap()["value"].toDouble() - 117.1) < 1e-9);
+            verifyCueCall(count, "tempoBpmStep", deck);
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["value"].toDouble(), .1);
             QCOMPARE(ui_->endpoint.decks(), before);
             QCOMPARE(rail->property("value").toDouble(), 117.0);
 
@@ -4804,8 +4804,8 @@ private slots:
             count = ui_->endpoint.calls.size();
             QTest::keyClick(ui_->window, Qt::Key_Up, Qt::ShiftModifier);
             QTRY_COMPARE(ui_->endpoint.calls.size(), count + 1);
-            verifyCueCall(count, "tempoBpm", deck);
-            QVERIFY(std::abs(ui_->endpoint.calls.last().toMap()["value"].toDouble() - 116.6) < 1e-9);
+            verifyCueCall(count, "tempoBpmStep", deck);
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["value"].toDouble(), -1.);
             QCOMPARE(rail->property("value").toDouble(), 117.6);
 
             count = ui_->endpoint.calls.size();
@@ -4845,11 +4845,64 @@ private slots:
         }
         for (const auto& value : ui_->endpoint.calls) {
             const auto action = value.toMap()["action"].toString();
-            QVERIFY(action == "tempoBpm" || action == "masterTempo" || action == "tempoReset");
+            QVERIFY(action == "tempoBpmStep" || action == "masterTempo" || action == "tempoReset");
         }
         QCOMPARE(ui_->endpoint.masterGain(), master);
         QCOMPARE(ui_->endpoint.cueGain(), cue);
         QCOMPARE(ui_->endpoint.crossfader(), crossfader);
+    }
+
+    void rapidTempoStepsComposeBeforeAcknowledgement()
+    {
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        for (int deck = 0; deck < 2; ++deck) {
+            auto tempo = UiEndpoint::tempoState(true);
+            tempo["percent"] = -2.5;
+            tempo["active"] = true;
+            tempo["pending"] = true;
+            ui_->endpoint.snapshotTempo(deck, tempo);
+            auto* rail = ui_->item(QString("deck%1Tempo").arg(deck).toUtf8().constData());
+            QVERIFY(rail);
+            QTRY_COMPARE(rail->property("value").toDouble(), 117.);
+            rail->forceActiveFocus();
+            QTRY_VERIFY(rail->hasActiveFocus());
+            auto* accessible = QAccessible::queryAccessibleInterface(rail);
+            QVERIFY(accessible && accessible->actionInterface());
+            const auto start = ui_->endpoint.calls.size();
+            const auto before = ui_->endpoint.decks();
+            QTest::keyClick(ui_->window, Qt::Key_Down);
+            QTest::keyClick(ui_->window, Qt::Key_Down, Qt::ShiftModifier);
+            QTest::keyClick(ui_->window, Qt::Key_Up);
+            QTest::keyClick(ui_->window, Qt::Key_PageDown);
+            QTest::keyClick(ui_->window, Qt::Key_PageUp);
+            accessible->actionInterface()->doAction(QAccessibleActionInterface::increaseAction());
+            accessible->actionInterface()->doAction(QAccessibleActionInterface::increaseAction());
+            QCOMPARE(ui_->endpoint.calls.size(), start + 7);
+            QCOMPARE(rail->property("value").toDouble(), 117.);
+            QCOMPARE(ui_->endpoint.decks(), before);
+
+            double requested = 117.;
+            for (auto index = start; index < ui_->endpoint.calls.size(); ++index) {
+                const auto call = ui_->endpoint.calls[index].toMap();
+                QCOMPARE(call["deck"].toInt(), deck);
+                if (call["action"] == "tempoBpmStep")
+                    requested = std::clamp(requested + call["value"].toDouble(), 112.8, 127.2);
+                else {
+                    QCOMPARE(call["action"].toString(), QString("tempoBpm"));
+                    requested = call["value"].toDouble();
+                }
+            }
+            QVERIFY2(std::abs(requested - 118.2) < 1e-9,
+                     qPrintable(QString("Seven tempo steps requested %1 BPM instead of 118.2").arg(requested)));
+            tempo["percent"] = (requested / 120. - 1.) * 100.;
+            ui_->endpoint.snapshotTempo(deck, tempo);
+            QTRY_VERIFY(std::abs(rail->property("value").toDouble() - 118.2) < 1e-9);
+            QCOMPARE(ui_->endpoint.decks()[1 - deck], before[1 - deck]);
+            QCOMPARE(ui_->endpoint.calls.size(), start + 7);
+        }
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
     void tempoPointerDirectionAndRejectedRequestRestore()
@@ -5521,14 +5574,14 @@ private slots:
             auto before = ui_->endpoint.calls.size();
             actions->doAction(QAccessibleActionInterface::increaseAction());
             QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
-            verifyCueCall(before, "tempoBpm", deck);
-            QVERIFY(std::abs(ui_->endpoint.calls.last().toMap()["value"].toDouble() - 118.6) < 1e-9);
+            verifyCueCall(before, "tempoBpmStep", deck);
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["value"].toDouble(), .1);
             QCOMPARE(rail->property("value").toDouble(), 118.5);
             before = ui_->endpoint.calls.size();
             actions->doAction(QAccessibleActionInterface::decreaseAction());
             QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
-            verifyCueCall(before, "tempoBpm", deck);
-            QVERIFY(std::abs(ui_->endpoint.calls.last().toMap()["value"].toDouble() - 118.4) < 1e-9);
+            verifyCueCall(before, "tempoBpmStep", deck);
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["value"].toDouble(), -.1);
             QCOMPARE(rail->property("value").toDouble(), 118.5);
             auto* reset = ui_->item((prefix + "TempoReset").toUtf8().constData());
             auto* resetAccessible = QAccessible::queryAccessibleInterface(reset);
@@ -5538,7 +5591,7 @@ private slots:
             before = ui_->endpoint.calls.size();
             QTest::keyClick(ui_->window, Qt::Key_Down);
             QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
-            verifyCueCall(before, "tempoBpm", deck);
+            verifyCueCall(before, "tempoBpmStep", deck);
             QTest::keyClick(ui_->window, Qt::Key_Tab);
             QTRY_VERIFY(!rail->hasActiveFocus());
         }
