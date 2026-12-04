@@ -152,27 +152,22 @@ static Scan scanFile(int descriptor, std::uint64_t bytes, std::stop_token stop,
                 const auto left = sample(index * 2), right = sample(index * 2 + 1);
                 if (!std::isfinite(left) || !std::isfinite(right))
                     throw std::invalid_argument("Prepared cache contains non-finite PCM");
+                if (collectPower) {
+                    windowPower += double(left) * left;
+                    windowPower += double(right) * right;
+                    windowSamples += 2;
+                    if (windowSamples == activityWindowSamples) {
+                        result.windowPower.push_back(windowPower / activityWindowSamples);
+                        windowSamples = 0;
+                        windowPower = 0;
+                    }
+                }
                 if (collectPeaks) {
                     const auto peak = std::max(std::abs(left), std::abs(right));
                     const auto frame = position / frameBytes + index;
                     auto& bin = result.peaks[frame * result.peaks.size() / frames];
                     bin = std::max(bin, peak);
                     maximum = std::max(maximum, peak);
-                }
-            }
-        }
-        if (collectPower) {
-            const auto samples = wanted / sizeof(float);
-            for (std::size_t i = 0; i < samples;) {
-                const auto count = std::min(samples - i, activityWindowSamples - windowSamples);
-                for (auto sample : std::span(buffer).subspan(i, count))
-                    windowPower += double(sample) * sample;
-                i += count;
-                windowSamples += count;
-                if (windowSamples == activityWindowSamples) {
-                    result.windowPower.push_back(windowPower / activityWindowSamples);
-                    windowSamples = 0;
-                    windowPower = 0;
                 }
             }
         }
