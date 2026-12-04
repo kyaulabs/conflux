@@ -118,9 +118,10 @@ public:
         std::stop_token stop = {}, const QString& expectedSource = {}, const StemInputPreview& onInput = {});
     // Read-only bank discovery; absence or a captured-identity mismatch is a miss.
     // Validates used inputs and current budgets without repair/export/staging.
-    // A captured key can reject a missing artifact before using source/engine;
-    // a present candidate still requires their full current identity checks.
-    // A bounded engine --describe is permitted, but never model inference.
+    // A captured key can reject an absent bank before using source/engine and
+    // authenticate a present bank's description against the live pipeline.
+    // A present candidate still requires their full current identity checks.
+    // A lookup with no captured key runs a bounded engine --describe.
     std::optional<PreparedStemTrack> findPreparedStemBank(const QString& sourcePath,
         const StemEngine& engine, std::stop_token stop = {}, const QString& expectedArtifactKey = {},
         const QString& expectedSource = {});

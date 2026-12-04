@@ -563,6 +563,7 @@ private slots:
             const auto marker = engine.exporterPath.left(engine.exporterPath.size() - 3);
             const auto calls = readBytes(marker + ".calls");
             QVERIFY(QFile::remove(marker + ".started"));
+            QVERIFY(QFile::remove(marker + ".prefix"));
             const auto names = QDir(root).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
             PreparedTrackStore::Limits exact;
             exact.maxEntries = 1;
@@ -597,6 +598,7 @@ private slots:
             }
             QCOMPARE(readBytes(marker + ".calls"), calls);
             QVERIFY(!QFileInfo::exists(marker + ".started"));
+            QVERIFY(!QFileInfo::exists(marker + ".prefix"));
             QCOMPARE(QDir(root).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot), names);
 
             // A later, valid content change selects a different absent key;
@@ -616,7 +618,7 @@ private slots:
     {
         QTest::addColumn<QString>("fault");
         QTest::addColumn<bool>("captured");
-        for (const auto* fault : {"manifest", "digest", "incomplete", "symlink", "fifo",
+        for (const auto* fault : {"manifest", "description", "digest", "incomplete", "symlink", "fifo",
                                  "prepared", "manifest-budget", "cache-budget", "entry-budget", "orphan-stage"}) {
             QTest::newRow(fault) << QString::fromLatin1(fault) << false;
             QTest::newRow((QByteArray(fault) + "-captured").constData()) << QString::fromLatin1(fault) << true;
@@ -645,7 +647,18 @@ private slots:
             const auto bassPath = bankPath(root, seeded, "bass.f32");
             const auto stage = QDir(root).filePath(".stage-0123456789abcdef");
             if (fault == "manifest") writeBytes(manifestPath, "{}");
-            else if (fault == "digest") {
+            else if (fault == "description") {
+                auto manifest = QJsonDocument::fromJson(readBytes(manifestPath)).object();
+                auto pipeline = manifest["pipeline"].toObject();
+                auto exported = manifest["export"].toObject();
+                auto description = pipeline["describe"].toObject();
+                description["numpy_version"] = "altered description";
+                pipeline["describe"] = description;
+                exported["describe"] = description;
+                manifest["pipeline"] = pipeline;
+                manifest["export"] = exported;
+                writeBytes(manifestPath, QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+            } else if (fault == "digest") {
                 auto bytes = readBytes(bassPath);
                 bytes[0] = char(static_cast<unsigned char>(bytes[0]) ^ 1U);
                 writeBytes(bassPath, bytes);
@@ -695,7 +708,8 @@ private slots:
                     return rejects<std::runtime_error>(lookup, "unsafe cache entry");
                 if (fault == "orphan-stage") return rejects<std::runtime_error>(lookup, "staging");
                 return rejects<std::invalid_argument>(lookup,
-                    fault == "manifest" ? "identity" : fault == "digest" ? "digest" : "incomplete");
+                    (fault == "manifest" || fault == "description") ? "identity" :
+                    fault == "digest" ? "digest" : "incomplete");
             };
             if (fault == "fifo") QVERIFY(boundedChild(rejected));
             else QVERIFY(rejected());
