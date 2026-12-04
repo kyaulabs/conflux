@@ -1227,6 +1227,14 @@ ApplicationWindow {
             Layout.minimumHeight: 40
             textRole: "label"
             Accessible.description: currentIndex < 0 ? qsTr("Selected playback port is unavailable") : currentText
+            Accessible.onPressAction: {
+                if (!picker.enabled)
+                    return
+                if (picker.popup.visible)
+                    picker.popup.close()
+                else
+                    picker.popup.open()
+            }
             delegate: Component {
                 ItemDelegate {
                     id: option
@@ -1235,6 +1243,10 @@ ApplicationWindow {
                     width: picker.width
                     highlighted: picker.highlightedIndex === index
                     text: modelData.label
+                    Accessible.onPressAction: {
+                        if (option.enabled)
+                            option.clicked()
+                    }
                     contentItem: Text {
                         text: option.text
                         textFormat: Text.PlainText
