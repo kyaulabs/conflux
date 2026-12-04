@@ -274,10 +274,16 @@ Rectangle {
                                 Accessible.name: "Deck " + strip.modelData.name + " gain"
                                 Accessible.description: strip.audioDeck < 0 ? "Additional decks are not implemented."
                                                            : "Linear channel level, zero to one hundred percent."
+                                function accessibleIncreaseAction() { requestStep(stepSize) }
+                                function accessibleDecreaseAction() { requestStep(-stepSize) }
+                                function requestStep(delta) {
+                                    if (enabled)
+                                        root.controller.setDeckGain(strip.audioDeck, delta, true)
+                                }
                                 Keys.onPressed: event => {
                                     if (event.key !== Qt.Key_Up && event.key !== Qt.Key_Down)
                                         return
-                                    root.controller.setDeckGain(strip.audioDeck, event.key === Qt.Key_Up ? stepSize : -stepSize, true)
+                                    requestStep(event.key === Qt.Key_Up ? stepSize : -stepSize)
                                     event.accepted = true
                                 }
                                 Keys.onReleased: event => {
@@ -525,11 +531,17 @@ Rectangle {
             focusPolicy: Qt.StrongFocus
             Accessible.name: "Crossfader A to B"
             Accessible.description: "Left plays Deck A only; right plays Deck B only. Center keeps both channel levels unchanged. Headphone cue is independent."
+            function accessibleIncreaseAction() { requestStep(stepSize) }
+            function accessibleDecreaseAction() { requestStep(-stepSize) }
+            function requestStep(delta) {
+                if (enabled)
+                    root.controller.stepCrossfader(delta)
+            }
             Keys.onPressed: event => {
                 if (event.key !== Qt.Key_Left && event.key !== Qt.Key_Right)
                     return
                 const increase = (event.key === Qt.Key_Right) !== mirrored
-                root.controller.stepCrossfader(increase ? stepSize : -stepSize)
+                requestStep(increase ? stepSize : -stepSize)
                 event.accepted = true
             }
             Keys.onReleased: event => {

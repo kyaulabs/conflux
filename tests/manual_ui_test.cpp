@@ -4603,10 +4603,18 @@ private slots:
         QTest::addColumn<int>("deck");
         QTest::addColumn<int>("index");
         QTest::addColumn<bool>("eq");
-        QTest::newRow("deck A high EQ crosses neutral") << QByteArray("deck0EqHI") << 0 << 2 << true;
-        QTest::newRow("deck B low EQ crosses neutral") << QByteArray("deck1EqLOW") << 1 << 0 << true;
-        QTest::newRow("prepared stem") << QByteArray("deck0Stem0Gain") << 0 << 0 << false;
-        QTest::newRow("live stem") << QByteArray("deck1Stem3Gain") << 1 << 3 << false;
+        QTest::addColumn<bool>("viaAccessibility");
+        for (bool viaAccessibility : {false, true}) {
+            const auto input = viaAccessibility ? "action" : "key";
+            QTest::addRow("deck A high EQ crosses neutral (%s)", input)
+                << QByteArray("deck0EqHI") << 0 << 2 << true << viaAccessibility;
+            QTest::addRow("deck B low EQ crosses neutral (%s)", input)
+                << QByteArray("deck1EqLOW") << 1 << 0 << true << viaAccessibility;
+            QTest::addRow("prepared stem (%s)", input)
+                << QByteArray("deck0Stem0Gain") << 0 << 0 << false << viaAccessibility;
+            QTest::addRow("live stem (%s)", input)
+                << QByteArray("deck1Stem3Gain") << 1 << 3 << false << viaAccessibility;
+        }
     }
 
     void rapidEqAndStemKeysComposeBeforeAcknowledgement()
@@ -4615,6 +4623,7 @@ private slots:
         QFETCH(int, deck);
         QFETCH(int, index);
         QFETCH(bool, eq);
+        QFETCH(bool, viaAccessibility);
         ui_->endpoint.loadState(0);
         ui_->endpoint.loadState(1);
         ui_->endpoint.setOverviewStem(0, "drums");
@@ -4629,8 +4638,7 @@ private slots:
         control->forceActiveFocus();
         QTRY_VERIFY(control->hasActiveFocus());
         const auto initial = control->property("value").toDouble();
-        for (const auto key : {Qt::Key_Right, Qt::Key_Right, Qt::Key_Left, Qt::Key_Right})
-            QTest::keyClick(ui_->window, key);
+        queueNumericSteps(control, viaAccessibility);
         QCOMPARE(ui_->endpoint.calls.size(), 4);
         QCOMPARE(control->property("value").toDouble(), initial);
         double rendered = initial;
@@ -5697,8 +5705,16 @@ private slots:
         QVERIFY(ui_->window->activeFocusItem());
     }
 
+    void rapidCrossfaderKeysComposeBeforeAcknowledgement_data()
+    {
+        QTest::addColumn<bool>("viaAccessibility");
+        QTest::newRow("key") << false;
+        QTest::newRow("action") << true;
+    }
+
     void rapidCrossfaderKeysComposeBeforeAcknowledgement()
     {
+        QFETCH(bool, viaAccessibility);
         ui_->endpoint.loadState(0);
         ui_->endpoint.loadState(1);
         ui_->endpoint.setReady(true);
@@ -5708,8 +5724,7 @@ private slots:
         QVERIFY(fader);
         fader->forceActiveFocus();
         QTRY_VERIFY(fader->hasActiveFocus());
-        for (const auto key : {Qt::Key_Right, Qt::Key_Right, Qt::Key_Left, Qt::Key_Right})
-            QTest::keyClick(ui_->window, key);
+        queueNumericSteps(fader, viaAccessibility);
         QCOMPARE(ui_->endpoint.calls.size(), 4);
         QCOMPARE(fader->property("value").toDouble(), .5);
         double audioPosition = .5;
@@ -5736,10 +5751,15 @@ private slots:
         QTest::addColumn<QByteArray>("object");
         QTest::addColumn<QString>("action");
         QTest::addColumn<bool>("vertical");
-        QTest::newRow("deck A") << QByteArray("deck0Gain") << QString("gain") << true;
-        QTest::newRow("deck B") << QByteArray("deck1Gain") << QString("gain") << true;
-        QTest::newRow("master") << QByteArray("masterGain") << QString("master") << false;
-        QTest::newRow("headphone cue") << QByteArray("cueGain") << QString("cueGain") << false;
+        QTest::addColumn<bool>("viaAccessibility");
+        for (bool viaAccessibility : {false, true}) {
+            const auto input = viaAccessibility ? "action" : "key";
+            QTest::addRow("deck A (%s)", input) << QByteArray("deck0Gain") << QString("gain") << true << viaAccessibility;
+            QTest::addRow("deck B (%s)", input) << QByteArray("deck1Gain") << QString("gain") << true << viaAccessibility;
+            QTest::addRow("master (%s)", input) << QByteArray("masterGain") << QString("master") << false << viaAccessibility;
+            QTest::addRow("headphone cue (%s)", input)
+                << QByteArray("cueGain") << QString("cueGain") << false << viaAccessibility;
+        }
     }
 
     void rapidGainKeysComposeBeforeAcknowledgement()
@@ -5747,6 +5767,7 @@ private slots:
         QFETCH(QByteArray, object);
         QFETCH(QString, action);
         QFETCH(bool, vertical);
+        QFETCH(bool, viaAccessibility);
         ui_->endpoint.loadState(0);
         ui_->endpoint.loadState(1);
         ui_->endpoint.snapshotMasterGain(.5);
@@ -5758,10 +5779,7 @@ private slots:
         control->forceActiveFocus();
         QTRY_VERIFY(control->hasActiveFocus());
         const auto initial = control->property("value").toDouble();
-        const auto increase = vertical ? Qt::Key_Up : Qt::Key_Right;
-        const auto decrease = vertical ? Qt::Key_Down : Qt::Key_Left;
-        for (const auto key : {increase, increase, decrease, increase})
-            QTest::keyClick(ui_->window, key);
+        queueNumericSteps(control, viaAccessibility, vertical);
         QCOMPARE(ui_->endpoint.calls.size(), 4);
         QCOMPARE(control->property("value").toDouble(), initial);
         double renderGain = initial;
@@ -7742,6 +7760,26 @@ private slots:
     }
 
 private:
+    void queueNumericSteps(QQuickItem* item, bool viaAccessibility, bool vertical = false)
+    {
+        if (!viaAccessibility) {
+            const auto increase = vertical ? Qt::Key_Up : Qt::Key_Right;
+            const auto decrease = vertical ? Qt::Key_Down : Qt::Key_Left;
+            for (const auto key : {increase, increase, decrease, increase})
+                QTest::keyClick(ui_->window, key);
+            return;
+        }
+        auto* accessible = QAccessible::queryAccessibleInterface(item);
+        QVERIFY(accessible && accessible->actionInterface());
+        auto* actions = accessible->actionInterface();
+        const auto increase = QAccessibleActionInterface::increaseAction();
+        const auto decrease = QAccessibleActionInterface::decreaseAction();
+        QCOMPARE(actions->actionNames().count(increase), 1);
+        QCOMPARE(actions->actionNames().count(decrease), 1);
+        for (const auto& action : {increase, increase, decrease, increase})
+            actions->doAction(action);
+    }
+
     void choosePort(const char* name, int index)
     {
         auto* combo = ui_->item(name);

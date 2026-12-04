@@ -48,6 +48,12 @@ Item {
         inputMode: Dial.Vertical
         Accessible.name: root.accessibleName
         Accessible.description: root.helpText
+        Accessible.onIncreaseAction: requestStep(stepSize)
+        Accessible.onDecreaseAction: requestStep(-stepSize)
+        function requestStep(delta) {
+            if (enabled && root.keyboardStep)
+                root.keyboardStep(delta)
+        }
         function isStepKey(key) {
             return key === Qt.Key_Left || key === Qt.Key_Right || key === Qt.Key_Up || key === Qt.Key_Down
         }
@@ -55,7 +61,7 @@ Item {
             if (!root.keyboardStep || !isStepKey(event.key))
                 return
             const increase = (event.key === Qt.Key_Right || event.key === Qt.Key_Up) !== mirrored
-            root.keyboardStep(increase ? stepSize : -stepSize)
+            requestStep(increase ? stepSize : -stepSize)
             event.accepted = true
         }
         Keys.onReleased: event => {
