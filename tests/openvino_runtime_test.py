@@ -11,8 +11,9 @@ from runpy import run_path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 RUNTIME = Path(__file__).resolve().parents[1] / "tools/stems/openvino_runtime.py"
@@ -45,6 +46,27 @@ class PackageTest(unittest.TestCase):
             packed.write_bytes(before + b"extra")
             with self.assertRaisesRegex(ValueError, "after"):
                 model_bytes(packed)
+
+    def test_loads_weights_into_owning_tensor_and_still_checks_the_package(self):
+        graph, weights = b"model", b"weights"
+        load = MODULE["model_bytes"]
+        pins = {"GRAPH": (len(graph), sha256(graph).hexdigest()),
+                "WEIGHTS": (len(weights), sha256(weights).hexdigest())}
+        tensor = SimpleNamespace(data=bytearray(len(weights)))
+        runtime = SimpleNamespace(Type=SimpleNamespace(u8=object()), Tensor=Mock(return_value=tensor))
+        with TemporaryDirectory() as directory, patch.dict(load.__globals__, pins):
+            packed = Path(directory) / "model.ovir"
+            header = MODULE["MAGIC"] + graph
+            packed.write_bytes(header + weights)
+            self.assertEqual(load(packed, runtime=runtime), (graph, tensor))
+            runtime.Tensor.assert_called_once_with(runtime.Type.u8, [len(weights)])
+            self.assertEqual(tensor.data, weights)
+            for body, error in ((weights[:-1], "ended early"), (b"changes", "does not match"),
+                                (weights + b"extra", "after")):
+                with self.subTest(error=error):
+                    packed.write_bytes(header + body)
+                    with self.assertRaisesRegex(ValueError, error):
+                        load(packed, runtime=runtime)
 
     def test_help_and_invalid_backend_with_standard_library_only(self):
         common = [sys.executable, "-S", str(RUNTIME)]
