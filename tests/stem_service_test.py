@@ -928,12 +928,90 @@ class ServiceTest(unittest.TestCase):
         finally:
             original.abort()
 
+    def test_finalized_rewind_reuses_exact_leases_beyond_the_weighted_window_cache(self):
+        calls = []
+
+        class Backend:
+            def start(self):
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                calls.append(request_id)
+                return np.repeat(samples[None], len(STEMS), axis=0), {"elapsed_ms": 1.0}
+
+            def close(self):
+                pass
+
+        def factory(*args, **kwargs):
+            return StemWorker(*args, **(kwargs | {"_backend_factory": lambda *_: Backend()}))
+
+        windows = 13
+        frames = windows * HOP - 137
+        trim = 17
+        target = HOP + trim
+        harness = Harness(self, frames=frames, worker_factory=factory).start()
+        harness.event("ready")
+        load = harness.event("accepted", identifier=harness.send("load", frame=0))
+        harness.event("runtime")
+        harness.event("source")
+        expected = []
+        for index in range(windows):
+            initial = harness.event("chunk")
+            self.assertEqual((initial["generation"], initial["frame_start"], initial["request_id"]),
+                             (load["generation"], index * HOP, index + 1))
+            path = harness.directory / initial["file"]
+            if index == 1:
+                samples = np.fromfile(path, dtype="<f4").reshape(len(STEMS), HOP, CHANNELS)
+                expected.append(hashlib.sha256(samples[:, trim:].tobytes()).hexdigest())
+            elif index > 1:
+                expected.append(initial["sha256"])
+            harness.event("accepted", identifier=harness.ack(initial))
+        self.assertEqual(harness.event("complete")["generation"], load["generation"])
+
+        rewind = harness.event("accepted", identifier=harness.send("seek", frame=target))
+        for index, checksum in enumerate(expected, start=1):
+            chunk = harness.event("chunk")
+            self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["request_id"]),
+                             (rewind["generation"], max(target, index * HOP), index + 1))
+            self.assertTrue(chunk["inference_reused"])
+            self.assertEqual(digest(harness.directory / chunk["file"]), checksum)
+            harness.event("accepted", identifier=harness.ack(chunk))
+        self.assertEqual(harness.event("complete")["generation"], rewind["generation"])
+        self.assertEqual(calls, list(range(1, windows + 1)))
+
+        harness.event("accepted", identifier=harness.send("cancel"))
+        restart = harness.event("accepted", identifier=harness.send("seek", frame=target))
+        fresh = harness.event("chunk")
+        self.assertEqual((fresh["generation"], fresh["frame_start"], fresh["request_id"]),
+                         (restart["generation"], target, windows + 2))
+        self.assertNotIn("inference_reused", fresh)
+        self.assertEqual(digest(harness.directory / fresh["file"]), expected[0])
+        tail_start = (windows - 1) * HOP
+        jump = harness.event("accepted", identifier=harness.send("seek", frame=tail_start))
+        harness.event("accepted", identifier=harness.ack(fresh))
+        while True:
+            tail = harness.event("chunk")
+            harness.event("accepted", identifier=harness.ack(tail))
+            if tail["generation"] == jump["generation"]:
+                break
+        self.assertEqual((tail["frame_start"], tail["sha256"]), (tail_start, expected[-1]))
+        self.assertEqual(harness.event("complete")["generation"], jump["generation"])
+
+        back = harness.event("accepted", identifier=harness.send("seek", frame=target))
+        cached = harness.event("chunk")
+        self.assertEqual((cached["generation"], cached["frame_start"], cached["request_id"]),
+                         (back["generation"], target, fresh["request_id"]))
+        self.assertTrue(cached["inference_reused"])
+        self.assertEqual(digest(harness.directory / cached["file"]), expected[0])
+        harness.event("accepted", identifier=harness.ack(cached))
+        harness.close_clean()
+
     def test_obsolete_failure_after_cached_completion_keeps_the_rewind_bit_exact(self):
         entered, release, reaped = threading.Event(), threading.Event(), threading.Event()
         restart_entered, restart_release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
         self.addCleanup(restart_release.set)
-        last_window = stem_worker._SEEK_CACHE_WINDOWS + 2
+        last_window = stem_worker._FINALIZED_HOPS + 1
         frames = last_window * HOP + OVERLAP + 137
         obsolete_request = last_window + 2
 

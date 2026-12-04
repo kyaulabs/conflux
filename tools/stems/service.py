@@ -471,7 +471,7 @@ def serve_f32(source_f32, directory, runtime, model, *, backend="vulkan", thread
             worker = (_worker_factory or StemWorker)(runtime_pin.path, model_pin.path, backend=backend,
                 threads=threads, max_ready=1, request_timeout=limits.request_timeout,
                 _backend_factory=native_factory, _model_pin=model_pin, _runtime_pin=runtime_pin,
-                _prepared_source=source.prepared_source)
+                _prepared_source=source.prepared_source, _finalized_replay=True)
             session = _Session(source, model_pin, runtime_pin, directory, wire, worker, pins,
                                description.get("runtime_revision"))
             wire.emit({"event": "ready", "generation": 0, "describe": description,
