@@ -6322,6 +6322,54 @@ private slots:
         QVERIFY(ui_->warnings.isEmpty());
     }
 
+    void outputPickerExposesAnAccessibleMenuAction()
+    {
+        QVERIFY(ui_->openAudioSettings());
+        ui_->endpoint.calls.clear();
+        const auto press = QAccessibleActionInterface::pressAction();
+        for (const auto* name : {"masterLeftPort", "masterRightPort", "cueLeftPort", "cueRightPort"}) {
+            auto* picker = ui_->item(name);
+            QVERIFY(picker);
+            auto* popup = picker->property("popup").value<QObject*>();
+            auto* accessible = QAccessible::queryAccessibleInterface(picker);
+            QVERIFY(popup && accessible && accessible->actionInterface());
+            QCOMPARE(accessible->role(), QAccessible::ComboBox);
+            auto* actions = accessible->actionInterface();
+            QCOMPARE(actions->actionNames().count(press), 1);
+            const auto selection = picker->property("currentIndex");
+            actions->doAction(press);
+            QTRY_VERIFY(popup->property("opened").toBool());
+            actions->doAction(press);
+            QTRY_VERIFY(!popup->property("visible").toBool());
+            QCOMPARE(picker->property("currentIndex"), selection);
+        }
+        auto* cueLeft = ui_->item("cueLeftPort");
+        auto* cueActions = QAccessible::queryAccessibleInterface(cueLeft)->actionInterface();
+        cueActions->doAction(press);
+        auto* popup = cueLeft->property("popup").value<QObject*>();
+        QTRY_VERIFY(popup->property("opened").toBool());
+        auto* view = popup->property("contentItem").value<QQuickItem*>();
+        QVERIFY(view);
+        auto* rows = view->property("contentItem").value<QQuickItem*>();
+        QVERIFY(rows);
+        const auto cueOption = [rows]() -> QQuickItem* {
+            for (auto* row : rows->childItems())
+                if (row->isVisible() && row->property("text").toString() == "Interface output 3")
+                    return row;
+            return nullptr;
+        };
+        QTRY_VERIFY(cueOption());
+        auto* option = QAccessible::queryAccessibleInterface(cueOption());
+        QVERIFY(option && option->actionInterface());
+        QCOMPARE(option->actionInterface()->actionNames().count(press), 1);
+        option->actionInterface()->doAction(press);
+        QTRY_VERIFY(!popup->property("visible").toBool());
+        QTRY_COMPARE(cueLeft->property("currentIndex").toInt(), 3);
+        QVERIFY(!ui_->item("audioRoutingApply")->isEnabled());
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QVERIFY(ui_->warnings.isEmpty());
+    }
+
     void outputPickerPreservesPendingSelectionAcrossRefresh_data()
     {
         QTest::addColumn<bool>("removeHighlighted");
