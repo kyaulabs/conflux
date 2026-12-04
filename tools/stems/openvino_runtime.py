@@ -34,19 +34,36 @@ FREQ_SHAPE = (1, 16, BINS, LANES)
 TIME_SHAPE = (1, 8, FRAMES)
 
 
-def read_component(stream, pin):
+def read_component(stream, pin, *, destination=None):
     size, digest = pin
-    data = stream.read(size)
+    if destination is None:
+        data = stream.read(size)
+    else:
+        if len(destination) != size:
+            raise ValueError("OpenVINO model package buffer has the wrong extent")
+        data = destination
+        remaining = destination
+        while remaining:
+            count = stream.readinto(remaining)
+            if not count:
+                raise ValueError("OpenVINO model package component ended early")
+            remaining = remaining[count:]
     if len(data) != size or sha256(data).hexdigest() != digest:
         raise ValueError("OpenVINO model package component does not match its digest")
     return data
 
 
-def model_bytes(package):
+def model_bytes(package, *, runtime=None):
     with package.open("rb") as stream:
         if stream.read(len(MAGIC)) != MAGIC:
             raise ValueError("invalid OpenVINO model package header")
-        graph, weights = read_component(stream, GRAPH), read_component(stream, WEIGHTS)
+        graph = read_component(stream, GRAPH)
+        if runtime is None:
+            weights = read_component(stream, WEIGHTS)
+        else:
+            # Read straight into the owning tensor the model will use.
+            weights = runtime.Tensor(runtime.Type.u8, [WEIGHTS[0]])
+            read_component(stream, WEIGHTS, destination=memoryview(weights.data))
         if stream.read(1):
             raise ValueError("unexpected data after the OpenVINO model package")
     return graph, weights
@@ -257,8 +274,8 @@ def describe_revision():
 
 
 def serve(model, threads, cache):
-    graph, weights = model_bytes(model)
     np, ov = runtime_dependencies()
+    graph, weights = model_bytes(model, runtime=ov)
     compiled = compile_cpu(ov, graph, weights, threads, cache)
     outputs = {tuple(port.shape): port for port in compiled.outputs}
     if set(outputs) != {FREQ_SHAPE, TIME_SHAPE}:
