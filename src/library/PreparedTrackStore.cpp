@@ -500,12 +500,11 @@ void validateExport(const QJsonObject& object, const StemEngine& engine, const E
     }
 }
 
-PreparedStemTrack readStemEntry(int directory, const QByteArray& sourceId, const QByteArray& key,
-                               const QJsonObject& pipeline, const StemEngine& engine, const EngineFiles& files,
-                               const QJsonObject& describe, const PreparedTrackStore::Limits& limits,
-                               std::stop_token stop)
+PreparedStemTrack readStemEntry(int directory, const QJsonObject& object,
+                               const QByteArray& sourceId, const QByteArray& key, const QJsonObject& pipeline,
+                               const StemEngine& engine, const EngineFiles& files, const QJsonObject& describe,
+                               const PreparedTrackStore::Limits& limits, std::stop_token stop)
 {
-    const auto object = readManifest(directory, limits, stop);
     if (object.size() != 9 || object.value("schema") != QJsonValue(2) || object.value("kind") != QJsonValue("stem_bank") ||
         object.value("source_sha256") != QJsonValue(QString::fromLatin1(sourceId)) ||
         object.value("artifact_key") != QJsonValue(QString::fromLatin1(key)) || object.value("pipeline").toObject() != pipeline)
@@ -681,18 +680,18 @@ std::optional<PreparedStemTrack> PreparedTrackStore::findPreparedStemBank(
     if (!unchanged(sourceBefore, statusOf(source.get()))) throw std::runtime_error("Audio source changed during hashing");
     requireExpectedSource(sourceId, expectedSource);
     const auto files = pinEngine(engine, stop);
-    const auto describe = describeEngine(engine, files, stop);
-    const auto pipeline = stemPipeline(engine, files, describe);
-    const auto key = preparedArtifactKey(sourceId, pipeline);
+    QJsonObject describe, pipeline;
+    auto key = expectedKey;
+    if (key.isEmpty()) {
+        describe = describeEngine(engine, files, stop);
+        pipeline = stemPipeline(engine, files, describe);
+        key = preparedArtifactKey(sourceId, pipeline);
+    }
     const auto verifyUsed = [&] {
         verifySource(sourcePath, source.get(), sourceBefore, sourceId, stop);
         verifyEngine(files, stop);
         checkStop(stop);
     };
-    if (!expectedKey.isEmpty() && expectedKey != key) {
-        verifyUsed();
-        return std::nullopt;
-    }
     Descriptor root(open(QFile::encodeName(cacheRoot_).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (root.get() < 0) {
         if (errno != ENOENT) ioError("Cannot open prepared cache root");
@@ -720,7 +719,23 @@ std::optional<PreparedStemTrack> PreparedTrackStore::findPreparedStemBank(
     if (!S_ISDIR(entryStatus.st_mode)) throw std::runtime_error("unsafe cache entry: non-directory artifact");
     Descriptor entry(openat(root.get(), key.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
     if (entry.get() < 0) ioError("Cannot open prepared cache entry");
-    auto prepared = readStemEntry(entry.get(), sourceId, key, pipeline, engine, files, describe, limits_, stop);
+    const auto manifest = readManifest(entry.get(), limits_, stop);
+    if (!expectedKey.isEmpty()) {
+        // The key captured by the live service binds the validated description
+        // to the source and pipeline. Verify that binding before reusing it.
+        const auto storedSource = manifest.value("source_sha256").toString().toLatin1();
+        const auto storedPipeline = manifest.value("pipeline").toObject();
+        if (!hexDigest(storedSource) || preparedArtifactKey(storedSource, storedPipeline) != expectedKey)
+            throw std::invalid_argument("Prepared stem cache identity differs from the captured key");
+        describe = storedPipeline.value("describe").toObject();
+        pipeline = stemPipeline(engine, files, describe);
+        if (storedSource != sourceId || storedPipeline != pipeline) {
+            verifyUsed();
+            return std::nullopt;
+        }
+        validateDescription(describe, files);
+    }
+    auto prepared = readStemEntry(entry.get(), manifest, sourceId, key, pipeline, engine, files, describe, limits_, stop);
     prepared.presentation = readTrackPresentation(source.get(), sourcePath, stop);
     verifyUsed();
     return prepared;
@@ -772,7 +787,8 @@ PreparedStemTrack PreparedTrackStore::prepareStemBank(const QString& sourcePath,
         Descriptor entry(openat(root.get(), key.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         if (entry.get() < 0) ioError("Cannot open prepared cache entry");
         try {
-            auto prepared = readStemEntry(entry.get(), sourceId, key, pipeline, engine, files, describe, limits_, stop);
+            const auto manifest = readManifest(entry.get(), limits_, stop);
+            auto prepared = readStemEntry(entry.get(), manifest, sourceId, key, pipeline, engine, files, describe, limits_, stop);
             prepared.presentation = presentation;
             verifyCapturedSource();
             verifyEngine(files, stop);
