@@ -183,7 +183,8 @@ def send(**row):
     print(json.dumps(row, allow_nan=False), flush=True)
 
 
-def compile_cpu(ov, graph, weights, threads, cache):
+def compile_cpu(ov, package, threads, cache):
+    graph, weights = model_bytes(package, runtime=ov)
     core = ov.Core()
     model = core.read_model(graph, weights)
     settings = {"INFERENCE_NUM_THREADS": threads, "NUM_STREAMS": 1,
@@ -275,8 +276,7 @@ def describe_revision():
 
 def serve(model, threads, cache):
     np, ov = runtime_dependencies()
-    graph, weights = model_bytes(model, runtime=ov)
-    compiled = compile_cpu(ov, graph, weights, threads, cache)
+    compiled = compile_cpu(ov, model, threads, cache)
     outputs = {tuple(port.shape): port for port in compiled.outputs}
     if set(outputs) != {FREQ_SHAPE, TIME_SHAPE}:
         raise ValueError("OpenVINO stem graph returned unexpected output shapes")
