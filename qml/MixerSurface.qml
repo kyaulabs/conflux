@@ -273,6 +273,16 @@ Rectangle {
                                 Accessible.name: "Deck " + strip.modelData.name + " gain"
                                 Accessible.description: strip.audioDeck < 0 ? "Additional decks are not implemented."
                                                            : "Linear channel level, zero to one hundred percent."
+                                Keys.onPressed: event => {
+                                    if (event.key !== Qt.Key_Up && event.key !== Qt.Key_Down)
+                                        return
+                                    root.controller.setDeckGain(strip.audioDeck, event.key === Qt.Key_Up ? stepSize : -stepSize, true)
+                                    event.accepted = true
+                                }
+                                Keys.onReleased: event => {
+                                    if (event.key === Qt.Key_Up || event.key === Qt.Key_Down)
+                                        event.accepted = true
+                                }
                                 property bool initialized: false
                                 property bool restoringAcknowledgement: false
                                 property real acknowledgedValue: 0
@@ -425,6 +435,7 @@ Rectangle {
                     indicatorColor: Brand.ConfluxTheme.primary
                     helpText: "Linear master level, zero to one hundred percent."
                     onMoved: function(newValue) { root.controller.setMasterGain(newValue) }
+                    keyboardStep: delta => root.controller.setMasterGain(delta, true)
                 }
                 Text {
                     Layout.fillWidth: true
@@ -462,6 +473,7 @@ Rectangle {
                     indicatorColor: Brand.ConfluxTheme.primary
                     helpText: "Separate headphone level " + Math.round(root.controller.cueGain * 100) + "%. No cue audio is sent to the master output."
                     onMoved: function(newValue) { root.controller.setCueGain(newValue) }
+                    keyboardStep: delta => root.controller.setCueGain(delta, true)
                 }
                 StereoMeter {
                     objectName: "cueMeter"

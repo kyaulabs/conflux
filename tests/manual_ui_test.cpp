@@ -412,28 +412,31 @@ public:
         calls.append(QVariantMap{{"action", "eq"}, {"deck", deck}, {"band", band}, {"value", db}});
         if (acknowledgeNumeric_) snapshotEqGain(deck, band, db);
     }
-    Q_INVOKABLE void setDeckGain(int deck, double gain)
+    void snapshotDeckGain(int deck, double gain)
     {
-        calls.append(QVariantMap{{"action", "gain"}, {"deck", deck}, {"value", gain}});
-        if (!acknowledgeNumeric_) return;
         auto state = decks_[deck].toMap();
         state["gain"] = gain;
         decks_[deck] = state;
         emit stateChanged();
     }
-    Q_INVOKABLE void setMasterGain(double gain)
+    Q_INVOKABLE void setDeckGain(int deck, double gain, bool relative = false)
     {
-        calls.append(QVariantMap{{"action", "master"}, {"value", gain}});
-        if (!acknowledgeNumeric_) return;
-        master_ = gain;
-        emit stateChanged();
+        calls.append(QVariantMap{{"action", relative ? "gainStep" : "gain"}, {"deck", deck},
+                                 {relative ? "delta" : "value", gain}});
+        if (acknowledgeNumeric_)
+            snapshotDeckGain(deck, relative ? std::clamp(decks_[deck].toMap()["gain"].toDouble() + gain, 0., 1.) : gain);
     }
-    Q_INVOKABLE void setCueGain(double gain)
+    Q_INVOKABLE void setMasterGain(double gain, bool relative = false)
     {
-        calls.append(QVariantMap{{"action", "cueGain"}, {"value", gain}});
-        if (!acknowledgeNumeric_) return;
-        cue_ = gain;
-        emit stateChanged();
+        calls.append(QVariantMap{{"action", relative ? "masterStep" : "master"}, {relative ? "delta" : "value", gain}});
+        if (acknowledgeNumeric_)
+            snapshotMasterGain(relative ? std::clamp(master_ + gain, 0., 1.) : gain);
+    }
+    Q_INVOKABLE void setCueGain(double gain, bool relative = false)
+    {
+        calls.append(QVariantMap{{"action", relative ? "cueGainStep" : "cueGain"}, {relative ? "delta" : "value", gain}});
+        if (acknowledgeNumeric_)
+            snapshotCueGain(relative ? std::clamp(cue_ + gain, 0., 1.) : gain);
     }
     Q_INVOKABLE void setCrossfader(double position)
     {
@@ -4217,10 +4220,16 @@ private slots:
                 QTest::keyClick(ui_->window, QString(suffix) == "Gain" ? Qt::Key_Up : Qt::Key_Right);
                 QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
                 const auto call = ui_->endpoint.calls.last().toMap();
-                QCOMPARE(call.value("action").toString(), QString(suffix) == "Seek" ? QString("seek") : QString("gain"));
+                const bool gain = QString(suffix) == "Gain";
+                QCOMPARE(call.value("action").toString(), gain ? QString("gainStep") : QString("seek"));
                 QCOMPARE(call.value("deck").toInt(), deck);
-                QVERIFY(call.value("value").toDouble() > initial);
-                QCOMPARE(call.value("value").toDouble(), slider->property("value").toDouble());
+                if (gain) {
+                    QCOMPARE(call.value("delta").toDouble(), .01);
+                    QVERIFY(slider->property("value").toDouble() > initial);
+                } else {
+                    QVERIFY(call.value("value").toDouble() > initial);
+                    QCOMPARE(call.value("value").toDouble(), slider->property("value").toDouble());
+                }
             }
         }
         auto* master = ui_->item("masterGain");
@@ -4230,8 +4239,8 @@ private slots:
         QTest::keyClick(ui_->window, Qt::Key_Right);
         QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
         const auto call = ui_->endpoint.calls.last().toMap();
-        QCOMPARE(call.value("action").toString(), QString("master"));
-        QCOMPARE(call.value("value").toDouble(), ui_->endpoint.masterGain());
+        QCOMPARE(call.value("action").toString(), QString("masterStep"));
+        QCOMPARE(call.value("delta").toDouble(), .01);
         QVERIFY(ui_->endpoint.masterGain() > .5 && ui_->endpoint.masterGain() <= 1);
     }
 
@@ -5594,6 +5603,65 @@ private slots:
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
+    void rapidGainKeysComposeBeforeAcknowledgement_data()
+    {
+        QTest::addColumn<QByteArray>("object");
+        QTest::addColumn<QString>("action");
+        QTest::addColumn<bool>("vertical");
+        QTest::newRow("deck A") << QByteArray("deck0Gain") << QString("gain") << true;
+        QTest::newRow("deck B") << QByteArray("deck1Gain") << QString("gain") << true;
+        QTest::newRow("master") << QByteArray("masterGain") << QString("master") << false;
+        QTest::newRow("headphone cue") << QByteArray("cueGain") << QString("cueGain") << false;
+    }
+
+    void rapidGainKeysComposeBeforeAcknowledgement()
+    {
+        QFETCH(QByteArray, object);
+        QFETCH(QString, action);
+        QFETCH(bool, vertical);
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.snapshotMasterGain(.5);
+        ui_->endpoint.snapshotCueGain(.5);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.setNumericAcknowledgement(false);
+        auto* control = ui_->item(object.constData());
+        QVERIFY(control);
+        control->forceActiveFocus();
+        QTRY_VERIFY(control->hasActiveFocus());
+        const auto initial = control->property("value").toDouble();
+        const auto increase = vertical ? Qt::Key_Up : Qt::Key_Right;
+        const auto decrease = vertical ? Qt::Key_Down : Qt::Key_Left;
+        for (const auto key : {increase, increase, decrease, increase})
+            QTest::keyClick(ui_->window, key);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        QCOMPARE(control->property("value").toDouble(), initial);
+        double renderGain = initial;
+        for (const auto& entry : ui_->endpoint.calls) {
+            const auto call = entry.toMap();
+            if (call["action"] == action + "Step")
+                renderGain = std::clamp(renderGain + call["delta"].toDouble(), 0., 1.);
+            else {
+                QCOMPARE(call["action"].toString(), action);
+                renderGain = call["value"].toDouble();
+            }
+            if (vertical)
+                QCOMPARE(call["deck"].toInt(), object == "deck0Gain" ? 0 : 1);
+        }
+        QVERIFY2(std::abs(renderGain - (initial + .02)) < 1e-6,
+                 qPrintable(QString("Four presses from %1 produced %2 instead of %3")
+                            .arg(initial).arg(renderGain).arg(initial + .02)));
+        if (vertical)
+            ui_->endpoint.snapshotDeckGain(object == "deck0Gain" ? 0 : 1, renderGain);
+        else if (object == "masterGain")
+            ui_->endpoint.snapshotMasterGain(renderGain);
+        else
+            ui_->endpoint.snapshotCueGain(renderGain);
+        QTRY_COMPARE(control->property("value").toDouble(), renderGain);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
     void crossfaderAccessibleAtLaptopSizes_data()
     {
         QTest::addColumn<QSize>("viewport");
@@ -6000,7 +6068,9 @@ private slots:
         const auto before = ui_->endpoint.calls.size();
         QTest::keyClick(ui_->window, Qt::Key_Right);
         QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
-        QCOMPARE(ui_->endpoint.calls.last().toMap()["action"].toString(), QString("cueGain"));
+        const auto level = ui_->endpoint.calls.last().toMap();
+        QCOMPARE(level["action"].toString(), QString("cueGainStep"));
+        QCOMPARE(level["delta"].toDouble(), .01);
         QVERIFY(ui_->endpoint.cueGain() > .5);
         QCOMPARE(gain->property("value").toDouble(), ui_->endpoint.cueGain());
     }

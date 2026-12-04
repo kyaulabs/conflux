@@ -15,6 +15,7 @@ Item {
     property alias value: dial.value
     property real acknowledgedValue: 0.5
     signal moved(real newValue)
+    property var keyboardStep: null
     implicitWidth: Math.max(46, knobDiameter + 12)
     implicitHeight: knobDiameter + 17
 
@@ -47,6 +48,20 @@ Item {
         inputMode: Dial.Vertical
         Accessible.name: root.accessibleName
         Accessible.description: root.helpText
+        function isStepKey(key) {
+            return key === Qt.Key_Left || key === Qt.Key_Right || key === Qt.Key_Up || key === Qt.Key_Down
+        }
+        Keys.onPressed: event => {
+            if (!root.keyboardStep || !isStepKey(event.key))
+                return
+            const increase = (event.key === Qt.Key_Right || event.key === Qt.Key_Up) !== mirrored
+            root.keyboardStep(increase ? stepSize : -stepSize)
+            event.accepted = true
+        }
+        Keys.onReleased: event => {
+            if (root.keyboardStep && isStepKey(event.key))
+                event.accepted = true
+        }
         property bool initialized: false
         property bool restoringAcknowledgement: false
         property real acceptedValue: 0.5

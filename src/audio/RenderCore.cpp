@@ -38,6 +38,16 @@ bool validSource(AudioSource source) noexcept
         (source.frames && bool(source.memory) == bool(source.read)) ||
         (source.memory && source.frames > std::numeric_limits<std::size_t>::max() / (RenderCore::channels * sizeof(float))));
 }
+bool validGainCommand(const RenderCore::Command& command) noexcept
+{
+    const auto minimum = command.relativeGain ? -1.F : 0.F;
+    return std::isfinite(command.gain) && command.gain >= minimum && command.gain <= 1.F;
+}
+
+float gainCommandTarget(const RenderCore::Command& command, float accepted) noexcept
+{
+    return command.relativeGain ? std::clamp(accepted + command.gain, 0.F, 1.F) : command.gain;
+}
 } // namespace
 
 RenderCore::RenderCore(bool tone) : audible_(tone)
@@ -743,9 +753,11 @@ bool RenderCore::apply(const Command& command) noexcept
     case Command::Type::Pause: return setPlaying(command.deck, false);
     case Command::Type::TogglePlayback: return setPlaying(command.deck, !isPlaying(command.deck));
     case Command::Type::Seek: return seek(command.deck, command.frame);
-    case Command::Type::DeckGain: return setDeckGain(command.deck, command.gain);
+    case Command::Type::DeckGain:
+        return validGainCommand(command) && setDeckGain(command.deck, gainCommandTarget(command, deckGain(command.deck)));
     case Command::Type::EqGain: return setEqGainDb(command.deck, command.band, command.eqGainDb);
-    case Command::Type::MasterGain: return setMasterGain(command.gain);
+    case Command::Type::MasterGain:
+        return validGainCommand(command) && setMasterGain(gainCommandTarget(command, masterGain_));
     case Command::Type::Crossfader: return setCrossfader(command.gain);
     case Command::Type::CrossfaderStep:
         if (!std::isfinite(command.gain) || std::abs(command.gain) > 1.F) return false;
@@ -757,7 +769,8 @@ bool RenderCore::apply(const Command& command) noexcept
     case Command::Type::CueOn: return setCueSelected(command.deck, true);
     case Command::Type::CueOff: return setCueSelected(command.deck, false);
     case Command::Type::CueToggle: return setCueSelected(command.deck, !isCueSelected(command.deck));
-    case Command::Type::CueGain: return setCueGain(command.gain);
+    case Command::Type::CueGain:
+        return validGainCommand(command) && setCueGain(gainCommandTarget(command, cueGain_));
     case Command::Type::Jog: return jog(command.deck, command.deltaFrames);
     case Command::Type::StemGain: return setStemGain(command.deck, command.stem, command.gain);
     case Command::Type::RetrySource: return retrySource(command.deck);
@@ -858,7 +871,7 @@ bool RenderCore::remixCue(CueBlock& held, std::span<const Command> commands, std
     using Type = Command::Type;
     for (const auto& command : commands) {
         if (command.type == Type::CueGain) {
-            if (!std::isfinite(command.gain) || command.gain < 0.F || command.gain > 1.F)
+            if (!validGainCommand(command))
                 return false;
         } else if ((command.type != Type::CueOn && command.type != Type::CueOff && command.type != Type::CueToggle) ||
                    command.deck >= deckCount || !decks_[command.deck].source.frames) {
