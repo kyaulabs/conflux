@@ -62,6 +62,15 @@ def _window_contributes_to_seek(window, frame):
     return _first_contributing_window(frame) <= window <= frame // HOP
 
 
+def bundled_openvino_runtime(runtime, backend):
+    if backend == "cpu" and runtime is not None:
+        path = Path(runtime).resolve()
+        if (path.parent == Path(__file__).resolve().parent
+                and path.name in ("openvino_runtime.py", "conflux-stem-runtime-openvino")):
+            return path
+    return None
+
+
 class NativeRuntime:
     """Bounded JSONL/raw-file bridge to tools/runtime/htdemucs_segment.cpp."""
 
@@ -99,12 +108,9 @@ class NativeRuntime:
                                         ("OMP_WAIT_POLICY", "GOMP_SPINCOUNT") if key in environment}
             command = [str(runtime), "--model", str(model), "--backend", backend,
                        "--threads", str(threads)]
-            if backend == "cpu":
-                runtime_path = Path(runtime).resolve()
-                if (runtime_path.parent == Path(__file__).resolve().parent
-                        and runtime_path.name in ("openvino_runtime.py", "conflux-stem-runtime-openvino")):
-                    # The bundled script needs the same Python environment as its supervisor.
-                    command = [sys.executable, "-B", *command]
+            if bundled_openvino_runtime(runtime, backend) is not None:
+                # The bundled script needs the same Python environment as its supervisor.
+                command = [sys.executable, "-B", *command]
             self.process = subprocess.Popen(
                 command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=self.stderr if max_stderr_bytes is None else subprocess.PIPE,

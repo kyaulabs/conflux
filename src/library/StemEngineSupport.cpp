@@ -324,11 +324,28 @@ bool OwnedStemProcess::finish() noexcept
         return groupsGone_;
     }
 
-void validateDescription(const QJsonObject& object, const EngineFiles& files)
+bool bundledOpenVino(const StemEngine& engine, const EngineFiles& files)
 {
+    const QFileInfo runtime(files[3].path);
+    return engine.backend == "cpu" && runtime.absolutePath() == QFileInfo(files[2].path).absolutePath() &&
+        (runtime.fileName() == "openvino_runtime.py" || runtime.fileName() == "conflux-stem-runtime-openvino");
+}
+
+static bool validRuntimeRevision(const QJsonValue& value)
+{
+    const auto revision = value.toString().toLatin1();
+    return revision.size() == 40 && std::ranges::all_of(revision, [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+void validateDescription(const QJsonObject& object, const StemEngine& engine, const EngineFiles& files)
+{
+    const auto bundled = bundledOpenVino(engine, files);
     const auto version = object.value("numpy_version").toString();
     const QJsonObject input{{"format", "f32le"}, {"sample_rate", 44100}, {"channels", 2}};
-    if (object.size() != 10 || object.value("schema") != QJsonValue(1) ||
+    if (object.size() != (bundled ? 11 : 10) || object.value("schema") != QJsonValue(1) ||
+        (bundled && !validRuntimeRevision(object.value("runtime_revision"))) ||
         object.value("helper_sha256") != files[1].identity.value("sha256") ||
         object.value("worker_sha256") != files[2].identity.value("sha256") || version.isEmpty() || version.size() > 128 ||
         object.value("input").toObject() != input || object.value("window_frames") != QJsonValue(343980) ||
@@ -338,18 +355,17 @@ void validateDescription(const QJsonObject& object, const EngineFiles& files)
         throw std::invalid_argument("Stem exporter description differs from its fixed contract or source identities");
 }
 
-void validateRuntimeReady(const QJsonObject& ready, const StemEngine& engine)
+void validateRuntimeReady(const QJsonObject& ready, const StemEngine& engine, const QJsonObject& description)
 {
     QJsonArray roles;
     for (const auto* role : stemRoles) roles.append(QString::fromLatin1(role));
-    const auto revision = ready.value("revision").toString().toLatin1();
-    const bool revisionValid = revision.size() == 40 && std::ranges::all_of(revision, [](char c) {
-        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-    });
+    const auto revision = ready.value("revision");
     if (ready.size() != 9 || ready.value("sample_rate") != QJsonValue(44100) || ready.value("channels") != QJsonValue(2) ||
         ready.value("segment_frames") != QJsonValue(343980) || ready.value("stems").toArray() != roles ||
         ready.value("backend") != QJsonValue(engine.backend) || ready.value("threads") != QJsonValue(engine.threads) ||
-        !revisionValid || (ready.value("weight_storage") != QJsonValue("native") && ready.value("weight_storage") != QJsonValue("f32")) ||
+        !validRuntimeRevision(revision) ||
+        (description.contains("runtime_revision") && description.value("runtime_revision") != revision) ||
+        (ready.value("weight_storage") != QJsonValue("native") && ready.value("weight_storage") != QJsonValue("f32")) ||
         (ready.value("fence_wait_mode") != QJsonValue("blocking") && ready.value("fence_wait_mode") != QJsonValue("upstream-hybrid")))
         throw std::invalid_argument("Stem export runtime ready contract differs");
 }
