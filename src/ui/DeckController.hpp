@@ -314,6 +314,7 @@ private:
     void retired();
     void recordingStarted();
     void recordingFinished();
+    bool requestRecordingStop(const QString& outputError = {});
     void pollRecording();
     void finalizeRecording();
     void poll();
@@ -395,6 +396,7 @@ private:
     std::shared_ptr<audio::StereoRecorder> recorder_;
     RecordingCompletion lastRecording_;
     QString recordingPath_, recordingStatus_ = "Idle", recordingError_;
+    QString recordingInterruption_;
     bool recordingStopRequested_ = false;
     bool recordingStartPending_ = false, recordingFinalizationPending_ = false;
     QTimer pollTimer_;
