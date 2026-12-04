@@ -9,6 +9,7 @@ import json
 import os
 import signal
 from pathlib import Path
+from runpy import run_path
 import stat
 import subprocess
 import sys
@@ -133,6 +134,36 @@ class NativeRuntimeConstructionTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory(prefix="conflux-native-init-test-")
         self.root = Path(self.directory.name)
         self.addCleanup(self.directory.cleanup)
+
+    def test_bundled_openvino_uses_supervisor_python(self):
+        installed = self.root / "installed"
+        installed.mkdir()
+        worker_path = installed / "worker.py"
+        worker_path.write_bytes(Path(sys.modules[NativeRuntime.__module__].__file__).read_bytes())
+        runtime_type = run_path(str(worker_path))["NativeRuntime"]
+        runtime_path = installed / "conflux-stem-runtime-openvino"
+        runtime_path.write_text(f"""#!/usr/bin/env python3
+import json
+import sys
+print(json.dumps({{"event": "ready", "sample_rate": {RATE}, "channels": {CHANNELS},
+                  "segment_frames": {WINDOW}, "stems": {list(STEMS)!r},
+                  "interpreter": sys.executable}}), flush=True)
+sys.stdin.readline()
+""")
+        runtime_path.chmod(0o700)
+
+        system_bin = self.root / "system-bin"
+        system_bin.mkdir()
+        other_python = system_bin / "python3"
+        other_python.write_text("#!/bin/sh\nexit 78\n")
+        other_python.chmod(0o700)
+        with patch.dict(os.environ, {"PATH": str(system_bin)}):
+            runtime = runtime_type(runtime_path, self.root / "model", "cpu", 1, 2)
+            try:
+                self.assertEqual(runtime.start()["interpreter"], sys.executable)
+            finally:
+                runtime.close()
+        self.assertEqual(runtime.shutdown_result, {"exit_code": 0, "kill_requested": False})
 
     def resources(self):
         # Keep strong references after the failed constructor, so GC/finalizers
@@ -1831,6 +1862,7 @@ class WorkerTest(unittest.TestCase):
         script = r"""
 import os
 from pathlib import Path
+from runpy import run_path
 import sys
 import time
 import unittest

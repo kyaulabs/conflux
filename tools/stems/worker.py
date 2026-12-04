@@ -21,6 +21,7 @@ from pathlib import Path
 import selectors
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -96,10 +97,16 @@ class NativeRuntime:
                 environment.update(OMP_WAIT_POLICY="PASSIVE", GOMP_SPINCOUNT="0")
             self.process_environment = {key: environment[key] for key in
                                         ("OMP_WAIT_POLICY", "GOMP_SPINCOUNT") if key in environment}
+            command = [str(runtime), "--model", str(model), "--backend", backend,
+                       "--threads", str(threads)]
+            if backend == "cpu":
+                runtime_path = Path(runtime).resolve()
+                if (runtime_path.parent == Path(__file__).resolve().parent
+                        and runtime_path.name in ("openvino_runtime.py", "conflux-stem-runtime-openvino")):
+                    # The bundled script needs the same Python environment as its supervisor.
+                    command = [sys.executable, "-B", *command]
             self.process = subprocess.Popen(
-                [str(runtime), "--model", str(model), "--backend", backend,
-                 "--threads", str(threads)], stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=self.stderr if max_stderr_bytes is None else subprocess.PIPE,
                 bufsize=0, env=environment)
             if max_stderr_bytes is not None:
