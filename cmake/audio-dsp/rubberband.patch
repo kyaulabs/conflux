@@ -4,17 +4,17 @@
 +
 +#if (defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)))
 +#include <immintrin.h>
-+#define RUBBERBAND_AVX2_MEDIAN9 1
++#define RUBBERBAND_AVX_MEDIAN9 1
 +#endif
 @@ -72,0 +78,6 @@
-+#ifdef RUBBERBAND_AVX2_MEDIAN9
++#ifdef RUBBERBAND_AVX_MEDIAN9
 +        if (m_parameters.horizontalFilterLength == 9 && n > 0 &&
-+            __builtin_cpu_supports("avx2")) {
++            __builtin_cpu_supports("avx")) {
 +            m_horizontalHistory.resize(std::size_t(n) * 9U);
 +        }
 +#endif
 @@ -106,0 +118,3 @@
-+#ifdef RUBBERBAND_AVX2_MEDIAN9
++#ifdef RUBBERBAND_AVX_MEDIAN9
 +        m_historyHead = m_historyFill = 0;
 +#endif
 @@ -116,7 +130,28 @@
@@ -25,7 +25,7 @@
 -
 -        v_copy(m_vf, mag, n);
 -        MovingMedian<process_t>::filter(*m_vFilter, m_vf, n);
-+#ifdef RUBBERBAND_AVX2_MEDIAN9
++#ifdef RUBBERBAND_AVX_MEDIAN9
 +        bool historyReady = false;
 +        if (!m_horizontalHistory.empty()) {
 +            v_copy(m_horizontalHistory.data() + std::size_t(m_historyHead) * n, mag, n);
@@ -44,7 +44,7 @@
 +            }
 +        }
 +
-+#ifdef RUBBERBAND_AVX2_MEDIAN9
++#ifdef RUBBERBAND_AVX_MEDIAN9
 +        if (!m_horizontalHistory.empty() && m_parameters.verticalFilterLength == 10 && n >= 10) {
 +            vertical10(mag, m_vf, n);
 +        } else
@@ -54,12 +54,12 @@
 +            MovingMedian<process_t>::filter(*m_vFilter, m_vf, n);
 +        }
 @@ -147,0 +183,120 @@
-+#ifdef RUBBERBAND_AVX2_MEDIAN9
++#ifdef RUBBERBAND_AVX_MEDIAN9
 +    std::vector<process_t> m_horizontalHistory;
 +    int m_historyHead = 0;
 +    int m_historyFill = 0;
 +
-+    __attribute__((target("avx2")))
++    __attribute__((target("avx,no-avx2")))
 +    static inline void medianOrder(__m256d &low, __m256d &high)
 +    {
 +        const auto minimum = _mm256_min_pd(low, high);
@@ -67,7 +67,7 @@
 +        low = minimum;
 +    }
 +
-+    __attribute__((target("avx2")))
++    __attribute__((target("avx,no-avx2")))
 +    static void median9(const process_t *history, process_t *output, int n)
 +    {
 +        // Each SIMD lane is a different frequency bin. Time samples are
@@ -126,7 +126,7 @@
 +        return *median;
 +    }
 +
-+    __attribute__((target("avx2")))
++    __attribute__((target("avx,no-avx2")))
 +    static void vertical10(const process_t* mag, process_t* output, int n)
 +    {
 +        int i = 0;
@@ -176,7 +176,7 @@
 +#endif
 @@ -163 +318,3 @@
 -#endif
-+#undef RUBBERBAND_AVX2_MEDIAN9
++#undef RUBBERBAND_AVX_MEDIAN9
 +
 +#endif
 --- a/src/finer/Peak.h
@@ -189,7 +189,7 @@
 +
 +#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 +#include <immintrin.h>
-+#define RUBBERBAND_AVX2_PEAKS
++#define RUBBERBAND_AVX_PEAKS
 +#endif
 @@ -76,18 +84,37 @@
 -        for (int i = rangeStart; i < n; ++i) {
@@ -255,11 +255,11 @@
 +        return false;
 +    }
 +
-+#ifdef RUBBERBAND_AVX2_PEAKS
++#ifdef RUBBERBAND_AVX_PEAKS
 +    bool findVectorPeaks(const double *v, std::greater<double>, int start, int end,
 +                         int radius, int &numPeaks)
 +    {
-+        if (end - start < 16 || !__builtin_cpu_supports("avx2")) return false;
++        if (end - start < 16 || !__builtin_cpu_supports("avx")) return false;
 +        switch (radius) {
 +        case 1: numPeaks = scan<1>(v, start, end); return true;
 +        case 2: numPeaks = scan<2>(v, start, end); return true;
@@ -270,7 +270,7 @@
 +    }
 +
 +    template <int Radius>
-+    __attribute__((target("avx2")))
++    __attribute__((target("avx,no-avx2")))
 +    int scan(const double *v, int start, int end)
 +    {
 +        int found = 0;
@@ -305,3 +305,83 @@
 +    }
 +#endif
 +
+--- a/src/finer/PhaseAdvance.h
++++ b/src/finer/PhaseAdvance.h
+@@ -34,0 +35,54 @@
++
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++#include <immintrin.h>
++
++namespace RubberBand {
++
++__attribute__((target("avx,no-avx2,no-fma")))
++inline void advancePhaseRange(double *unlocked, const double *phase,
++                             const double *previousInput, const double *previousOutput,
++                             int lowest, int highest, double omegaFactor, double ratio)
++{
++    const __m256d pi = _mm256_set1_pd(M_PI);
++    const __m256d negativeTurn = _mm256_set1_pd(-2.0 * M_PI);
++    const __m256d perBin = _mm256_set1_pd(omegaFactor);
++    const __m256d stretch = _mm256_set1_pd(ratio);
++    int bin = lowest;
++    for (; bin + 3 <= highest; bin += 4) {
++        const __m256d indices = _mm256_setr_pd(bin, bin + 1, bin + 2, bin + 3);
++        const __m256d omega = _mm256_mul_pd(perBin, indices);
++        const __m256d expected = _mm256_add_pd(_mm256_loadu_pd(previousInput + bin), omega);
++        const __m256d shift = _mm256_add_pd(_mm256_sub_pd(_mm256_loadu_pd(phase + bin), expected), pi);
++        // Keep the scalar divide, floor, multiply, subtraction and addition.
++        // A reciprocal, reassociation or fused multiply can change rounding.
++        const __m256d period = _mm256_floor_pd(_mm256_div_pd(shift, negativeTurn));
++        const __m256d error = _mm256_add_pd(_mm256_sub_pd(shift, _mm256_mul_pd(negativeTurn, period)), pi);
++        const __m256d advance = _mm256_mul_pd(stretch, _mm256_add_pd(omega, error));
++        const __m256d result = _mm256_add_pd(_mm256_loadu_pd(previousOutput + bin), advance);
++        _mm256_storeu_pd(unlocked + bin, result);
++    }
++    for (; bin <= highest; ++bin) {
++        const double omega = omegaFactor * double(bin);
++        const double expected = previousInput[bin] + omega;
++        const double error = princarg(phase[bin] - expected);
++        unlocked[bin] = previousOutput[bin] + ratio * (omega + error);
++    }
++}
++
++__attribute__((target("avx,no-avx2,no-fma")))
++inline void wrapOutputPhase(double *phase, int low, int high)
++{
++    const auto pi = _mm256_set1_pd(M_PI);
++    const auto negativeTurn = _mm256_set1_pd(-2.0 * M_PI);
++    int bin = low;
++    for (; bin + 3 <= high; bin += 4) {
++        const auto shift = _mm256_add_pd(_mm256_loadu_pd(phase + bin), pi);
++        const auto period = _mm256_floor_pd(_mm256_div_pd(shift, negativeTurn));
++        const auto wrapped = _mm256_add_pd(_mm256_sub_pd(shift, _mm256_mul_pd(negativeTurn, period)), pi);
++        _mm256_storeu_pd(phase + bin, wrapped);
++    }
++    for (; bin <= high; ++bin) phase[bin] = princarg(phase[bin]);
++}
++
++} // namespace RubberBand
++#endif
+@@ -177,0 +232,3 @@
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++        const bool vectorPhase = __builtin_cpu_supports("avx");
++#endif
+@@ -178,0 +236,7 @@
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++            if (vectorPhase) {
++                advancePhaseRange(m_unlocked[c], phase[c], m_prevInPhase[c],
++                                  m_prevOutPhase[c], lowest, highest, omegaFactor, ratio);
++                continue;
++            }
++#endif
+@@ -232,0 +297,3 @@
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++                outPhase[c][i] = vectorPhase ? ph : princarg(ph);
++#else
+@@ -234 +301,5 @@
+-            }
++#endif
++            }
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++            if (vectorPhase) wrapOutputPhase(outPhase[c], lowest, highest);
++#endif
