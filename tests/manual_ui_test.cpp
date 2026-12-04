@@ -393,10 +393,14 @@ public:
         decks_[deck] = state;
         emit stateChanged();
     }
-    Q_INVOKABLE void setStemGain(int deck, int stem, double gain)
+    Q_INVOKABLE void setStemGain(int deck, int stem, double gain, bool relative = false)
     {
-        calls.append(QVariantMap{{"action", "stemGain"}, {"deck", deck}, {"stem", stem}, {"value", gain}});
-        if (acknowledgeNumeric_) snapshotStemGain(deck, stem, gain);
+        calls.append(QVariantMap{{"action", relative ? "stemGainStep" : "stemGain"}, {"deck", deck}, {"stem", stem},
+                                 {relative ? "delta" : "value", gain}});
+        if (acknowledgeNumeric_) {
+            const auto accepted = decks_[deck].toMap()["stemGains"].toList()[stem].toDouble();
+            snapshotStemGain(deck, stem, relative ? std::clamp(accepted + gain, 0., 1.) : gain);
+        }
     }
     void snapshotEqGain(int deck, int band, double db)
     {
@@ -411,6 +415,15 @@ public:
     {
         calls.append(QVariantMap{{"action", "eq"}, {"deck", deck}, {"band", band}, {"value", db}});
         if (acknowledgeNumeric_) snapshotEqGain(deck, band, db);
+    }
+    Q_INVOKABLE void stepEqGain(int deck, int band, double delta)
+    {
+        calls.append(QVariantMap{{"action", "eqStep"}, {"deck", deck}, {"band", band}, {"delta", delta}});
+        if (acknowledgeNumeric_) {
+            const auto db = decks_[deck].toMap()["eqGainDb"].toList()[band].toDouble();
+            const auto position = std::clamp(.5 + db / (db <= 0. ? 52. : 12.) + delta, 0., 1.);
+            snapshotEqGain(deck, band, (position - .5) * (position <= .5 ? 52. : 12.));
+        }
     }
     void snapshotDeckGain(int deck, double gain)
     {
@@ -4584,6 +4597,66 @@ private slots:
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
+    void rapidEqAndStemKeysComposeBeforeAcknowledgement_data()
+    {
+        QTest::addColumn<QByteArray>("object");
+        QTest::addColumn<int>("deck");
+        QTest::addColumn<int>("index");
+        QTest::addColumn<bool>("eq");
+        QTest::newRow("deck A high EQ crosses neutral") << QByteArray("deck0EqHI") << 0 << 2 << true;
+        QTest::newRow("deck B low EQ crosses neutral") << QByteArray("deck1EqLOW") << 1 << 0 << true;
+        QTest::newRow("prepared stem") << QByteArray("deck0Stem0Gain") << 0 << 0 << false;
+        QTest::newRow("live stem") << QByteArray("deck1Stem3Gain") << 1 << 3 << false;
+    }
+
+    void rapidEqAndStemKeysComposeBeforeAcknowledgement()
+    {
+        QFETCH(QByteArray, object);
+        QFETCH(int, deck);
+        QFETCH(int, index);
+        QFETCH(bool, eq);
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setOverviewStem(0, "drums");
+        ui_->endpoint.setOverviewStem(1, "source");
+        ui_->endpoint.setReady(true);
+        if (eq) ui_->endpoint.snapshotEqGain(deck, index, -.52);
+        else ui_->endpoint.snapshotStemGain(deck, index, .4);
+        ui_->endpoint.setNumericAcknowledgement(false);
+        auto* control = ui_->item(object.constData());
+        QVERIFY(control);
+        QTRY_VERIFY(control->isVisible() && control->isEnabled());
+        control->forceActiveFocus();
+        QTRY_VERIFY(control->hasActiveFocus());
+        const auto initial = control->property("value").toDouble();
+        for (const auto key : {Qt::Key_Right, Qt::Key_Right, Qt::Key_Left, Qt::Key_Right})
+            QTest::keyClick(ui_->window, key);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        QCOMPARE(control->property("value").toDouble(), initial);
+        double rendered = initial;
+        const QString action = eq ? QString("eq") : QString("stemGain");
+        for (const auto& entry : ui_->endpoint.calls) {
+            const auto call = entry.toMap();
+            QCOMPARE(call["deck"].toInt(), deck);
+            QCOMPARE(call[eq ? "band" : "stem"].toInt(), index);
+            if (call["action"] == action + "Step")
+                rendered = std::clamp(rendered + call["delta"].toDouble(), 0., 1.);
+            else {
+                QCOMPARE(call["action"].toString(), action);
+                const auto amount = call["value"].toDouble();
+                rendered = eq ? .5 + amount / (amount <= 0. ? 52. : 12.) : amount;
+            }
+        }
+        QVERIFY2(std::abs(rendered - (initial + .02)) < 1e-6,
+                 qPrintable(QString("Four presses from %1 produced %2 instead of %3")
+                            .arg(initial).arg(rendered).arg(initial + .02)));
+        if (eq) ui_->endpoint.snapshotEqGain(deck, index, (rendered - .5) * (rendered <= .5 ? 52. : 12.));
+        else ui_->endpoint.snapshotStemGain(deck, index, rendered);
+        QTRY_VERIFY(std::abs(control->property("value").toDouble() - rendered) < 1e-6);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        QVERIFY(ui_->warnings.isEmpty());
+    }
+
     void channelEqPointerAndKeyboardKeepHeldAcknowledgement_data()
     {
         QTest::addColumn<int>("deck");
@@ -4652,7 +4725,9 @@ private slots:
         QTest::keyClick(ui_->window, Qt::Key_Right);
         ++count;
         QTRY_COMPARE(ui_->endpoint.calls.size(), count);
-        QVERIFY(std::abs(ui_->endpoint.calls.last().toMap()["value"].toDouble() - .12) < 1e-9);
+        const auto step = ui_->endpoint.calls.last().toMap();
+        QCOMPARE(step["action"].toString(), QString("eqStep"));
+        QCOMPARE(step["delta"].toDouble(), .01);
         QTRY_COMPARE(dial->property("value").toDouble(), .5);
         QTest::keyClick(ui_->window, Qt::Key_Home);
         ++count;
@@ -6901,10 +6976,11 @@ private slots:
         QTest::keyClick(ui_->window, Qt::Key_Right);
         QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
         const auto keyboard = ui_->endpoint.calls.last().toMap();
-        QCOMPARE(keyboard["action"].toString(), QString("stemGain"));
+        QCOMPARE(keyboard["action"].toString(), QString("stemGainStep"));
         QCOMPARE(keyboard["deck"].toInt(), 0);
         QCOMPARE(keyboard["stem"].toInt(), 0);
-        QVERIFY(std::abs(keyboard["value"].toDouble() - .41) < 1e-6);
+        QCOMPARE(keyboard["delta"].toDouble(), .01);
+        QVERIFY(std::abs(drums->property("value").toDouble() - .41) < 1e-6);
         const auto point = vocals->mapToScene(QPointF(vocals->width() * .3, 32)).toPoint();
         QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
         QTRY_VERIFY(ui_->endpoint.calls.size() > 1);

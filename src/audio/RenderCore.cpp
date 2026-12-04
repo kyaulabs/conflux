@@ -48,6 +48,16 @@ float gainCommandTarget(const RenderCore::Command& command, float accepted) noex
 {
     return command.relativeGain ? std::clamp(accepted + command.gain, 0.F, 1.F) : command.gain;
 }
+
+float steppedEqDb(const RenderCore::Command& command, float acceptedDb) noexcept
+{
+    // Half the knob travel maps to cut and the other half maps to boost.
+    constexpr auto cut = -2.F * ChannelEq::minGainDb;
+    constexpr auto boost = 2.F * ChannelEq::maxGainDb;
+    const float current = .5F + acceptedDb / (acceptedDb <= 0.F ? cut : boost);
+    const float offset = gainCommandTarget(command, current) - .5F;
+    return offset * (offset <= 0.F ? cut : boost);
+}
 } // namespace
 
 RenderCore::RenderCore(bool tone) : audible_(tone)
@@ -755,7 +765,11 @@ bool RenderCore::apply(const Command& command) noexcept
     case Command::Type::Seek: return seek(command.deck, command.frame);
     case Command::Type::DeckGain:
         return validGainCommand(command) && setDeckGain(command.deck, gainCommandTarget(command, deckGain(command.deck)));
-    case Command::Type::EqGain: return setEqGainDb(command.deck, command.band, command.eqGainDb);
+    case Command::Type::EqGain:
+        if (!command.relativeGain)
+            return setEqGainDb(command.deck, command.band, command.eqGainDb);
+        return validGainCommand(command) && setEqGainDb(command.deck, command.band,
+            steppedEqDb(command, eqGainDb(command.deck, command.band)));
     case Command::Type::MasterGain:
         return validGainCommand(command) && setMasterGain(gainCommandTarget(command, masterGain_));
     case Command::Type::Crossfader: return setCrossfader(command.gain);
@@ -772,7 +786,9 @@ bool RenderCore::apply(const Command& command) noexcept
     case Command::Type::CueGain:
         return validGainCommand(command) && setCueGain(gainCommandTarget(command, cueGain_));
     case Command::Type::Jog: return jog(command.deck, command.deltaFrames);
-    case Command::Type::StemGain: return setStemGain(command.deck, command.stem, command.gain);
+    case Command::Type::StemGain:
+        return validGainCommand(command) && setStemGain(command.deck, command.stem,
+            gainCommandTarget(command, stemGain(command.deck, command.stem)));
     case Command::Type::RetrySource: return retrySource(command.deck);
     case Command::Type::LoopIn: return loopIn(command.deck);
     case Command::Type::LoopOut: return loopOut(command.deck);
