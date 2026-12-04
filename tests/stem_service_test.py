@@ -1006,6 +1006,57 @@ class ServiceTest(unittest.TestCase):
         harness.event("accepted", identifier=harness.ack(cached))
         harness.close_clean()
 
+    def test_rewind_retains_earlier_completed_hops_when_cache_has_room(self):
+        calls = []
+
+        class Backend:
+            def start(self):
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                calls.append(request_id)
+                return np.repeat(samples[None], len(STEMS), axis=0), {}
+
+            def close(self):
+                pass
+
+        def factory(*args, **kwargs):
+            return StemWorker(*args, **(kwargs | {"_backend_factory": lambda *_: Backend()}))
+
+        windows = 8
+        tail = (windows - 1) * HOP
+        target = 2 * HOP + 17
+        harness = Harness(self, frames=windows * HOP - 137, worker_factory=factory).start()
+        harness.event("ready")
+        load = harness.event("accepted", identifier=harness.send("load", frame=tail))
+        last = harness.event("chunk")
+        self.assertEqual((last["generation"], last["frame_start"]), (load["generation"], tail))
+        harness.event("accepted", identifier=harness.ack(last))
+        self.assertEqual(harness.event("complete")["generation"], load["generation"])
+
+        def rewind():
+            control = harness.event("accepted", identifier=harness.send("seek", frame=target))
+            received = []
+            for index in range(2, windows):
+                chunk = harness.event("chunk")
+                self.assertEqual((chunk["generation"], chunk["frame_start"]),
+                                 (control["generation"], max(target, index * HOP)))
+                checksum = digest(harness.directory / chunk["file"])
+                self.assertEqual(checksum, chunk["sha256"])
+                received.append((chunk["request_id"], checksum))
+                harness.event("accepted", identifier=harness.ack(chunk))
+            self.assertEqual(harness.event("complete")["generation"], control["generation"])
+            return received
+
+        first = rewind()
+        self.assertEqual(first[-1], (last["request_id"], last["sha256"]))
+        previous_calls = calls.copy()
+        second = rewind()
+        self.assertEqual([checksum for _, checksum in first], [checksum for _, checksum in second])
+        self.assertEqual(calls, previous_calls)
+        self.assertEqual(second, first)
+        self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+
     def test_obsolete_failure_after_cached_completion_keeps_the_rewind_bit_exact(self):
         entered, release, reaped = threading.Event(), threading.Event(), threading.Event()
         restart_entered, restart_release = threading.Event(), threading.Event()
