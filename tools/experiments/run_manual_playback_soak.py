@@ -258,7 +258,7 @@ def live_timing_passes(observations):
 
 
 HOUR_CACHED_SOURCE = (1031940, 1123201)
-HOUR_FRESH_SOURCE = (4127760, 4492801)
+HOUR_FRESH_SOURCES = ((4127760, 4492801), (5933655, 6458401))
 HOUR_SCREEN_SECONDS = 540
 STEM_HOP_FRAMES = 257985
 
@@ -306,8 +306,7 @@ def hour_inference_coverage(native, observations, geometry):
             fresh[generation].add(start)
     if len(request_ids) != observations.get("inferred_service_hops", {}).get("count"):
         raise RuntimeError("Hour qualification: fresh replay timing evidence differs")
-    # Sixteen windows force new work with the tested one-opening/seven-recent
-    # window cache. Require fresh coverage in each entire measured replay,
+    # Require fresh coverage in each entire measured replay,
     # giving the initial partial generation and terminal drain no credit.
     counts = [len(windows) for windows in fresh.values()]
     minimum = geometry[0] // STEM_HOP_FRAMES // 2
@@ -347,7 +346,7 @@ def validate_hour_result(native, observations, background=False, *, screen=False
         check(isinstance(coverage, dict) and coverage.get("visible_ui_qualification_eligible", True) is True,
               "background UI evidence cannot enter visible qualification")
     geometry = native["setup"]["input_frames"], native["setup"]["output_frames"]
-    sources = (HOUR_FRESH_SOURCE,) if screen else (HOUR_CACHED_SOURCE, HOUR_FRESH_SOURCE)
+    sources = HOUR_FRESH_SOURCES if screen else (HOUR_CACHED_SOURCE, *HOUR_FRESH_SOURCES)
     check(geometry in sources and native["peer"]["frames"] == 480 * 48000,
           "changed source/peer geometry")
     check(native["measurement_intervals_closed"] and native["last_recovery_complete"], "open measurement/control")

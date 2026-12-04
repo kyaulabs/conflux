@@ -512,15 +512,14 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
             {"source_sha256", sha(context.sourceSha256)}, {"input_sha256", sha(context.inputSha256)}, {"model_sha256", sha(context.modelSha256)},
             {"runtime_sha256", sha(context.runtimeSha256)}, {"service_sha256", sha(context.serviceSha256)}};
         constexpr std::uint64_t legacyHourInputFrames = 1031940, legacyHourOutputFrames = 1123201;
-        constexpr std::uint64_t freshHourInputFrames = 4127760, freshHourOutputFrames = 4492801;
         if (hourWorkload) {
-            const bool fresh = context.inputFrames44100 == freshHourInputFrames &&
-                context.outputFrames48000 == freshHourOutputFrames;
+            const bool fresh = (context.inputFrames44100 == 4127760 && context.outputFrames48000 == 4492801) ||
+                (context.inputFrames44100 == 5933655 && context.outputFrames48000 == 6458401);
             const bool legacy = context.inputFrames44100 == legacyHourInputFrames &&
                 context.outputFrames48000 == legacyHourOutputFrames;
             require(fresh || (!hourScreen && legacy),
-                hourScreen ? "The hour screen requires the 93.6-second fresh-replay source geometry" :
-                    "Hour mode requires the measured 23.4-second playback or 93.6-second fresh-replay source geometry");
+                hourScreen ? "The hour screen requires the 16- or 23-window fresh-replay source geometry" :
+                    "Hour mode requires the measured 23.4-second playback or 16- or 23-window fresh-replay source geometry");
         } else {
             require(context.outputFrames48000 && context.outputFrames48000 <= 48000ULL * 30,
                 "Use a bounded short source for EOF/replay");
