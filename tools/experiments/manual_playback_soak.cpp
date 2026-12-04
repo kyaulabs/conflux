@@ -171,7 +171,10 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
     const bool hourWorkload = hour || hourScreen;
     const bool oneThread = mode == "--live-stems-hidden-one-thread";
     const bool hidden = oneThread || mode == "--live-stems-hidden";
-    const int runtimeThreads = oneThread ? 1 : 2;
+    const auto selectedBackend = qEnvironmentVariable("CONFLUX_TEST_STEM_BACKEND", QStringLiteral("vulkan"));
+    const bool openVinoCpu = selectedBackend == "cpu";
+    if (selectedBackend != "vulkan" && (!openVinoCpu || !hourScreen)) return 2;
+    const int runtimeThreads = openVinoCpu ? 4 : oneThread ? 1 : 2;
     const bool background = hidden || mode == "--live-stems-background" || mode == "--live-stems-hour-background" ||
         mode == "--live-stems-hour-screen-background";
     using UiPolicy = conflux::experiments::PlaybackUiPolicy;
@@ -216,7 +219,8 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
     conflux::library::StemEngine stem;
     stem.pythonExecutable = QString::fromLocal8Bit(argv[7]); stem.exporterPath = QString::fromLocal8Bit(argv[8]);
     stem.workerPath = QString::fromLocal8Bit(argv[9]); stem.runtimePath = QString::fromLocal8Bit(argv[11]);
-    stem.modelPath = QString::fromLocal8Bit(argv[12]); stem.backend = "vulkan"; stem.threads = runtimeThreads; stem.requestTimeout = 30; options.stemEngine = stem;
+    stem.modelPath = QString::fromLocal8Bit(argv[12]); stem.backend = selectedBackend; stem.threads = runtimeThreads;
+    stem.requestTimeout = 30; options.stemEngine = stem;
     options.stemServicePath = QString::fromLocal8Bit(argv[10]);
     conflux::DeckController controller(options);
     using Observations = conflux::library::LiveStemObservations;
@@ -514,12 +518,13 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
         constexpr std::uint64_t legacyHourInputFrames = 1031940, legacyHourOutputFrames = 1123201;
         if (hourWorkload) {
             const bool fresh = (context.inputFrames44100 == 4127760 && context.outputFrames48000 == 4492801) ||
-                (context.inputFrames44100 == 5933655 && context.outputFrames48000 == 6458401);
+                (context.inputFrames44100 == 5933655 && context.outputFrames48000 == 6458401) ||
+                (context.inputFrames44100 == 10319400 && context.outputFrames48000 == 11232001);
             const bool legacy = context.inputFrames44100 == legacyHourInputFrames &&
                 context.outputFrames48000 == legacyHourOutputFrames;
             require(fresh || (!hourScreen && legacy),
-                hourScreen ? "The hour screen requires the 16- or 23-window fresh-replay source geometry" :
-                    "Hour mode requires the measured 23.4-second playback or 16- or 23-window fresh-replay source geometry");
+                hourScreen ? "The hour screen requires the 16-, 23-, or 40-window fresh-replay source geometry" :
+                    "Hour mode requires the measured 23.4-second playback or 16-, 23-, or 40-window fresh-replay source geometry");
         } else {
             require(context.outputFrames48000 && context.outputFrames48000 <= 48000ULL * 30,
                 "Use a bounded short source for EOF/replay");
@@ -590,6 +595,7 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
             if (recovering && state.sourceFrame[0] > recoveryTarget && !state.buffering[0]) {
                 appendMeasuredInterval(state); recovering = false; replayPending = false; phase = "steady";
                 auto control = controls.last().toObject(); control["recovered_cursor_observed_ns"] = nowNs();
+                control["recovered_source_frame"] = qint64(state.sourceFrame[0]);
                 control["output_end"] = qint64(state.outputFrame); controls[controls.size() - 1] = control;
             }
             if (peerRecovering && nowNs() - peerIssuedNs >= 2000000000LL && controller.completedApplied() + state.applied >= peerAppliedTarget &&
@@ -876,7 +882,7 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
             if (!summary.counters.graphPositionObserved || summary.counters.graphDiscontinuities || summary.counters.xrunRecoveryFlags)
                 failure = "Hour driver continuity/recovery failed";
     }
-    result["configuration"] = QJsonObject{{"backend", "vulkan"}, {"threads", runtimeThreads}, {"request_timeout_seconds", 30},
+    result["configuration"] = QJsonObject{{"backend", selectedBackend}, {"threads", runtimeThreads}, {"request_timeout_seconds", 30},
         {"prime_bound_seconds", 60}, {"deck_a_gain", .25}, {"deck_b_gain", 1.0}, {"master_gain", .25}, {"stem_gains", QJsonArray{1, 1, 1, 1}}};
     result["last_recovery_complete"] = !recovering && !replayPending && !peerRecovering;
     result["setup"] = setup; result["load_issued_ns"] = loadIssuedNs; result["first_advance_observed_ns"] = firstAdvanceNs;
