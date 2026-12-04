@@ -850,14 +850,16 @@ class HourPlaybackTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.readiness(record)
 
-    def fixture(self, preparation_seconds=75, overlap=False, fresh=False, screen=False):
+    def fixture(self, preparation_seconds=75, overlap=False, fresh=False, screen=False,
+                *, expanded_replay=False):
         rate = 48000
         seconds_requested = soak.HOUR_SCREEN_SECONDS if screen else 3600
         begin = 123456
         finish = begin + seconds_requested * rate
         a_controls = [{"output_begin": begin + 10 * rate, "output_end": begin + 14 * rate}]
         if fresh:
-            for generation, seconds in enumerate(range(94, seconds_requested, 94), 5):
+            replay_period = 130 if expanded_replay else 94
+            for generation, seconds in enumerate(range(replay_period, seconds_requested, replay_period), 5):
                 issue = begin + seconds * rate
                 a_controls.append({"kind": "replay_recovery", "previous_generation": generation,
                                    "output_begin": issue, "output_end": issue + rate,
@@ -908,7 +910,8 @@ class HourPlaybackTest(unittest.TestCase):
                         "service_hops": {**soak.duration_stats([3000] * 199 + [5000]), "complete": True, "at_or_above_target": 1},
                         "chunk_phases": {"fields": {name: {"count": 200, "present_for_all_chunks": True} for name in soak.LIVE_PHASE_NAMES}}}
         if fresh:
-            native["setup"] = {"input_frames": 4127760, "output_frames": 4492801}
+            input_frames, output_frames = (5933655, 6458401) if expanded_replay else (4127760, 4492801)
+            native["setup"] = {"input_frames": input_frames, "output_frames": output_frames}
             epochs = {}
             hops = []
             for control in a_controls[1:]:
@@ -916,9 +919,9 @@ class HourPlaybackTest(unittest.TestCase):
                 issued = control["issued_ns"]
                 epochs[generation] = {"generation": generation, "target": 0, "final": True,
                                       "command_ns": issued + 1000000,
-                                      "converter_complete_ns": issued + 90000000000}
-                for window in range(1, 16):
-                    started = issued + window * 5700000000
+                                      "converter_complete_ns": issued + (replay_period - 4) * 1000000000}
+                for window in (range(12, 23) if expanded_replay else range(1, 16)):
+                    started = issued + window * (5500000000 if expanded_replay else 5700000000)
                     hops.append({"generation": generation, "input_first": window * 257985,
                                  "input_frames": 257985, "matching_worker_start_ns": started,
                                  "validated_ns": started + 3000000000})
@@ -1042,6 +1045,24 @@ class HourPlaybackTest(unittest.TestCase):
             soak.validate_hour_result(legacy, legacy_observations, screen=True)
         observations["inferred_service_hops"]["nearest_rank_p99_ms"] = 4095
         with self.assertRaisesRegex(RuntimeError, "p99"):
+            soak.validate_hour_result(native, observations, screen=True)
+
+    def test_expanded_replay_requires_eleven_fresh_windows_in_every_complete_pass(self):
+        native, observations = self.fixture(fresh=True, screen=True, expanded_replay=True)
+        receipt = soak.validate_hour_result(native, observations, screen=True)
+        self.assertEqual(receipt["fresh_nonopening_windows_by_complete_replay"], [11, 11, 11])
+        # One cached output in a complete pass remains a validated hop, but
+        # cannot supply the eleventh fresh request required by this fixture.
+        hop = next(row for row in observations["chunk_phases"]["hops"] if row["generation"] == 6)
+        hop["inference_reused"] = True
+        observations["inferred_service_hops"]["count"] -= 1
+        for name, phase in observations["chunk_phases"]["fields"].items():
+            if name != "overlap_ms":
+                phase["count"] -= 1
+        with self.assertRaisesRegex(RuntimeError, "lacks sustained fresh inference"):
+            soak.validate_hour_result(native, observations, screen=True)
+        native["setup"]["output_frames"] -= 1
+        with self.assertRaisesRegex(RuntimeError, "changed source/peer geometry"):
             soak.validate_hour_result(native, observations, screen=True)
 
     def test_public_qualification_gate_never_promotes_background_or_missing_cleanup(self):
