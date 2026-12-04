@@ -889,6 +889,37 @@ private slots:
         });
     }
 
+    void bundledRuntimeChangesCreateDistinctPreparedBanks()
+    {
+        checked([&] {
+            QTemporaryDir directory;
+            QVERIFY(directory.isValid());
+            const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
+            const auto revision = directory.filePath("runtime-revision");
+            wave(source, stemSamples(), 44100);
+            const auto engine = stemEngine(directory.path(), "bundled-cpu");
+            PreparedTrackStore store(root);
+            writeBytes(revision, QByteArray(40, 'a'));
+            auto first = store.prepareStemBank(source, engine);
+            QVERIFY(!first.cacheHit);
+            QVERIFY(store.prepareStemBank(source, engine).cacheHit);
+
+            writeBytes(revision, QByteArray(40, 'b'));
+            QVERIFY(!store.findPreparedStemBank(source, engine));
+            auto second = store.prepareStemBank(source, engine);
+            QVERIFY(!second.cacheHit);
+            QVERIFY(second.artifactKey != first.artifactKey);
+            QVERIFY(store.prepareStemBank(source, engine).cacheHit);
+            QVERIFY(store.findPreparedStemBank(source, engine, {}, first.artifactKey));
+
+            writeBytes(revision, QByteArray(40, 'c'));
+            writeBytes(directory.filePath("inconsistent-runtime"), "present");
+            QVERIFY(rejects<std::invalid_argument>([&] { store.prepareStemBank(source, engine); },
+                                                   "runtime ready contract"));
+            QCOMPARE(entries(root).size(), qsizetype(2));
+        });
+    }
+
     void vocalActivityUsesVerifiedSourceIntervals()
     {
         checked([&] {

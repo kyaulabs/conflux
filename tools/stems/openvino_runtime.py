@@ -239,8 +239,7 @@ def runtime_revision(openvino_version, numpy_version):
     return sha256(f"{IR_REVISION}\0{openvino_version}\0{numpy_version}".encode()).hexdigest()[:40]
 
 
-def serve(model, threads, cache):
-    graph, weights = model_bytes(model)
+def runtime_dependencies():
     try:
         import numpy as np
         import openvino as ov
@@ -248,6 +247,18 @@ def serve(model, threads, cache):
         raise RuntimeError("The optional CPU stem runtime requires OpenVINO and NumPy 2") from error
     if int(np.__version__.split(".", 1)[0]) < 2:
         raise RuntimeError("The OpenVINO stem runtime requires NumPy 2 for the FFT output buffer")
+    return np, ov
+
+
+def describe_revision():
+    """Identify the bundled CPU runtime without reading or compiling a model."""
+    np, ov = runtime_dependencies()
+    return runtime_revision(ov.get_version(), np.__version__)
+
+
+def serve(model, threads, cache):
+    graph, weights = model_bytes(model)
+    np, ov = runtime_dependencies()
     compiled = compile_cpu(ov, graph, weights, threads, cache)
     outputs = {tuple(port.shape): port for port in compiled.outputs}
     if set(outputs) != {FREQ_SHAPE, TIME_SHAPE}:

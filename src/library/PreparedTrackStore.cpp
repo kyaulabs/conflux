@@ -439,14 +439,16 @@ QJsonObject describeEngine(const StemEngine& engine, const EngineFiles& files, s
     for (const auto* key : {"OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"})
         environment.insert(QString::fromLatin1(key), QStringLiteral("1"));
     process.setProcessEnvironment(environment);
-    const auto output = process.run(files[0].invocation, {"-B", files[1].path, "--describe"}, stop,
+    QStringList arguments{"-B", files[1].path, "--describe"};
+    if (bundledOpenVino(engine, files)) arguments.append({"--backend", "cpu", "--runtime", files[3].path});
+    const auto output = process.run(files[0].invocation, arguments, stop,
         std::chrono::seconds(std::min(engine.maxSeconds, 5)), engine.maxDiagnosticBytes);
     verifyEngine(files, stop);
     if (output.size() > 4096) throw std::length_error("Stem description exceeds its byte budget");
     const auto document = QJsonDocument::fromJson(output);
     const auto object = document.object();
     if (!document.isObject()) throw std::invalid_argument("Stem description must be an object");
-    validateDescription(object, files);
+    validateDescription(object, engine, files);
     return object;
 }
 
@@ -459,7 +461,7 @@ void validateExport(const QJsonObject& object, const StemEngine& engine, const E
     const QJsonObject source{{"format", "f32le"}, {"sample_rate", 44100}, {"channels", 2},
         {"frames", double(frames)}, {"bytes", double(frames * frameBytes)}, {"sha256", QString::fromLatin1(inputDigest)}};
     const auto ready = object.value("runtime").toObject().value("ready").toObject();
-    validateRuntimeReady(ready, engine);
+    validateRuntimeReady(ready, engine, describe);
     auto runtime = files[3].identity;
     runtime.insert("ready", ready);
     const auto separation = object.value("separation").toObject();
@@ -733,7 +735,7 @@ std::optional<PreparedStemTrack> PreparedTrackStore::findPreparedStemBank(
             verifyUsed();
             return std::nullopt;
         }
-        validateDescription(describe, files);
+        validateDescription(describe, engine, files);
     }
     auto prepared = readStemEntry(entry.get(), manifest, sourceId, key, pipeline, engine, files, describe, limits_, stop);
     prepared.presentation = readTrackPresentation(source.get(), sourcePath, stop);

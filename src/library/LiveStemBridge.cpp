@@ -623,9 +623,10 @@ private:
         keys(value, {"v", "event", "generation", "describe", "source", "model", "runtime", "limits", "reservation_bytes"});
         require(!ready_ && integer(value.value("generation")) == 0, "Repeated or invalid stem ready");
         auto description = object(value.value("describe"));
-        require(description.size() == 11 && digest(description.value("service_sha256")) ==
+        require(digest(description.value("service_sha256")) ==
             job_->service.identity.value("sha256").toString().toLatin1(), "Stem service source identity differs");
-        description.remove("service_sha256"); validateDescription(description, job_->files);
+        description.remove("service_sha256");
+        validateDescription(description, job_->engine, job_->files);
         const QJsonObject expectedSource{{"format", "f32le"}, {"sample_rate", 44100}, {"channels", 2},
             {"frames", double(job_->inputFrames)}, {"bytes", double(job_->inputFrames * 8)}, {"sha256", QString::fromLatin1(job_->inputDigest)}};
         const QJsonObject expectedLimits{{"max_input_bytes", double(job_->inputFrames * 8)}, {"max_job_bytes", double(job_->serviceBytes)},
@@ -797,7 +798,7 @@ private:
             require(tag > runtimeGeneration_ && tag <= generation_ && digest(value.value("model_id")) == modelDigest(),
                     "Unknown or repeated runtime startup tag");
             auto ready = object(value.value("ready"));
-            validateRuntimeReady(ready, job_->engine);
+            validateRuntimeReady(ready, job_->engine, job_->preparedDescription);
             if (runtimeGeneration_) {
                 const auto retired = integer(value.value("replaces_generation"));
                 // Validated PCM from this seek stays usable across an older

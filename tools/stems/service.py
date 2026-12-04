@@ -68,8 +68,8 @@ def reservation_bytes(input_bytes, max_diagnostic_bytes=exporter.MAX_DIAGNOSTIC_
     return input_bytes + 2 * SLOT_BYTES + exporter.NATIVE_SPOOL_BYTES + max_diagnostic_bytes
 
 
-def describe():
-    result = exporter.describe()
+def describe(runtime=None, backend="vulkan"):
+    result = exporter.describe(runtime, backend)
     with ExitStack() as stack:
         result["service_sha256"] = exporter._PinnedFile(
             Path(__file__), 1024 * 1024, stack, None, time.monotonic() + 5).digest
@@ -191,13 +191,14 @@ class _Wire:
 
 
 class _Session:
-    def __init__(self, source, model, runtime, directory, wire, worker, pins):
+    def __init__(self, source, model, runtime, directory, wire, worker, pins, runtime_revision):
         self.source, self.model, self.runtime = source, model, runtime
         self.directory, self.wire, self.worker, self.pins = directory, wire, worker, pins
         self.frames = source.size // (CHANNELS * 4)
         self.generation = self.command_id = self.sequence = 0
         self.loaded = self.active = self.source_ready = self.completed = False
         self.runtime_ready = None
+        self.runtime_revision = runtime_revision
         self.runtime_generation = self.retired_fault = 0
         self.next_frame = 0
         self.leases = [None, None]
@@ -285,7 +286,8 @@ class _Session:
         kind = event.get("event")
         generation = event["generation"]
         if kind == "runtime_ready":
-            ready = exporter._ready(event, self.model.digest, self.worker.backend, self.worker.threads)
+            ready = exporter._ready(event, self.model.digest, self.worker.backend, self.worker.threads,
+                                    self.runtime_revision)
             receipt = {"event": "runtime", "worker_generation": generation,
                        "model_id": self.model.digest, "ready": ready}
             if self.runtime_ready is not None:
@@ -454,7 +456,7 @@ def serve_f32(source_f32, directory, runtime, model, *, backend="vulkan", thread
             raise ValueError("service exceeds whole-job byte reservation")
         model_pin = exporter._PinnedFile(model, exporter.MAX_ASSET_BYTES, stack, stop, deadline)
         runtime_pin = exporter._PinnedFile(runtime, exporter.MAX_ASSET_BYTES, stack, stop, deadline)
-        description = describe()
+        description = describe(runtime_pin.path, backend)
         pins = [source, model_pin, runtime_pin]
         for path in (Path(__file__), Path(exporter.__file__), Path(exporter.worker_module.__file__)):
             pins.append(exporter._PinnedFile(path, 1024 * 1024, stack, stop, deadline))
@@ -470,7 +472,8 @@ def serve_f32(source_f32, directory, runtime, model, *, backend="vulkan", thread
                 threads=threads, max_ready=1, request_timeout=limits.request_timeout,
                 _backend_factory=native_factory, _model_pin=model_pin, _runtime_pin=runtime_pin,
                 _prepared_source=source.prepared_source)
-            session = _Session(source, model_pin, runtime_pin, directory, wire, worker, pins)
+            session = _Session(source, model_pin, runtime_pin, directory, wire, worker, pins,
+                               description.get("runtime_revision"))
             wire.emit({"event": "ready", "generation": 0, "describe": description,
                        "source": {"format": "f32le", "sample_rate": RATE, "channels": CHANNELS,
                                   "frames": session.frames, "bytes": source.size, "sha256": source.digest},
