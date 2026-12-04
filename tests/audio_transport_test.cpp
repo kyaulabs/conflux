@@ -232,6 +232,32 @@ bool crossfaderMixing()
         passed &= require(!stepped.apply({Type::CrossfaderStep, 123, 0, amount}) && stepped.crossfader() == 0.F,
                           "invalid crossfader step changed the target");
 
+    for (const auto gainControl : {Type::DeckGain, Type::MasterGain, Type::CueGain}) {
+        RenderCore gains(a, b);
+        const auto target = [&] {
+            if (gainControl == Type::DeckGain) return gains.deckGain(1);
+            if (gainControl == Type::MasterGain) return gains.masterGain();
+            return gains.cueGain();
+        };
+        for (const auto [relative, input, expected] : {
+                std::tuple{false, .5F, .5F}, {true, .125F, .625F},
+                {true, .125F, .75F}, {true, -.125F, .625F},
+                {false, .875F, .875F}, {true, .25F, 1.F}, {true, -.25F, .75F},
+                {true, -1.F, 0.F}}) {
+            Command request{gainControl, 1, 0, input};
+            request.relativeGain = relative;
+            passed &= require(gains.apply(request) && target() == expected,
+                              "queued gain step lost its previous target or crossed the rail");
+        }
+        Command invalidStep{gainControl, 1, 0, -1.125F};
+        invalidStep.relativeGain = true;
+        passed &= require(!gains.apply(invalidStep) && target() == 0.F,
+                          "invalid gain step changed its bus");
+        if (gainControl == Type::DeckGain)
+            passed &= require(gains.deckGain(0) == 1.F && gains.masterGain() == 1.F && gains.cueGain() == 1.F,
+                              "stepping Deck B changed another control");
+    }
+
     // At either endpoint, an excluded peer must not turn the audible -0 into +0.
     constexpr std::array<float, 4> signedZero{-0.F, 0.F, 2.75F, -3.25F};
     const std::span<const float> audible(signedZero), peer(sourceB);

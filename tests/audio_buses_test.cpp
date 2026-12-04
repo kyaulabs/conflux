@@ -316,17 +316,25 @@ bool retainedCuePreservesMasterAcrossOrderedChanges()
     const auto originalCue = cue;
     const auto originalMeters = retained.meters();
     const auto calls = readA.calls + readB.calls;
-    const std::array first{Command{Type::CueToggle, 0}, Command{Type::CueGain, 0, 0, .31F}};
+    Command step{Type::CueGain, 0, 0, -.125F};
+    step.relativeGain = true;
+    Command invalidStep = step;
+    invalidStep.gain = -1.125F;
+    const std::array first{Command{Type::CueToggle, 0}, Command{Type::CueGain, 0, 0, .5F}, step};
     const std::array invalid{Command{Type::CueToggle, 1}, Command{Type::Seek, 0, 768}};
+    const std::array invalidGain{Command{Type::CueToggle, 1}, invalidStep};
     const std::array second{Command{Type::CueToggle, 0}, Command{Type::CueToggle, 0},
-                            Command{Type::CueToggle, 1}, Command{Type::CueToggle, 0}};
+                            Command{Type::CueToggle, 1}, Command{Type::CueToggle, 0}, step};
     bool passed = require(!retained.remixCue(held, invalid, cue) && sameBits(cue, originalCue) &&
                           sameMeters(retained.meters(), originalMeters) && retained.isCueSelected(1),
                           "a mixed transport batch partially modified retained CUE");
 
+    passed &= require(!retained.remixCue(held, invalidGain, cue) && sameBits(cue, originalCue) &&
+                      sameMeters(retained.meters(), originalMeters) && retained.isCueSelected(1),
+                      "an invalid relative gain partially modified retained CUE");
     passed &= require(retained.remixCue(held, first, cue) && retained.remixCue(held, second, cue),
                       "successive CUE changes could not update the same retained block");
-    passed &= require(reference.setCueSelected(0, false) && reference.setCueGain(.31F) &&
+    passed &= require(reference.setCueSelected(0, false) && reference.setCueGain(.25F) &&
                       reference.setCueSelected(0, true) && reference.setCueSelected(0, false) &&
                       reference.setCueSelected(1, false) && reference.setCueSelected(0, true) &&
                       retained.isCueSelected(0) && !retained.isCueSelected(1),

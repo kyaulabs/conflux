@@ -2480,17 +2480,20 @@ bool DeckController::jogFrames(int deck, qint64 deltaFrames)
     return submit(command);
 }
 
-void DeckController::setDeckGain(int deck, double gain)
+void DeckController::setDeckGain(int deck, double gain, bool relative)
 {
+    const double minimum = relative ? -1. : 0.;
     if (deck < 0 || deck >= int(clips_.size()) || !clips_[deck] ||
-        !std::isfinite(gain) || gain < 0 || gain > 1) {
-        fail("Deck gain must be between zero and one for a loaded deck.");
+        !std::isfinite(gain) || gain < minimum || gain > 1) {
+        fail(relative ? "Deck gain step must be between minus one and one."
+                      : "Deck gain must be between zero and one for a loaded deck.");
         return;
     }
     audio::RenderCore::Command command;
     command.type = audio::RenderCore::Command::Type::DeckGain;
     command.deck = std::uint32_t(deck);
     command.gain = float(gain);
+    command.relativeGain = relative;
     submit(command);
 }
 
@@ -2526,15 +2529,18 @@ void DeckController::setStemGain(int deck, int stem, double gain)
     submit(command);
 }
 
-void DeckController::setMasterGain(double gain)
+void DeckController::setMasterGain(double gain, bool relative)
 {
-    if (!std::isfinite(gain) || gain < 0 || gain > 1) {
-        fail("Master gain must be between zero and one.");
+    const double minimum = relative ? -1. : 0.;
+    if (!std::isfinite(gain) || gain < minimum || gain > 1) {
+        fail(relative ? "Master gain step must be between minus one and one."
+                      : "Master gain must be between zero and one.");
         return;
     }
     audio::RenderCore::Command command;
     command.type = audio::RenderCore::Command::Type::MasterGain;
     command.gain = float(gain);
+    command.relativeGain = relative;
     submit(command);
 }
 
@@ -2721,15 +2727,18 @@ void DeckController::loopToggle(int deck)
     submit(command);
 }
 
-void DeckController::setCueGain(double gain)
+void DeckController::setCueGain(double gain, bool relative)
 {
-    if (!std::isfinite(gain) || gain < 0 || gain > 1) {
-        fail("Headphone cue level must be between zero and one.");
+    const double minimum = relative ? -1. : 0.;
+    if (!std::isfinite(gain) || gain < minimum || gain > 1) {
+        fail(relative ? "Headphone cue level step must be between minus one and one."
+                      : "Headphone cue level must be between zero and one.");
         return;
     }
     audio::RenderCore::Command command;
     command.type = audio::RenderCore::Command::Type::CueGain;
     command.gain = float(gain);
+    command.relativeGain = relative;
     submit(command);
 }
 
