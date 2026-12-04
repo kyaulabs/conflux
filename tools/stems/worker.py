@@ -448,10 +448,10 @@ _CACHE_PCM_BYTES = (((_SEEK_CACHE_WINDOWS + 1) * WINDOW + _SEEK_CACHE_OVERLAPS *
 
 
 class _FinalizedHops:
-    """Complete hops in source order with one overlap per retained range."""
+    """Complete hops with one overlap at the end of each retained range."""
 
     def __init__(self):
-        self.hops = OrderedDict()
+        self.hops = {}
         self.tails = {}
         self.source = None
 
@@ -466,23 +466,30 @@ class _FinalizedHops:
         request_id, samples = self.hops[start]
         return request_id, samples, self.tails.get(start)
 
-    def evict_oldest(self):
-        start, _ = self.hops.popitem(last=False)
+    def evict_earliest(self):
+        start = min(self.hops)
+        del self.hops[start]
         self.tails.pop(start, None)
 
-    def add(self, start, source, request_id, samples, tail):
+    def add(self, start, source, request_id, samples, tail, *, spare_bytes):
         if self.source is not source:
             self.clear()
-        if self.hops and start <= next(reversed(self.hops)):
-            # Keep the cached suffix while earlier playback approaches it.
+        if start in self.hops:
             return False
+        successor_retained = start + HOP in self.hops
+        if self.hops and start < max(self.hops):
+            # Fill unused space on rewind without displacing the retained suffix.
+            extra = samples.nbytes + (0 if successor_retained else tail.nbytes)
+            if len(self.hops) >= _FINALIZED_HOPS or extra > spare_bytes:
+                return False
         samples.setflags(write=False)
         self.source = source
         self.hops[start] = request_id, samples
         self.tails.pop(start - HOP, None)
-        self.tails[start] = tail
+        if not successor_retained:
+            self.tails[start] = tail
         if len(self.hops) > _FINALIZED_HOPS:
-            self.evict_oldest()
+            self.evict_earliest()
         return True
 
 
@@ -1024,7 +1031,7 @@ class StemWorker:
         if run is None:
             return
         while self._replay_cache_bytes_locked() > _CACHE_PCM_BYTES:
-            run.evict_oldest()
+            run.evict_earliest()
 
     def _remember_overlap_locked(self, start, source, overlap):
         self._weighted_overlaps[start] = source, overlap
@@ -1238,9 +1245,10 @@ class StemWorker:
                     raise _Superseded
                 if source.source_format == "f32le" and weighted is not None:
                     if completed_hop is not None:
-                        # Keep exactly one body for a complete window. An
-                        # older replay traverses the gap without evicting its suffix.
-                        if finalized.add(start, source, request_id, completed_hop, overlap_tail):
+                        # Keep one body per complete hop within the shared budget.
+                        spare = _CACHE_PCM_BYTES - self._replay_cache_bytes_locked()
+                        if finalized.add(start, source, request_id, completed_hop, overlap_tail,
+                                         spare_bytes=spare):
                             self._weighted_windows.pop(start, None)
                             self._weighted_overlaps.pop(start, None)
                             self._trim_replay_cache_locked()
