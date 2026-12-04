@@ -442,6 +442,50 @@ def _open_model(path, expected_signature):
         raise
 
 
+_FINALIZED_HOPS = 16
+_CACHE_PCM_BYTES = (((_SEEK_CACHE_WINDOWS + 1) * WINDOW + _SEEK_CACHE_OVERLAPS * OVERLAP)
+                    * len(STEMS) * CHANNELS * 4)
+
+
+class _FinalizedHops:
+    """Complete hops in source order with one overlap per retained range."""
+
+    def __init__(self):
+        self.hops = OrderedDict()
+        self.tails = {}
+        self.source = None
+
+    def clear(self):
+        self.hops.clear()
+        self.tails.clear()
+        self.source = None
+
+    def get(self, start, source):
+        if source is not self.source or start not in self.hops:
+            return None
+        request_id, samples = self.hops[start]
+        return request_id, samples, self.tails.get(start)
+
+    def evict_oldest(self):
+        start, _ = self.hops.popitem(last=False)
+        self.tails.pop(start, None)
+
+    def add(self, start, source, request_id, samples, tail):
+        if self.source is not source:
+            self.clear()
+        if self.hops and start <= next(reversed(self.hops)):
+            # Keep the cached suffix while earlier playback approaches it.
+            return False
+        samples.setflags(write=False)
+        self.source = source
+        self.hops[start] = request_id, samples
+        self.tails.pop(start - HOP, None)
+        self.tails[start] = tail
+        if len(self.hops) > _FINALIZED_HOPS:
+            self.evict_oldest()
+        return True
+
+
 class StemWorker:
     """Asynchronous experiment with one active request and latest-control wins.
 
@@ -454,7 +498,7 @@ class StemWorker:
 
     def __init__(self, runtime, model, backend="vulkan", threads=4, max_ready=2,
                  request_timeout=30, *, _backend_factory=NativeRuntime, _model_pin=None,
-                 _runtime_pin=None, _prepared_source=None):
+                 _runtime_pin=None, _prepared_source=None, _finalized_replay=False):
         if (backend not in ("cpu", "vulkan") or isinstance(threads, bool)
                 or not isinstance(threads, int) or threads < 1 or threads > 64
                 or isinstance(max_ready, bool) or not isinstance(max_ready, int)
@@ -504,6 +548,7 @@ class StemWorker:
         self._model_signature = None
         self._cached_source = None
         self._prepared_source = _prepared_source
+        self._finalized_hops = _FinalizedHops() if _finalized_replay else None
         self._opening_weighted_window = None
         self._weighted_windows = OrderedDict()
         self._weighted_overlaps = OrderedDict()
@@ -526,6 +571,8 @@ class StemWorker:
             # A completed target can still serve a return seek within this source.
             if action != "seek":
                 self._source_generation = self._generation
+                if self._finalized_hops is not None:
+                    self._finalized_hops.clear()
                 self._opening_weighted_window = None
                 self._weighted_windows.clear()
                 self._weighted_overlaps.clear()
@@ -712,6 +759,8 @@ class StemWorker:
             self._wait_inference()
         with self._condition:
             if not keep_completed:
+                if self._finalized_hops is not None:
+                    self._finalized_hops.clear()
                 self._opening_weighted_window = None
                 self._weighted_windows.clear()
                 self._weighted_overlaps.clear()
@@ -925,6 +974,8 @@ class StemWorker:
         target = command.start // HOP
         cached_prefix = True
         with self._condition:
+            if self._finalized_hops is not None and self._finalized_hops.get(target * HOP, source):
+                return True, False
             for index in range(_first_contributing_window(command.start), target + 1):
                 start = index * HOP
                 # A completed target may be parked while a now obsolete
@@ -943,18 +994,44 @@ class StemWorker:
 
     def _weighted_overlap_locked(self, start, source):
         entry = self._weighted_overlaps.get(start)
-        return entry[1] if entry is not None and entry[0] is source else None
+        if entry is not None and entry[0] is source:
+            return entry[1]
+        if self._finalized_hops is not None:
+            complete = self._finalized_hops.get(start, source)
+            if complete is not None:
+                return complete[2]
+        return None
 
     def _has_cached_contributor_locked(self, start, source, preroll):
         window = self._weighted_window_locked(start)
         return ((window is not None and window[0] is source)
                 or (preroll and self._weighted_overlap_locked(start, source) is not None))
 
+    def _replay_cache_bytes_locked(self):
+        entries = tuple(self._weighted_windows.values())
+        if self._opening_weighted_window is not None:
+            entries += (self._opening_weighted_window,)
+        raw = sum(body.nbytes + tail.nbytes for _, _, (body, tail) in entries)
+        raw += sum(tail.nbytes for _, tail in self._weighted_overlaps.values())
+        run = self._finalized_hops
+        if run is not None:
+            raw += sum(samples.nbytes for _, samples in run.hops.values())
+            raw += sum(tail.nbytes for tail in run.tails.values())
+        return raw
+
+    def _trim_replay_cache_locked(self):
+        run = self._finalized_hops
+        if run is None:
+            return
+        while self._replay_cache_bytes_locked() > _CACHE_PCM_BYTES:
+            run.evict_oldest()
+
     def _remember_overlap_locked(self, start, source, overlap):
         self._weighted_overlaps[start] = source, overlap
         self._weighted_overlaps.move_to_end(start)
         if len(self._weighted_overlaps) > _SEEK_CACHE_OVERLAPS:
             self._weighted_overlaps.popitem(last=False)
+        self._trim_replay_cache_locked()
 
     def _evict_window_locked(self, start):
         source, _, (_, overlap) = self._weighted_windows.pop(start)
@@ -966,6 +1043,7 @@ class StemWorker:
             # Cached playback resumes within this first model window. Keep
             # one opening window outside the recent non-opening slots.
             self._opening_weighted_window = entry
+            self._trim_replay_cache_locked()
             return
         if start not in self._weighted_windows and len(self._weighted_windows) >= _SEEK_CACHE_WINDOWS:
             # A nearby rewind can need a few recomputed windows before the
@@ -988,6 +1066,7 @@ class StemWorker:
                 # a slot behind the playback cursor while it fills the gap.
                 evict = next((frame for frame in self._weighted_windows if frame < start), evict)
             self._evict_window_locked(evict)
+        self._trim_replay_cache_locked()
 
     def _remember_superseded_seek_window(self, command, pending, output):
         source = pending.source
@@ -1030,6 +1109,40 @@ class StemWorker:
             if start:
                 self._weighted_windows.move_to_end(start, last=False)
 
+    def _weighted_for_window(self, command, source, start, target_window, preroll, cached):
+        if (cached is not None and cached[0] is source
+                and _signature(source.path) == source.signature):
+            _, request_id, weighted = cached
+            return request_id, weighted, time.monotonic(), {"inference_reused": True}
+        pending = self._pending_inference
+        if preroll and self._matches_window(pending, command, source, target_window * HOP):
+            # Release the native exchange for preroll. A newer seek
+            # can still use this reply as its target or overlap.
+            self._wait_inference(command, adopt=True)
+            with self._condition:
+                latest = self._command
+                if (self._closed or latest is None or latest.source_generation != command.source_generation
+                        or latest.start >= source.frames
+                        or not _window_contributes_to_seek(target_window, latest.start)):
+                    raise _Superseded
+                previous_target = self._retained_target
+                self._retained_target = pending
+            if previous_target is not None and previous_target is not pending:
+                # Keep a displaced result within the normal bounded seek cache.
+                self._remember_superseded_seek_window(
+                    command, previous_target, previous_target.future.result()[0])
+            del previous_target
+        output, metrics, elapsed, request_id, source_read_ms = self._inference_for_window(
+            command, source, start, preroll)
+        if output.shape != (len(STEMS), WINDOW, CHANNELS) or not np.isfinite(output).all():
+            raise RuntimeError("stem backend returned invalid samples")
+        overlap_started = time.monotonic()
+        # Fixed source grid, including a zero-padded final window. This avoids
+        # the upstream offline session's moving, centered final-window grid.
+        weighted = _weight_window(output)
+        timings = dict(request_ms=elapsed, metrics=metrics, source_read_ms=source_read_ms)
+        return request_id, weighted, overlap_started, timings
+
     def _produce(self, command, source, retained_service=None):
         if command.start >= source.frames:
             self._emit("complete", command.generation, source_id=source.identity,
@@ -1037,6 +1150,10 @@ class StemWorker:
             return
         target_window = command.start // HOP
         first_window = _first_contributing_window(command.start)
+        finalized = self._finalized_hops if source.source_format == "f32le" else None
+        with self._condition:
+            if finalized is not None and finalized.get(target_window * HOP, source):
+                first_window = target_window
         previous = None
         for index in range(first_window, (source.frames + HOP - 1) // HOP):
             self._check(command)
@@ -1047,6 +1164,7 @@ class StemWorker:
                     if self._closed or self._command != command:
                         raise _Superseded
                     self._condition.wait()
+                complete = finalized.get(start, source) if finalized is not None and not preroll else None
                 cached = self._weighted_window_locked(start)
                 overlap_only = self._weighted_overlap_locked(start, source) if preroll else None
             self._check(command)
@@ -1057,70 +1175,50 @@ class StemWorker:
             if retained_service is not None and (retained_service[0] == start or
                     self._matches_window(self._retained_target, command, source, start)):
                 service_started = retained_service[1]
-            if (cached is not None and cached[0] is source
-                    and _signature(source.path) == source.signature):
-                _, request_id, weighted = cached
+            completed_hop = None
+            if complete is not None and _signature(source.path) == source.signature:
+                request_id, hop, previous = complete
                 overlap_started = time.monotonic()
                 timings = {"inference_reused": True}
+                weighted = None
             else:
-                pending = self._pending_inference
-                if preroll and self._matches_window(pending, command, source, target_window * HOP):
-                    # Release the native exchange for preroll. A newer seek
-                    # can still use this reply as its target or overlap.
-                    self._wait_inference(command, adopt=True)
-                    with self._condition:
-                        latest = self._command
-                        if (self._closed or latest is None or latest.source_generation != command.source_generation
-                                or latest.start >= source.frames
-                                or not _window_contributes_to_seek(target_window, latest.start)):
-                            raise _Superseded
-                        previous_target = self._retained_target
-                        self._retained_target = pending
-                    if previous_target is not None and previous_target is not pending:
-                        # Keep a displaced result within the normal bounded seek cache.
-                        self._remember_superseded_seek_window(
-                            command, previous_target, previous_target.future.result()[0])
-                    del previous_target
-                output, metrics, elapsed, request_id, source_read_ms = self._inference_for_window(
-                    command, source, start, preroll)
-                if output.shape != (len(STEMS), WINDOW, CHANNELS) or not np.isfinite(output).all():
-                    raise RuntimeError("stem backend returned invalid samples")
-                overlap_started = time.monotonic()
-                # Fixed source grid, including a zero-padded final window. This avoids
-                # the upstream offline session's moving, centered final-window grid.
-                weighted = _weight_window(output)
-                timings = dict(request_ms=elapsed, metrics=metrics, source_read_ms=source_read_ms)
-            weighted_hop, overlap_tail = weighted
-            if preroll:
+                request_id, weighted, overlap_started, timings = self._weighted_for_window(
+                    command, source, start, target_window, preroll, cached)
+                weighted_hop, overlap_tail = weighted
+                if preroll:
+                    previous = overlap_tail
+                    if source.source_format == "f32le" and not timings.get("inference_reused", False):
+                        with self._condition:
+                            if self._closed or self._command != command:
+                                raise _Superseded
+                            target = self._weighted_window_locked(start + HOP)
+                            # An already-ready target and its forward suffix keep
+                            # the full slots. A repeat seek only needs this tail.
+                            has_room = len(self._weighted_windows) < _SEEK_CACHE_WINDOWS
+                            if start == 0 or has_room or target is None or target[0] is not source:
+                                self._remember_window_locked(start, source, request_id, weighted, preroll=True)
+                            else:
+                                self._remember_overlap_locked(start, source, overlap_tail)
+                            self._retire_inference_locked(request_id)
+                    continue
+                valid = min(HOP, source.frames - start)
+                hop = weighted_hop[:, :valid].copy()
+                denominator = _WEIGHT[:valid].copy()
+                if previous is not None:
+                    overlap = min(valid, OVERLAP)
+                    hop[:, :overlap] += previous[:, :overlap]
+                    denominator[:overlap] += _WEIGHT[HOP:HOP + overlap]
+                complete_body = previous is not None
                 previous = overlap_tail
-                if source.source_format == "f32le" and not timings.get("inference_reused", False):
-                    with self._condition:
-                        if self._closed or self._command != command:
-                            raise _Superseded
-                        target = self._weighted_window_locked(start + HOP)
-                        # An already-ready target and its forward suffix keep
-                        # the full slots. A repeat seek only needs this tail.
-                        has_room = len(self._weighted_windows) < _SEEK_CACHE_WINDOWS
-                        if start == 0 or has_room or target is None or target[0] is not source:
-                            self._remember_window_locked(start, source, request_id, weighted, preroll=True)
-                        else:
-                            self._remember_overlap_locked(start, source, overlap_tail)
-                        self._retire_inference_locked(request_id)
-                continue
-            valid = min(HOP, source.frames - start)
-            hop = weighted_hop[:, :valid].copy()
-            denominator = _WEIGHT[:valid].copy()
-            if previous is not None:
-                overlap = min(valid, OVERLAP)
-                hop[:, :overlap] += previous[:, :overlap]
-                denominator[:overlap] += _WEIGHT[HOP:HOP + overlap]
-            previous = overlap_tail
-            hop /= denominator[None, :, None]
-            # audio.cpp restores the track-wide mono mean to EACH source.
-            hop *= source.std
-            hop += source.mean
-            if not np.isfinite(hop).all():
-                raise RuntimeError("stem reconstruction contains non-finite samples")
+                hop /= denominator[None, :, None]
+                # audio.cpp restores the track-wide mono mean to EACH source.
+                hop *= source.std
+                hop += source.mean
+                if not np.isfinite(hop).all():
+                    raise RuntimeError("stem reconstruction contains non-finite samples")
+                # A seek past the overlap can render a slice without reconstructing its full hop.
+                if finalized is not None and complete_body:
+                    completed_hop = hop
             trim = max(0, command.start - start)
             hop = hop[:, trim:].copy()
             ready = time.monotonic()
@@ -1138,8 +1236,16 @@ class StemWorker:
             with self._condition:
                 if self._closed or self._command != command:
                     raise _Superseded
-                if source.source_format == "f32le":
-                    self._remember_window_locked(start, source, request_id, weighted)
+                if source.source_format == "f32le" and weighted is not None:
+                    if completed_hop is not None:
+                        # Keep exactly one body for a complete window. An
+                        # older replay traverses the gap without evicting its suffix.
+                        if finalized.add(start, source, request_id, completed_hop, overlap_tail):
+                            self._weighted_windows.pop(start, None)
+                            self._weighted_overlaps.pop(start, None)
+                            self._trim_replay_cache_locked()
+                    else:
+                        self._remember_window_locked(start, source, request_id, weighted)
                     self._retire_inference_locked(request_id)
                 self._chunks.append(event)
                 self._ready_high_water = max(self._ready_high_water, len(self._chunks))
