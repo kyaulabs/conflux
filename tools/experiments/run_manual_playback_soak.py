@@ -182,6 +182,7 @@ def owned_objects(objects, pid):
 # Preserve the promoted runtime as the default and pin the model in every host run.
 FLASH_RUNTIME_SHA256 = "6f4dca329ee158ad4c1abe963cd9d0940d63ba8a309afdc8b4cd1b7259edbc53"
 FLASH_MODEL_SHA256 = "f8c54ba35df95aafea7881eac214b58ec18a73cbcb6ff5a90f4b762631a286b6"
+OPENVINO_MODEL_SHA256 = "c67d94902ea5d6ac806d8441fe1ee5af7dbf81b3a2e4c19da7d862ad1666dfbf"
 
 
 def master_sink_available(objects, name):
@@ -243,7 +244,11 @@ def duration_stats(values):
             "nearest_rank_p99_ms": ordered[math.ceil(.99 * len(ordered)) - 1] if ordered else None}
 
 
-def live_timing_passes(observations):
+OPENVINO_ABSENT_PHASES = frozenset({"native_graph_upload_ms", "native_graph_compute_ms",
+                                     "native_graph_readback_ms", "native_graph_rebuild_ms"})
+
+
+def live_timing_passes(observations, *, openvino_cpu=False):
     hops = observations["service_hops"]
     inferred = observations.get("inferred_service_hops", hops)
     phases = observations["chunk_phases"]["fields"]
@@ -253,14 +258,30 @@ def live_timing_passes(observations):
             and hops["nearest_rank_p99_ms"] < 4095
             and 0 < inferred["count"] <= count and inferred["nearest_rank_p99_ms"] < 4095
             and set(phases) == set(LIVE_PHASE_NAMES)
-            and all(row["count"] == (count if key == "overlap_ms" else inferred["count"])
+            and all(row["count"] == (0 if openvino_cpu and key in OPENVINO_ABSENT_PHASES
+                                     else count if key == "overlap_ms" else inferred["count"])
                     for key, row in phases.items()))
 
 
 HOUR_CACHED_SOURCE = (1031940, 1123201)
-HOUR_FRESH_SOURCES = ((4127760, 4492801), (5933655, 6458401))
+# The 40-window source still requires fresh work after retaining the latest 16 hops.
+HOUR_FRESH_SOURCES = ((4127760, 4492801), (5933655, 6458401), (10319400, 11232001))
 HOUR_SCREEN_SECONDS = 540
 STEM_HOP_FRAMES = 257985
+RETAINED_OPENING_FRAMES = 262144  # PreparedPlayback::liveReserveFrames at 48 kHz.
+
+
+def replay_starts_at_opening(control, epoch, end_ns):
+    if control.get("target_frame") != 0:
+        return False
+    if epoch.get("target") == 0:
+        return True
+    cursor = control.get("recovered_source_frame")
+    recovered = control.get("recovered_cursor_observed_ns")
+    return (epoch.get("target") == RETAINED_OPENING_FRAMES
+            and type(cursor) is int and 0 < cursor <= RETAINED_OPENING_FRAMES
+            and type(recovered) is int and control["issued_ns"] <= recovered < end_ns
+            and epoch.get("validated_contiguous") is True and epoch.get("converter_complete") is True)
 
 
 def hour_inference_coverage(native, observations, geometry):
@@ -282,9 +303,9 @@ def hour_inference_coverage(native, observations, geometry):
         raise RuntimeError("Hour qualification: replay issue clocks are invalid")
     spans = dict(zip(previous[1:], zip(issued, issued[1:])))
     epochs = {row["generation"]: row for row in observations["epochs"].values()}
-    for generation, (begin_ns, end_ns) in spans.items():
+    for (generation, (begin_ns, end_ns)), control in zip(spans.items(), replays[:-1], strict=True):
         epoch = epochs.get(generation, {})
-        if (epoch.get("target") != 0 or epoch.get("final") is not True
+        if (not replay_starts_at_opening(control, epoch, end_ns) or epoch.get("final") is not True
                 or not begin_ns <= epoch.get("command_ns", 0) <= epoch.get("converter_complete_ns", 0) < end_ns):
             raise RuntimeError("Hour qualification: completed replay lost its exact command/EOF binding")
     fresh = {generation: set() for generation in spans}
@@ -317,7 +338,7 @@ def hour_inference_coverage(native, observations, geometry):
             "fresh_nonopening_windows_by_complete_replay": counts}
 
 
-def validate_hour_result(native, observations, background=False, *, screen=False):
+def validate_hour_result(native, observations, background=False, *, screen=False, openvino_cpu=False):
     """Check the hour workload's health at the explicitly requested duration."""
     expected_duration = HOUR_SCREEN_SECONDS if screen else 3600
     expected_mode = "live-stems-hour-screen" if screen else "live-stems-hour"
@@ -410,7 +431,9 @@ def validate_hour_result(native, observations, background=False, *, screen=False
           and native["steady_starved_frames"] == sum(steady) and native["control_starved_frames"] == sum(controlled),
           "deck-specific steady starvation observed")
     hops = observations["service_hops"]
-    check(live_timing_passes(observations), "service hop p99/loss/thirteen-phase gate failed")
+    check(not openvino_cpu or screen and native.get("configuration", {}).get("backend") == "cpu"
+          and native["configuration"].get("threads") == 4, "unexpected OpenVINO screen configuration")
+    check(live_timing_passes(observations, openvino_cpu=openvino_cpu), "service hop p99/loss/backend-phase gate failed")
     coverage = hour_inference_coverage(native, observations, geometry)
     scope = ("Nine-minute fresh-replay diagnostic" if screen else
              "background audio/stem hour; visible UI not qualified" if background else "visible audio/UI hour")
@@ -762,6 +785,8 @@ def run_live(args):
     background = args.background
     active_controls = getattr(args, "active_controls", False)
     normal_redraw = getattr(args, "normal_redraw", False)
+    openvino_cpu = getattr(args, "openvino_cpu", False)
+    backend, threads = ("cpu", 4) if openvino_cpu else ("vulkan", 2)
     master_sink = getattr(args, "master_sink", None)
     if normal_redraw and (not active_controls or hour_workload or background or args.seconds != 120):
         raise RuntimeError("Normal redraw requires exactly 120 seconds of short visible active controls")
@@ -1000,8 +1025,15 @@ def run_live(args):
         expected_runtime = getattr(args, "expected_runtime_sha256", None) or FLASH_RUNTIME_SHA256
         if result["pins_before"]["runtime"]["sha256"] != expected_runtime:
             raise RuntimeError("Actual-model host check runtime does not match the expected SHA-256")
-        if result["pins_before"]["model"]["sha256"] != FLASH_MODEL_SHA256:
-            raise RuntimeError("Actual-model host check requires the exact promoted model")
+        expected_model = OPENVINO_MODEL_SHA256 if openvino_cpu else FLASH_MODEL_SHA256
+        if result["pins_before"]["model"]["sha256"] != expected_model:
+            raise RuntimeError("Actual-model host check requires the exact model for the selected runtime")
+        if openvino_cpu:
+            runtime = assets["runtime"].resolve()
+            if (not screen or not args.expected_runtime_sha256
+                    or runtime.parent != assets["worker"].resolve().parent
+                    or runtime.name not in ("openvino_runtime.py", "conflux-stem-runtime-openvino")):
+                raise RuntimeError("OpenVINO screen needs the pinned bundled CPU runtime beside its worker")
         if expected_runtime != FLASH_RUNTIME_SHA256:
             result["expected_runtime_sha256"] = expected_runtime
         result["guard_before"] = live_guard()
@@ -1019,7 +1051,14 @@ def run_live(args):
             objects = json.loads(read_command(["pw-dump", "-N"]))
             if not master_sink_available(objects, master_sink):
                 raise RuntimeError("Requested PipeWire master sink has no available FL/FR pair")
-        environment = os.environ.copy(); environment.update({"CONFLUX_ALLOW_HOST_SOAK": "1", "XDG_CACHE_HOME": str(cache)})
+        environment = os.environ.copy()
+        environment.update({"CONFLUX_ALLOW_HOST_SOAK": "1", "XDG_CACHE_HOME": str(cache),
+                            "CONFLUX_TEST_STEM_BACKEND": backend})
+        environment.pop("CONFLUX_OPENVINO_CACHE_DIR", None)
+        if openvino_cpu:
+            compiled_cache = cache / "openvino"
+            compiled_cache.mkdir(mode=0o700)
+            environment["CONFLUX_OPENVINO_CACHE_DIR"] = str(compiled_cache)
         for number in (signal.SIGINT, signal.SIGTERM):
             previous[number] = signal.signal(number, lambda signum, _frame: request_stop(f"runner signal {signum}"))
         native_mode = "--" + base_mode
@@ -1110,6 +1149,9 @@ def run_live(args):
             raise RuntimeError("Native UI source root differs from the pinned runner assets")
         if native.get("ui_mode", "visible") != result["ui_mode"]:
             raise RuntimeError("Native UI mode differs from explicitly launched mode")
+        configuration = native.get("configuration", {})
+        if (configuration.get("backend"), configuration.get("threads")) != (backend, threads):
+            raise RuntimeError("Native stem engine differs from explicitly launched configuration")
         if background and native.get("ui_coverage", {}).get("visible_ui_qualification_eligible") is not False:
             raise RuntimeError("Background result must exclude visible UI qualification")
         result["ui_coverage"] = native.get("ui_coverage")
@@ -1126,7 +1168,8 @@ def run_live(args):
             result["active_controls"] = validate_active_controls(native, result["observations"], normal_redraw=normal_redraw)
         if hour or screen:
             key = "hour_screen_checks" if screen else "hour_gates"
-            result[key] = validate_hour_result(native, result["observations"], background, screen=screen)
+            result[key] = validate_hour_result(native, result["observations"], background,
+                                               screen=screen, openvino_cpu=openvino_cpu)
         result["passed"] = bool(child.poll() == 0 and native["passed"] and not requested_stop and complete_capture and result["pins_unchanged"]
             and result["guard_after"] == result["guard_before"] and result["power_after"]["ac_online"] and result["power_after"]["lid_open"] and known_graph)
     except Exception as error:
@@ -1170,15 +1213,23 @@ def run_live(args):
                         absent[str(group)] = False
                 service_path = str(assets["service"].resolve())
                 runtime_path, model_path = str(assets["runtime"].resolve()), str(assets["model"].resolve())
+                python_paths = {str(assets["python"]), str(assets["python"].resolve())}
+                engine_flags = (("--runtime", runtime_path), ("--model", model_path),
+                                ("--backend", backend), ("--threads", str(threads)))
+                runtime_command = [runtime_path, *(value for pair in engine_flags[1:] for value in pair)]
                 def service_matches(value):
                     command = value["command"]
-                    if len(command) < 3 or command[0] not in (str(assets["python"]), str(assets["python"].resolve())) or command[1:3] != ["-B", service_path]:
+                    if len(command) < 3 or command[0] not in python_paths or command[1:3] != ["-B", service_path]:
                         return False
                     return all(command.count(flag) == 1 and command.index(flag) + 1 < len(command) and command[command.index(flag) + 1] == expected
-                        for flag, expected in (("--runtime", runtime_path), ("--model", model_path), ("--backend", "vulkan"), ("--threads", "2")))
+                               for flag, expected in engine_flags)
                 snapshots = proven_command_snapshots()
                 services = [value for value in snapshots if service_matches(value)]
-                runtimes = [value for value in snapshots if value["command"] == [runtime_path, "--model", model_path, "--backend", "vulkan", "--threads", "2"]]
+                if openvino_cpu:
+                    runtimes = [value for value in snapshots if value["command"]
+                                and value["command"][0] in python_paths and value["command"][1:] == ["-B", *runtime_command]]
+                else:
+                    runtimes = [value for value in snapshots if value["command"] == runtime_command]
                 engine_observed = bool(services and runtimes and all(any(value["group"] == service["group"] and
                     value["session"] == service["session"] and value["parent_identity"] is not None and
                     same_identity(value["parent_identity"], service) for service in services) for value in runtimes))
@@ -1245,6 +1296,8 @@ def main():
     parser.add_argument("--normal-redraw", action="store_true", help="explicit 50 ms forced-redraw diagnostic; requires exactly 120s visible active controls")
     for name in ("python", "exporter", "worker", "service", "runtime", "model", "readiness-decision"):
         parser.add_argument("--" + name, type=Path)
+    parser.add_argument("--openvino-cpu", action="store_true",
+                        help="use the pinned OpenVINO CPU runtime for the nine-minute live stem screen")
     parser.add_argument("--expected-runtime-sha256", metavar="HEX",
                         help="Expected SHA-256 of the actual live runtime (default: promoted Flash runtime)")
     parser.add_argument("--master-sink", metavar="PIPEWIRE_NODE",
@@ -1268,6 +1321,8 @@ def main():
         digest = args.expected_runtime_sha256
         if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
             parser.error("--expected-runtime-sha256 requires 64 lowercase hexadecimal digits")
+    if args.openvino_cpu and (not args.live_stems_hour_screen or args.expected_runtime_sha256 is None):
+        parser.error("--openvino-cpu requires --live-stems-hour-screen and an exact runtime SHA-256")
     if args.active_controls and (not args.live_stems or args.live_stems_hour or args.background):
         parser.error("--active-controls requires short visible --live-stems")
     if args.background and not live_mode:

@@ -42,6 +42,7 @@ class HourPlaybackTest(unittest.TestCase):
             "ui_mode": "visible", "window_policy": "visible", "manual_controls_complete": True,
             "manual_controls_baseline": copy.deepcopy(snapshot), "manual_controls": [],
             "measurement_intervals_closed": True, "last_recovery_complete": True,
+            "configuration": {"backend": "vulkan", "threads": 2},
             "measured_wall_ms": 10000 if functional else 120000, "measurement_begin_output_frame": 1000,
             "measurement_end_output_frame": 481000 if functional else 5761000, "steady_starved_frames": 0,
             "starved_frames_outside_measured_intervals": 0, "invalid_buffers": 0, "rejected_commands": 0,
@@ -225,7 +226,7 @@ class HourPlaybackTest(unittest.TestCase):
     def live_watchdog_run(self, readiness_seconds, child_ages, progress=False, completed_controls=None, hour=False,
                           *, runtime_bytes=b"generated fixture", expected_runtime_sha256=None, expect_launch=True,
                           screen=False, native_ui_root=None, master_sink=None, completed_exit=0,
-                          master_sink_present=True):
+                          master_sink_present=True, openvino_cpu=False, model_bytes=b"generated fixture"):
         # Run the actual launch/watchdog/cleanup path with generated files and a
         # fake child. No host commands, audio, native process or real wait runs.
         clock = [0.0]; launched = []; polls = []; ready_calls = []
@@ -240,14 +241,17 @@ class HourPlaybackTest(unittest.TestCase):
             names = ("binary", "track_a", "track_b", "python", "exporter", "worker", "service", "runtime", "model",
                      "guard_script", "guard_unit", "readiness_decision")
             assets = {name: root / name for name in names}
+            if openvino_cpu:
+                assets["runtime"] = root / "openvino_runtime.py"
             for path in [wrapper, *assets.values(), *(root / name for name in ui)]:
                 path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(b"generated fixture")
             assets["runtime"].write_bytes(runtime_bytes)
+            assets["model"].write_bytes(model_bytes)
             reported_root = str(native_ui_root(root) if native_ui_root else root)
             seconds = 3600 if hour else soak.HOUR_SCREEN_SECONDS if screen else 120
             args = SimpleNamespace(**assets, output=root / "run", seconds=seconds, live_stems_hour=hour,
                 live_stems_hour_screen=screen, background=completed_controls is None, active_controls=completed_controls is not None,
-                expected_runtime_sha256=expected_runtime_sha256, master_sink=master_sink)
+                expected_runtime_sha256=expected_runtime_sha256, master_sink=master_sink, openvino_cpu=openvino_cpu)
             proc = root / "proc"; task = proc / "101/task/101"; task.mkdir(parents=True)
             fields = ["S", "1", "101", "101"] + ["0"] * 15 + ["1001"]
             (proc / "101/stat").write_text("101 (fixture) " + " ".join(fields))
@@ -273,7 +277,8 @@ class HourPlaybackTest(unittest.TestCase):
                         native = {
                             "functional_only": False, "host_audio": True, "source_root": reported_root,
                             "ui_mode": "background", "ui_coverage": {"visible_ui_qualification_eligible": False},
-                            "mode": "live-stems", "setup": {}, "passed": False, "shutdown_completed": True}
+                            "mode": "live-stems", "setup": {}, "passed": False, "shutdown_completed": True,
+                            "configuration": {"backend": "cpu", "threads": 4} if openvino_cpu else {"backend": "vulkan", "threads": 2}}
                         if completed_controls is not None:
                             native = copy.deepcopy(completed_controls[0])
                             digest = hashlib.sha256(b"generated fixture").hexdigest()
@@ -317,6 +322,7 @@ class HourPlaybackTest(unittest.TestCase):
                 patch.object(soak, "time", timing), patch.object(soak, "live_readiness", side_effect=readiness),
                 patch.object(soak, "FLASH_RUNTIME_SHA256", hashlib.sha256(b"generated fixture").hexdigest()),
                 patch.object(soak, "FLASH_MODEL_SHA256", hashlib.sha256(b"generated fixture").hexdigest()),
+                patch.object(soak, "OPENVINO_MODEL_SHA256", hashlib.sha256(b"generated fixture").hexdigest()),
                 patch.object(soak, "read_command", side_effect=read_command),
                 patch.object(soak, "process_identity", return_value={"pid": 42, "start_ticks": 1,
                     "command": [str(assets["guard_script"])]}),
@@ -343,6 +349,10 @@ class HourPlaybackTest(unittest.TestCase):
             if expect_launch:
                 popen.assert_called_once()
                 self.assertTrue(popen.call_args.kwargs["start_new_session"])
+                environment = popen.call_args.kwargs["env"]
+                self.assertEqual(environment["CONFLUX_TEST_STEM_BACKEND"], "cpu" if openvino_cpu else "vulkan")
+                self.assertEqual(environment.get("CONFLUX_OPENVINO_CACHE_DIR"),
+                                 str(args.output / "cache/openvino") if openvino_cpu else None)
                 self.assertEqual(len(ready_calls), 2)
             else:
                 popen.assert_not_called()
@@ -851,17 +861,21 @@ class HourPlaybackTest(unittest.TestCase):
             self.readiness(record)
 
     def fixture(self, preparation_seconds=75, overlap=False, fresh=False, screen=False,
-                *, expanded_replay=False):
+                *, replay_windows=16):
         rate = 48000
         seconds_requested = soak.HOUR_SCREEN_SECONDS if screen else 3600
         begin = 123456
         finish = begin + seconds_requested * rate
         a_controls = [{"output_begin": begin + 10 * rate, "output_end": begin + 14 * rate}]
         if fresh:
-            replay_period = 130 if expanded_replay else 94
+            geometry, replay_period, inferred = {
+                16: ((4127760, 4492801), 94, range(1, 16)),
+                23: ((5933655, 6458401), 130, range(12, 23)),
+                40: ((10319400, 11232001), 236, range(1, 24)),
+            }[replay_windows]
             for generation, seconds in enumerate(range(replay_period, seconds_requested, replay_period), 5):
                 issue = begin + seconds * rate
-                a_controls.append({"kind": "replay_recovery", "previous_generation": generation,
+                a_controls.append({"kind": "replay_recovery", "previous_generation": generation, "target_frame": 0,
                                    "output_begin": issue, "output_end": issue + rate,
                                    "issued_ns": issue * 1000000000 // rate})
         peers = []
@@ -910,7 +924,7 @@ class HourPlaybackTest(unittest.TestCase):
                         "service_hops": {**soak.duration_stats([3000] * 199 + [5000]), "complete": True, "at_or_above_target": 1},
                         "chunk_phases": {"fields": {name: {"count": 200, "present_for_all_chunks": True} for name in soak.LIVE_PHASE_NAMES}}}
         if fresh:
-            input_frames, output_frames = (5933655, 6458401) if expanded_replay else (4127760, 4492801)
+            input_frames, output_frames = geometry
             native["setup"] = {"input_frames": input_frames, "output_frames": output_frames}
             epochs = {}
             hops = []
@@ -920,8 +934,8 @@ class HourPlaybackTest(unittest.TestCase):
                 epochs[generation] = {"generation": generation, "target": 0, "final": True,
                                       "command_ns": issued + 1000000,
                                       "converter_complete_ns": issued + (replay_period - 4) * 1000000000}
-                for window in (range(12, 23) if expanded_replay else range(1, 16)):
-                    started = issued + window * (5500000000 if expanded_replay else 5700000000)
+                for window in inferred:
+                    started = issued + window * 5500000000
                     hops.append({"generation": generation, "input_first": window * 257985,
                                  "input_frames": 257985, "matching_worker_start_ns": started,
                                  "validated_ns": started + 3000000000})
@@ -1048,7 +1062,7 @@ class HourPlaybackTest(unittest.TestCase):
             soak.validate_hour_result(native, observations, screen=True)
 
     def test_expanded_replay_requires_eleven_fresh_windows_in_every_complete_pass(self):
-        native, observations = self.fixture(fresh=True, screen=True, expanded_replay=True)
+        native, observations = self.fixture(fresh=True, screen=True, replay_windows=23)
         receipt = soak.validate_hour_result(native, observations, screen=True)
         self.assertEqual(receipt["fresh_nonopening_windows_by_complete_replay"], [11, 11, 11])
         # One cached output in a complete pass remains a validated hop, but
@@ -1064,6 +1078,64 @@ class HourPlaybackTest(unittest.TestCase):
         native["setup"]["output_frames"] -= 1
         with self.assertRaisesRegex(RuntimeError, "changed source/peer geometry"):
             soak.validate_hour_result(native, observations, screen=True)
+
+    def test_extended_replay_does_not_count_cached_hops_as_fresh_work(self):
+        native, observations = self.fixture(fresh=True, screen=True, replay_windows=40)
+        gates = soak.validate_hour_result(native, observations, screen=True)
+        self.assertEqual(gates["fresh_nonopening_windows_by_complete_replay"], [23])
+        for hop in observations["chunk_phases"]["hops"][:4]:
+            hop["inference_reused"] = True
+        observations["inferred_service_hops"]["count"] -= 4
+        for name, phase in observations["chunk_phases"]["fields"].items():
+            if name != "overlap_ms":
+                phase["count"] -= 4
+        with self.assertRaisesRegex(RuntimeError, "lacks sustained fresh inference"):
+            soak.validate_hour_result(native, observations, screen=True)
+
+    def test_openvino_screen_requires_exact_runtime_and_model(self):
+        digest = hashlib.sha256(b"generated fixture").hexdigest()
+        _, screen = self.cli("--live-stems-hour-screen", "--openvino-cpu", "--expected-runtime-sha256", digest)
+        self.assertTrue(screen.openvino_cpu)
+        for extra in (("--live-stems-hour-screen",), ("--live-stems", "--expected-runtime-sha256", digest),
+                      ("--live-stems-hour", "--expected-runtime-sha256", digest)):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                self.cli("--openvino-cpu", *extra)
+        _, result, _, _, _ = self.live_watchdog_run(0, [.1], screen=True, openvino_cpu=True,
+                                                    expected_runtime_sha256=digest)
+        self.assertEqual(result["command"][11:13],
+                         [result["pins_before"][name]["path"] for name in ("runtime", "model")])
+        for runtime, model, error in (("0" * 64, b"generated fixture", "runtime does not match"),
+                                      (digest, b"wrong input", "exact model for the selected runtime")):
+            with self.subTest(error=error):
+                _, result, _, _, _ = self.live_watchdog_run(0, [], screen=True, openvino_cpu=True,
+                    expected_runtime_sha256=runtime, model_bytes=model, expect_launch=False)
+                self.assertRegex(result["error"], error)
+
+    def test_openvino_screen_preserves_timing_and_retained_opening_proof(self):
+        native, observations = self.fixture(fresh=True, screen=True, replay_windows=40)
+        native["configuration"] = {"backend": "cpu", "threads": 4}
+        for name in soak.OPENVINO_ABSENT_PHASES:
+            observations["chunk_phases"]["fields"][name]["count"] = 0
+        control = next(row for row in native["controls"] if row.get("kind") == "replay_recovery")
+        control.update(recovered_source_frame=256, recovered_cursor_observed_ns=control["issued_ns"] + 1_000_000)
+        opening = observations["epochs"][control["previous_generation"] + 1]
+        opening.update(target=soak.RETAINED_OPENING_FRAMES, validated_contiguous=True, converter_complete=True)
+        result = soak.validate_hour_result(native, observations, screen=True, openvino_cpu=True)
+        self.assertEqual(result["minimum_fresh_nonopening_windows"], 23)
+        for invalid in (dict(target=soak.RETAINED_OPENING_FRAMES - 1), dict(validated_contiguous=False),
+                        dict(converter_complete=False)):
+            with self.subTest(invalid=invalid), patch.dict(opening, invalid), self.assertRaisesRegex(RuntimeError, "exact command/EOF"):
+                soak.validate_hour_result(native, observations, screen=True, openvino_cpu=True)
+        with patch.dict(control, recovered_source_frame=soak.RETAINED_OPENING_FRAMES + 1), self.assertRaisesRegex(RuntimeError, "exact command/EOF"):
+            soak.validate_hour_result(native, observations, screen=True, openvino_cpu=True)
+        with patch.dict(native["configuration"], backend="vulkan"), self.assertRaisesRegex(RuntimeError, "configuration"):
+            soak.validate_hour_result(native, observations, screen=True, openvino_cpu=True)
+        for field in ("inferred_service_hops", "service_hops"):
+            with patch.dict(observations[field], nearest_rank_p99_ms=4095), self.assertRaisesRegex(RuntimeError, "p99"):
+                soak.validate_hour_result(native, observations, screen=True, openvino_cpu=True)
+        phase = observations["chunk_phases"]["fields"]["native_graph_compute_ms"]
+        with patch.dict(phase, count=1), self.assertRaisesRegex(RuntimeError, "backend-phase"):
+            soak.validate_hour_result(native, observations, screen=True, openvino_cpu=True)
 
     def test_public_qualification_gate_never_promotes_background_or_missing_cleanup(self):
         native, observations = self.fixture(fresh=True)
