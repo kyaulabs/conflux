@@ -206,10 +206,13 @@ def master_sink_available(objects, name):
     return sorted(channels) == ["FL", "FR"]
 
 
-def live_readiness(path, label, background=False):
+def live_readiness(path, label, background=False, *, requested_seconds=None):
     if not path.is_file() or path.stat().st_size > 16384:
         raise RuntimeError("Supply a small fresh live-run readiness record")
     value = json.loads(path.read_text())
+    if requested_seconds is not None and (type(value.get("requested_seconds")) is not int
+                                         or value["requested_seconds"] != requested_seconds):
+        raise RuntimeError("Fresh readiness must confirm the exact duration of this run")
     issued = datetime.fromisoformat(value.get("recorded_at_utc", ""))
     age = (datetime.now(timezone.utc) - issued).total_seconds() if issued.tzinfo else -1
     conditions = ("AC_power", "lid_open") if background else ("AC_power", "lid_open", "visible_window", "screen_awake")
@@ -439,7 +442,7 @@ def validate_hour_result(native, observations, background=False, *, screen=False
           and native["steady_starved_frames"] == sum(steady) and native["control_starved_frames"] == sum(controlled),
           "deck-specific steady starvation observed")
     hops = observations["service_hops"]
-    check(not openvino_cpu or screen and native.get("configuration", {}).get("backend") == "cpu"
+    check(not openvino_cpu or native.get("configuration", {}).get("backend") == "cpu"
           and native["configuration"].get("threads") == 4, "unexpected OpenVINO screen configuration")
     check(live_timing_passes(observations, openvino_cpu=openvino_cpu), "service hop p99/loss/backend-phase gate failed")
     coverage = hour_inference_coverage(native, observations, geometry)
@@ -795,6 +798,7 @@ def run_live(args):
     normal_redraw = getattr(args, "normal_redraw", False)
     openvino_cpu = getattr(args, "openvino_cpu", False)
     backend, threads = ("cpu", 4) if openvino_cpu else ("vulkan", 2)
+    readiness_duration = args.seconds if hour and openvino_cpu else None
     master_sink = getattr(args, "master_sink", None)
     if normal_redraw and (not active_controls or hour_workload or background or args.seconds != 120):
         raise RuntimeError("Normal redraw requires exactly 120 seconds of short visible active controls")
@@ -819,7 +823,10 @@ def run_live(args):
         result["scope"] = "50 ms forced-redraw diagnostic only; default 16 ms stress load and qualification unchanged"
     if hour:
         result["scope"] = "Sustained actual-player qualification only for the recorded two-deck, one-separator fixed mix; other M2 requirements remain open"
-        result["qualified_scope"] = "Exact pinned source/model/runtime, Vulkan two threads, Best conversion, 48kHz/256 stereo, A stems/B finite peer, fixed gains, visible Main.qml, float WAV; no hardware cue, EQ/effects, four-deck, fallback, musical-quality or physical latency qualification"
+        engine = "OpenVINO CPU" if openvino_cpu else "Vulkan"
+        result["qualified_scope"] = (f"Exact pinned source/model/runtime, {engine} with {threads} threads, Best conversion, "
+                                     "48kHz/256 stereo, A stems/B finite peer, fixed gains, visible Main.qml, float WAV; "
+                                     "no hardware cue, EQ/effects, four-deck, fallback, musical-quality or physical latency qualification")
     if background:
         result["scope"] = "Background actual-player audio/stem diagnostics with observed UI coverage; no visible UI or full audio/UI qualification"
         result.pop("qualified_scope", None)
@@ -1020,7 +1027,8 @@ def run_live(args):
                 stream.write(data)
             captures[key.data] = (stream, count + len(data), digest)
     try:
-        result["human_before_setup"] = live_readiness(args.readiness_decision, output.name, background)
+        result["human_before_setup"] = live_readiness(args.readiness_decision, output.name, background,
+                                                       requested_seconds=readiness_duration)
         source_root = Path(__file__).resolve().parents[2]
         ui_assets = ("qml/Main.qml", "qml/DeckSurface.qml", "qml/MixerSurface.qml", "qml/DeckButton.qml", "qml/SurfaceKnob.qml", "qml/StereoMeter.qml",
             "brand/integration/qtquick/ConfluxTheme.qml", "brand/integration/qtquick/qmldir",
@@ -1038,10 +1046,10 @@ def run_live(args):
             raise RuntimeError("Actual-model host check requires the exact model for the selected runtime")
         if openvino_cpu:
             runtime = assets["runtime"].resolve()
-            if (not screen or not args.expected_runtime_sha256
+            if (not hour_workload or not args.expected_runtime_sha256
                     or runtime.parent != assets["worker"].resolve().parent
                     or runtime.name not in ("openvino_runtime.py", "conflux-stem-runtime-openvino")):
-                raise RuntimeError("OpenVINO screen needs the pinned bundled CPU runtime beside its worker")
+                raise RuntimeError("OpenVINO sustained workloads require the pinned bundled CPU runtime beside its worker")
         if expected_runtime != FLASH_RUNTIME_SHA256:
             result["expected_runtime_sha256"] = expected_runtime
         result["guard_before"] = live_guard()
@@ -1052,7 +1060,8 @@ def run_live(args):
         result["required_free_bytes"] = live_required_free_bytes(args.seconds, hour_workload)
         if shutil.disk_usage(output).free < result["required_free_bytes"]:
             raise RuntimeError("Insufficient free space for bounded cache, recording and evidence")
-        result["human_before_launch"] = live_readiness(args.readiness_decision, output.name, background)
+        result["human_before_launch"] = live_readiness(args.readiness_decision, output.name, background,
+                                                        requested_seconds=readiness_duration)
         if result["human_before_launch"]["pin"] != result["human_before_setup"]["pin"]:
             raise RuntimeError("Readiness record changed during setup")
         if master_sink is not None:
@@ -1305,7 +1314,7 @@ def main():
     for name in ("python", "exporter", "worker", "service", "runtime", "model", "readiness-decision"):
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--openvino-cpu", action="store_true",
-                        help="use the pinned OpenVINO CPU runtime for the nine-minute live stem screen")
+                        help="use the pinned OpenVINO CPU runtime for the hour or nine-minute screen")
     parser.add_argument("--expected-runtime-sha256", metavar="HEX",
                         help="Expected SHA-256 of the actual live runtime (default: promoted Flash runtime)")
     parser.add_argument("--master-sink", metavar="PIPEWIRE_NODE",
@@ -1329,8 +1338,9 @@ def main():
         digest = args.expected_runtime_sha256
         if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
             parser.error("--expected-runtime-sha256 requires 64 lowercase hexadecimal digits")
-    if args.openvino_cpu and (not args.live_stems_hour_screen or args.expected_runtime_sha256 is None):
-        parser.error("--openvino-cpu requires --live-stems-hour-screen and an exact runtime SHA-256")
+    if args.openvino_cpu and (not (args.live_stems_hour or args.live_stems_hour_screen)
+                              or args.expected_runtime_sha256 is None):
+        parser.error("--openvino-cpu requires the hour or hour screen and an exact runtime SHA-256")
     if args.active_controls and (not args.live_stems or args.live_stems_hour or args.background):
         parser.error("--active-controls requires short visible --live-stems")
     if args.background and not live_mode:

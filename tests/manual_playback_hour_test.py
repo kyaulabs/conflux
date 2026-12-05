@@ -296,7 +296,8 @@ class HourPlaybackTest(unittest.TestCase):
                     except StopIteration: exhausted[0] = True
                     return []
                 def close(self): pass
-            def readiness(*values):
+            def readiness(*values, requested_seconds=None):
+                self.assertEqual(requested_seconds, 3600 if hour and openvino_cpu else None)
                 ready_calls.append(clock[0])
                 if len(ready_calls) == 2: clock[0] += readiness_seconds
                 return {"pin": {"sha256": "offline-only"}}
@@ -1119,24 +1120,59 @@ class HourPlaybackTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "lacks sustained fresh inference"):
             soak.validate_hour_result(native, observations, screen=True)
 
-    def test_openvino_screen_requires_exact_runtime_and_model(self):
+    def test_openvino_hour_modes_require_exact_runtime_and_model(self):
         digest = hashlib.sha256(b"generated fixture").hexdigest()
-        _, screen = self.cli("--live-stems-hour-screen", "--openvino-cpu", "--expected-runtime-sha256", digest)
-        self.assertTrue(screen.openvino_cpu)
-        for extra in (("--live-stems-hour-screen",), ("--live-stems", "--expected-runtime-sha256", digest),
-                      ("--live-stems-hour", "--expected-runtime-sha256", digest)):
-            with self.subTest(extra=extra), self.assertRaises(SystemExit):
-                self.cli("--openvino-cpu", *extra)
-        _, result, _, _, _ = self.live_watchdog_run(0, [.1], screen=True, openvino_cpu=True,
-                                                    expected_runtime_sha256=digest)
-        self.assertEqual(result["command"][11:13],
-                         [result["pins_before"][name]["path"] for name in ("runtime", "model")])
-        for runtime, model, error in (("0" * 64, b"generated fixture", "runtime does not match"),
-                                      (digest, b"wrong input", "exact model for the selected runtime")):
-            with self.subTest(error=error):
-                _, result, _, _, _ = self.live_watchdog_run(0, [], screen=True, openvino_cpu=True,
-                    expected_runtime_sha256=runtime, model_bytes=model, expect_launch=False)
-                self.assertRegex(result["error"], error)
+        for mode, seconds in (("--live-stems-hour-screen", 540), ("--live-stems-hour", 3600)):
+            with self.subTest(mode=mode):
+                _, args = self.cli(mode, "--openvino-cpu", "--expected-runtime-sha256", digest)
+                self.assertTrue(args.openvino_cpu)
+                self.assertEqual(args.seconds, seconds)
+                with self.assertRaises(SystemExit):
+                    self.cli(mode, "--openvino-cpu")
+        with self.assertRaises(SystemExit):
+            self.cli("--live-stems", "--openvino-cpu", "--expected-runtime-sha256", digest)
+        for screen in (False, True):
+            mode = "live-stems-hour-screen" if screen else "live-stems-hour"
+            with self.subTest(screen=screen):
+                _, result, _, _, _ = self.live_watchdog_run(0, [.1], hour=not screen, screen=screen,
+                    openvino_cpu=True, expected_runtime_sha256=digest)
+                self.assertEqual(result["command"][1], "--" + mode + "-background")
+                self.assertEqual(result["command"][11:13],
+                                 [result["pins_before"][name]["path"] for name in ("runtime", "model")])
+            for runtime, model, error in (("0" * 64, b"generated fixture", "runtime does not match"),
+                                         (digest, b"wrong input", "exact model for the selected runtime")):
+                with self.subTest(screen=screen, error=error):
+                    _, result, _, _, _ = self.live_watchdog_run(0, [], hour=not screen, screen=screen,
+                        openvino_cpu=True, expected_runtime_sha256=runtime, model_bytes=model, expect_launch=False)
+                    self.assertRegex(result["error"], error)
+
+    def test_openvino_hour_requires_an_hour_readiness_receipt(self):
+        with tempfile.TemporaryDirectory() as area:
+            path = Path(area) / "ready.json"
+            record = self.readiness_record()
+            for invalid in (None, 540, 3600.0):
+                with self.subTest(duration=invalid):
+                    path.write_text(json.dumps(record | {"requested_seconds": invalid}))
+                    with self.assertRaisesRegex(RuntimeError, "Fresh readiness"):
+                        soak.live_readiness(path, "fixture-run", requested_seconds=3600)
+            path.write_text(json.dumps(record | {"requested_seconds": 3600}))
+            self.assertEqual(soak.live_readiness(path, "fixture-run", requested_seconds=3600)["record"]["requested_seconds"], 3600)
+
+    def test_openvino_hour_preserves_visible_fresh_latency_gate(self):
+        native, observations = self.fixture(fresh=True, replay_windows=40)
+        native["configuration"] = {"backend": "cpu", "threads": 4}
+        for name in soak.OPENVINO_ABSENT_PHASES:
+            observations["chunk_phases"]["fields"][name]["count"] = 0
+        result = soak.validate_hour_result(native, observations, openvino_cpu=True)
+        receipt = {"passed": True, "cleanup_proven": True, "native": native, "hour_gates": result}
+        self.assertTrue(result["fresh_inference_sustained"])
+        self.assertTrue(soak.live_qualified(receipt, True))
+        self.assertFalse(soak.live_qualified(receipt, False))
+        for field in ("inferred_service_hops", "service_hops"):
+            with patch.dict(observations[field], nearest_rank_p99_ms=4095), self.assertRaisesRegex(RuntimeError, "p99"):
+                soak.validate_hour_result(native, observations, openvino_cpu=True)
+        with patch.dict(native["configuration"], threads=2), self.assertRaisesRegex(RuntimeError, "configuration"):
+            soak.validate_hour_result(native, observations, openvino_cpu=True)
 
     def test_openvino_screen_preserves_timing_and_retained_opening_proof(self):
         native, observations = self.fixture(fresh=True, screen=True, replay_windows=40)

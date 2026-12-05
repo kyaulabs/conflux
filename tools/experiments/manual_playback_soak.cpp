@@ -173,13 +173,16 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
     const bool hidden = oneThread || mode == "--live-stems-hidden";
     const auto selectedBackend = qEnvironmentVariable("CONFLUX_TEST_STEM_BACKEND", QStringLiteral("vulkan"));
     const bool openVinoCpu = selectedBackend == "cpu";
-    if (selectedBackend != "vulkan" && (!openVinoCpu || !hourScreen)) return 2;
+    const bool functional = qEnvironmentVariable("CONFLUX_PRIVATE_ROUTING_CHECK") == "1";
+    if (selectedBackend != "vulkan" && (!openVinoCpu || !hourWorkload || functional)) {
+        std::cerr << "Stem backend is unavailable for this playback mode\n";
+        return 2;
+    }
     const int runtimeThreads = openVinoCpu ? 4 : oneThread ? 1 : 2;
     const bool background = hidden || mode == "--live-stems-background" || mode == "--live-stems-hour-background" ||
         mode == "--live-stems-hour-screen-background";
     using UiPolicy = conflux::experiments::PlaybackUiPolicy;
     UiPolicy uiPolicy(hidden ? UiPolicy::Mode::Hidden : background ? UiPolicy::Mode::Background : UiPolicy::Mode::Visible);
-    const bool functional = qEnvironmentVariable("CONFLUX_PRIVATE_ROUTING_CHECK") == "1";
     // Private model diagnostics use the host control schedule but cannot enter
     // host qualification or extend the existing generated-fixture modes.
     if ((privateControls && !functional) || (hourScreen && functional)) return 2;
@@ -192,7 +195,10 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
     if (!valid || !durationValid ||
         (!functional && qEnvironmentVariable("CONFLUX_ALLOW_HOST_SOAK") != "1")) return 2;
     const auto platform = QGuiApplication::platformName();
-    if (functional ? (platform != "offscreen" && platform != "minimal") : (platform == "offscreen" || platform == "minimal")) return 2;
+    if (functional ? (platform != "offscreen" && platform != "minimal") : (platform == "offscreen" || platform == "minimal")) {
+        std::cerr << "Qt platform disagrees with the playback mode\n";
+        return 2;
+    }
     const auto output = QString::fromLocal8Bit(argv[4]), stop = QString::fromLocal8Bit(argv[6]);
     const auto recordingPath = output + "/master.wav";
     if (qEnvironmentVariable("XDG_CACHE_HOME") != output + "/cache" || !QFileInfo(output + "/cache").isDir()) return 2;
