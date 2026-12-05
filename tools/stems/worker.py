@@ -72,11 +72,15 @@ def bundled_openvino_runtime(runtime, backend):
     return None
 
 
+class _InferenceCancelled(Exception):
+    """An obsolete request was cancelled by the same native process."""
+
+
 class NativeRuntime:
     """Bounded JSONL/raw-file bridge to tools/runtime/htdemucs_segment.cpp."""
 
     def __init__(self, runtime, model, backend, threads, timeout, *, passive_openmp=True,
-                 spool_directory=None, max_stderr_bytes=None):
+                 spool_directory=None, max_stderr_bytes=None, cooperative_cancel=False):
         if (max_stderr_bytes is not None and (type(max_stderr_bytes) is not int
                 or not 0 < max_stderr_bytes <= 65536)):
             raise ValueError("invalid native diagnostic byte limit")
@@ -86,6 +90,8 @@ class NativeRuntime:
         self._closed = False
         self._close_failed = False
         self._idle = False
+        self._cancel_fd = None
+        self._cancel_sent = None
         self.max_stderr_bytes = max_stderr_bytes
         self._stderr_tail = bytearray()
         self.timeout = timeout
@@ -101,6 +107,7 @@ class NativeRuntime:
                 self._cleanup.callback(self._remove_spool)
             self.stderr = self._cleanup.enter_context((self.root / "runtime.stderr").open("wb"))
             environment = os.environ.copy()
+            environment.pop("CONFLUX_OPENVINO_CANCEL_FD", None)
             if backend == "vulkan" and passive_openmp:
                 # CPU workers should sleep while the integrated GPU runs. Keep this
                 # policy local to the separator; CPU inference inherits the caller.
@@ -109,13 +116,21 @@ class NativeRuntime:
                                         ("OMP_WAIT_POLICY", "GOMP_SPINCOUNT") if key in environment}
             command = [str(runtime), "--model", str(model), "--backend", backend,
                        "--threads", str(threads)]
-            if bundled_openvino_runtime(runtime, backend) is not None:
-                # The bundled script needs the same Python environment as its supervisor.
-                command = [sys.executable, "-B", *command]
-            self.process = subprocess.Popen(
-                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=self.stderr if max_stderr_bytes is None else subprocess.PIPE,
-                bufsize=0, env=environment)
+            with ExitStack() as launch:
+                inherited = ()
+                if bundled_openvino_runtime(runtime, backend) is not None:
+                    # The bundled script needs the same Python environment as its supervisor.
+                    command = [sys.executable, "-B", *command]
+                    if cooperative_cancel:
+                        reader, self._cancel_fd = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+                        launch.callback(os.close, reader)
+                        self._cleanup.callback(os.close, self._cancel_fd)
+                        environment["CONFLUX_OPENVINO_CANCEL_FD"] = str(reader)
+                        inherited = (reader,)
+                self.process = subprocess.Popen(
+                    command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=self.stderr if max_stderr_bytes is None else subprocess.PIPE,
+                    bufsize=0, env=environment, pass_fds=inherited)
             if max_stderr_bytes is not None:
                 self._cleanup.callback(self.process.stderr.close)
             self._cleanup.callback(self.process.stdout.close)
@@ -226,6 +241,17 @@ class NativeRuntime:
         self._idle = True
         return ready
 
+    def cancel_inference(self, request_id):
+        if self._cancel_fd is None or self._cancel_sent == request_id:
+            return
+        # Mark the exact request before the runtime can acknowledge the pipe write.
+        previous = self._cancel_sent
+        self._cancel_sent = request_id
+        try:
+            os.write(self._cancel_fd, request_id.to_bytes(8, "little"))
+        except (BlockingIOError, BrokenPipeError):
+            self._cancel_sent = previous
+
     def infer(self, samples, request_id):
         self._idle = False
         input_path, output_path = self.root / "input.f32", self.root / "output.f32"
@@ -236,6 +262,11 @@ class NativeRuntime:
         if self.process.stdin.write(wire) != len(wire):
             raise RuntimeError("incomplete native stem request write")
         result = self._receive()
+        if (self._cancel_sent == request_id
+                and result == {"event": "cancelled", "id": request_id}
+                and type(result["id"]) is int and not output_path.exists()):
+            self._idle = True
+            raise _InferenceCancelled
         if (result.get("event") != "result" or result.get("id") != request_id
                 or result.get("frames") != WINDOW or result.get("stems") != len(STEMS)):
             raise RuntimeError(f"unexpected native stem result: {result}")
@@ -1030,6 +1061,14 @@ class StemWorker:
             # ownership if an exact-window seek interrupts publication.
             try:
                 output, metrics, elapsed = future.result()
+            except _InferenceCancelled:
+                self._retire_inference_locked(event["request_id"])
+                if owner == command:
+                    raise
+                self._emit_locked("discarded", owner.generation, request_id=event["request_id"],
+                                  source_id=event["source_id"], window_start_frame=event["window_start_frame"],
+                                  request_ms=(time.monotonic() - event["timestamp"]) * 1000)
+                return None
             except BaseException:
                 self._retire_inference_locked(event["request_id"])
                 raise
@@ -1042,6 +1081,17 @@ class StemWorker:
                        request_ms=elapsed)
             return None
         return output, metrics, elapsed
+
+    def _cancel_distant_inference(self, command, pending):
+        cancel = getattr(self._native, "cancel_inference", None)
+        lead = _first_contributing_window(command.start) * HOP - pending.event["window_start_frame"]
+        if (cancel is None or pending.source.source_format != "f32le"
+                or pending.command.source_generation != command.source_generation
+                or lead <= _SEEK_CACHE_WINDOWS * HOP):
+            return
+        with self._condition:
+            if self._command == command and not self._closed and not pending.future.done():
+                cancel(pending.event["request_id"])
 
     @staticmethod
     def _matches_window(reply, command, source, start):
@@ -1085,7 +1135,7 @@ class StemWorker:
             if not self._retire_obsolete_failure(pending, error):
                 raise _Superseded from error
         else:
-            if matching:
+            if matching and reply is not None:
                 if _signature(source.path) != source.signature:
                     raise RuntimeError("stem source changed during pending inference")
                 output, metrics, elapsed = reply
@@ -1267,10 +1317,10 @@ class StemWorker:
             _, request_id, weighted = cached
             return request_id, weighted, time.monotonic(), {"inference_reused": True}
         pending = self._pending_inference
-        if preroll and self._matches_window(pending, command, source, target_window * HOP):
+        if (preroll and self._matches_window(pending, command, source, target_window * HOP)
+                and self._wait_inference(command, adopt=True) is not None):
             # Release the native exchange for preroll. A newer seek
             # can still use this reply as its target or overlap.
-            self._wait_inference(command, adopt=True)
             with self._condition:
                 latest = self._command
                 if (self._closed or latest is None or latest.source_generation != command.source_generation
@@ -1487,8 +1537,9 @@ class StemWorker:
                                 # Before a cold seek publishes, a failed old request
                                 # still belongs to its original generation. Keep a
                                 # successful reply for a contributing missing window.
-                                self._wait_inference(command, adopt=retain, keep_pending=retain)
-                                if retain:
+                                self._cancel_distant_inference(command, pending)
+                                reply = self._wait_inference(command, adopt=retain, keep_pending=retain)
+                                if retain and reply is not None:
                                     retained_service = pending.event["window_start_frame"], service_started
                             except _Superseded:
                                 raise

@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 from time import monotonic, process_time_ns
 
@@ -224,7 +225,29 @@ def read_request(stream):
     return request
 
 
-def infer(transform, compiled, outputs, request):
+def cancellable_infer(inference, cancel_fd, request_id, inputs, outputs):
+    # AudioTransform keeps the input views unchanged until this request retires.
+    inference.start_async(inputs, share_inputs=True)
+    token = request_id.to_bytes(8, "little")
+    while not inference.wait_for(20):
+        try:
+            # Fixed-size atomic writes on the private pipe preserve request boundaries.
+            while (pending := os.read(cancel_fd, 8)) and pending != token:
+                pass
+        except BlockingIOError:
+            continue
+        if pending == token:
+            inference.cancel()
+            try:
+                inference.wait()
+            except RuntimeError as error:
+                if not str(error).rstrip().endswith("Infer Request was canceled"):
+                    raise
+            return None
+    return {port: inference.get_tensor(port).data for port in outputs.values()}
+
+
+def infer(transform, compiled, outputs, request, cancellable=None):
     np = transform.np
     started = monotonic()
     with Path(request["input"]).open("rb") as stream:
@@ -238,7 +261,14 @@ def infer(transform, compiled, outputs, request):
     inputs, norm = transform.graph_inputs(clip)
     prepared = monotonic()
     # Consume these views before the next request can overwrite them.
-    result = compiled(inputs, share_outputs=True)
+    if cancellable is None:
+        result = compiled(inputs, share_outputs=True)
+    else:
+        inference, cancel_fd = cancellable
+        result = cancellable_infer(inference, cancel_fd, request["id"], inputs, outputs)
+        if result is None:
+            send(event="cancelled", id=request["id"])
+            return
     computed = monotonic()
     output = transform.graph_output(result[outputs[FREQ_SHAPE]], result[outputs[TIME_SHAPE]], norm)
     restored = monotonic()
@@ -281,11 +311,17 @@ def serve(model, threads, cache):
     if set(outputs) != {FREQ_SHAPE, TIME_SHAPE}:
         raise ValueError("OpenVINO stem graph returned unexpected output shapes")
     transform = AudioTransform(np)
+    cancellable = None
+    if (descriptor := os.environ.get("CONFLUX_OPENVINO_CANCEL_FD")) is not None:
+        cancel_fd = int(descriptor)
+        if cancel_fd < 3 or not stat.S_ISFIFO(os.fstat(cancel_fd).st_mode) or os.get_blocking(cancel_fd):
+            raise ValueError("invalid OpenVINO cancellation pipe")
+        cancellable = compiled.create_infer_request(), cancel_fd
     send(event="ready", backend="cpu", threads=threads, sample_rate=RATE, segment_frames=FRAMES, channels=2,
          stems=SOURCES, revision=runtime_revision(ov.get_version(), np.__version__),
          weight_storage="native", fence_wait_mode="blocking", pid=os.getpid())
     while (request := read_request(sys.stdin.buffer)) is not None:
-        infer(transform, compiled, outputs, request)
+        infer(transform, compiled, outputs, request, cancellable)
 
 
 def main():
