@@ -2072,8 +2072,12 @@ void validatePrivateEnvironment(const std::filesystem::path& runtime)
 }
 class TestRouteDevice {
 public:
-    TestRouteDevice()
+    explicit TestRouteDevice(bool enumerateAlternatives)
     {
+        if (!enumerateAlternatives) {
+            info_.params = params_ + 1;
+            info_.n_params = 1;
+        }
         try {
             start();
         } catch (...) {
@@ -2185,19 +2189,21 @@ private:
                          std::uint32_t limit, const spa_pod* filter)
     {
         auto& self = *static_cast<TestRouteDevice*>(data);
-        if (id != SPA_PARAM_Route && id != SPA_PARAM_EnumRoute) return -ENOENT;
+        if (id != SPA_PARAM_Route && (id != SPA_PARAM_EnumRoute || self.info_.n_params == 1)) return -ENOENT;
         const auto routes = id == SPA_PARAM_Route ? 1u : 2u;
         for (std::uint32_t count=0; index<routes && count<limit; ++index) {
             const auto route = id == SPA_PARAM_Route ? self.selected_ : static_cast<std::int32_t>(index);
             std::array<std::uint8_t,384> wire{}, filtered{};
             spa_pod_builder builder = SPA_POD_BUILDER_INIT(wire.data(), wire.size());
+            const auto availability = id == SPA_PARAM_Route && self.info_.n_params != 1
+                ? SPA_PARAM_AVAILABILITY_unknown
+                : self.available_[route] ? SPA_PARAM_AVAILABILITY_yes : SPA_PARAM_AVAILABILITY_no;
             const auto* object = static_cast<spa_pod*>(spa_pod_builder_add_object(&builder,
                 SPA_TYPE_OBJECT_ParamRoute, id,
                 SPA_PARAM_ROUTE_index, SPA_POD_Int(route),
                 SPA_PARAM_ROUTE_direction, SPA_POD_Id(SPA_DIRECTION_OUTPUT),
                 SPA_PARAM_ROUTE_device, SPA_POD_Int(profile),
-                SPA_PARAM_ROUTE_available, SPA_POD_Id(self.available_[route] ?
-                    SPA_PARAM_AVAILABILITY_yes : SPA_PARAM_AVAILABILITY_no)));
+                SPA_PARAM_ROUTE_available, SPA_POD_Id(availability)));
             spa_pod_builder result = SPA_POD_BUILDER_INIT(filtered.data(), filtered.size());
             spa_pod* param = nullptr;
             if (!object || spa_pod_filter(&result, &param, object, filter)<0) continue;
@@ -2224,15 +2230,16 @@ int unavailableChannels(const RoutingSnapshot& status, const std::string& name)
     });
 }
 
-void runAvailabilityChange(const std::filesystem::path& directory)
+void runAvailabilityChange(const std::filesystem::path& directory, bool enumerateAlternatives)
 {
-    TestRouteDevice device;
+    TestRouteDevice device(enumerateAlternatives);
     Sink master("conflux-routing-check-route-events-master",2);
     Sink cue("conflux-routing-check-route-events-cue",2,true,device.id(),TestRouteDevice::profile);
     device.set(true, false, 1);
     auto snapshot = discover(4);
     require(unavailableChannels(snapshot, cue.name()) == 2,
-        "Discovery waits for the active cue route and its unavailable status");
+        enumerateAlternatives ? "Discovery waits for the active cue route and its unavailable status" :
+        "Discovery honors unavailable status from the active-only cue device");
     device.set(true, true, 0);
     snapshot = discover(4);
     require(unavailableChannels(snapshot, cue.name()) == 0,
@@ -2245,7 +2252,7 @@ void runAvailabilityChange(const std::filesystem::path& directory)
     LiveSession::InitialState state;
     state.playing={true,true}; state.deckGain={.5F,.25F}; state.masterGain=.5F;
     state.cueSelected={false,true}; state.cueGain=.75F;
-    const auto file=directory/"route-notifications.wav";
+    const auto file=directory/(enumerateAlternatives ? "route-notifications.wav" : "active-route-notifications.wav");
     StereoRecorder recorder(file);
     LiveSession session(a,b,state);
     std::string error;
@@ -2336,7 +2343,8 @@ int main(int argc, char** argv)
                 "Fresh absolute recording output directory validated");
         pw_init(nullptr, nullptr);
         if (deviceRouteOnly) {
-            runAvailabilityChange(output);
+            runAvailabilityChange(output, true);
+            runAvailabilityChange(output, false);
             std::cout << "{\"passed\":true,\"qualified\":false,\"checks\":";
             writeChecks(std::cout);
             std::cout << "}\n";
