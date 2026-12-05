@@ -174,7 +174,9 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
     const auto selectedBackend = qEnvironmentVariable("CONFLUX_TEST_STEM_BACKEND", QStringLiteral("vulkan"));
     const bool openVinoCpu = selectedBackend == "cpu";
     const bool functional = qEnvironmentVariable("CONFLUX_PRIVATE_ROUTING_CHECK") == "1";
-    if (selectedBackend != "vulkan" && (!openVinoCpu || !hourWorkload || functional)) {
+    const bool cpuMode = (!functional && (hourWorkload || mode == "--live-stems-controls")) ||
+        (functional && mode == "--private-live-stems-controls");
+    if (selectedBackend != "vulkan" && (!openVinoCpu || !cpuMode)) {
         std::cerr << "Stem backend is unavailable for this playback mode\n";
         return 2;
     }
@@ -187,7 +189,7 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
     // host qualification or extend the existing generated-fixture modes.
     if ((privateControls && !functional) || (hourScreen && functional)) return 2;
     const bool shortFunctional = functional && !privateControls;
-    const bool fixedTwoMinute = privateControls || (normalRedraw && !functional);
+    const bool fixedTwoMinute = privateControls || openVinoCpu || (normalRedraw && !functional);
     bool valid = false;
     const int seconds = QString::fromLocal8Bit(argv[5]).toInt(&valid);
     const auto durationValid = hour ? seconds == 3600 : hourScreen ? seconds == 540 : fixedTwoMinute ? seconds == 120 :
