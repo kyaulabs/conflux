@@ -247,15 +247,22 @@ public:
             std::vector<std::int32_t> devices;
             std::uint32_t availability = SPA_PARAM_AVAILABILITY_unknown;
         };
+        struct ActiveRoute {
+            std::int32_t index;
+            std::uint32_t availability;
+        };
         struct Routes {
             std::map<std::int32_t, Route> routes;
-            std::map<std::int32_t, std::int32_t> active;
+            std::map<std::int32_t, ActiveRoute> active;
 
             bool unavailable(std::int32_t profileDevice) const
             {
                 if (const auto selected = active.find(profileDevice); selected != active.end()) {
-                    if (const auto route = routes.find(selected->second); route != routes.end())
+                    const auto& selection = selected->second;
+                    if (selection.availability == SPA_PARAM_AVAILABILITY_no) return true;
+                    if (const auto route = routes.find(selection.index); route != routes.end())
                         return route->second.availability == SPA_PARAM_AVAILABILITY_no;
+                    if (selection.availability == SPA_PARAM_AVAILABILITY_yes) return false;
                 }
                 // Some profiles expose nodes for unplugged ports without selecting a
                 // route. Hide the node only if every reported route says unavailable.
@@ -474,7 +481,7 @@ public:
                     SPA_PARAM_ROUTE_devices, SPA_POD_OPT_Pod(&devices)) < 0 ||
                 direction != SPA_DIRECTION_OUTPUT || route < 0) return;
             if (id == SPA_PARAM_Route) {
-                if (profileDevice >= 0) device.pending.active[profileDevice] = route;
+                if (profileDevice >= 0) device.pending.active[profileDevice] = {route, availability};
                 return;
             }
             DeviceWatch::Route detail;
