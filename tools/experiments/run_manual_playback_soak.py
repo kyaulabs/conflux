@@ -455,7 +455,7 @@ def validate_hour_result(native, observations, background=False, *, screen=False
             "scope": scope}
 
 
-def validate_active_controls(native, observations=None, *, functional=False, normal_redraw=False):
+def validate_active_controls(native, observations=None, *, functional=False, normal_redraw=False, openvino_cpu=False):
     """Validate the fixed actual-Qt sequence; private evidence never qualifies service timing."""
     def check(value, message):
         if not value:
@@ -469,7 +469,8 @@ def validate_active_controls(native, observations=None, *, functional=False, nor
           native.get("functional_only") is functional and native.get("host_audio") is (not functional) and
           native.get("ui_mode") == "visible" and native.get("window_policy") == "visible", "incomplete/wrong mode")
     seconds = native.get("requested_seconds")
-    check(type(seconds) is int and (1 <= seconds <= 10 if functional else seconds == 120 if normal_redraw else 120 <= seconds <= 180), "duration admission")
+    check(type(seconds) is int and (1 <= seconds <= 10 if functional else
+          seconds == 120 if normal_redraw or openvino_cpu else 120 <= seconds <= 180), "duration admission")
     check(native.get("manual_controls_complete") is True and len(native.get("manual_controls", [])) == 16,
           "missing/incomplete control sequence")
     check(native["measurement_intervals_closed"] and native["last_recovery_complete"] and
@@ -536,7 +537,11 @@ def validate_active_controls(native, observations=None, *, functional=False, nor
           0 < native["maximum_frame_presentation_gap_ns"] < 2000000000, "UI not responsive")
     if not functional:
         check(native["execution_deadline_misses"] == 0 and observations is not None, "host timing evidence missing")
-        check(live_timing_passes(observations), "strict service p99/loss/thirteen-phase gate failed")
+        if openvino_cpu:
+            configuration = native.get("configuration", {})
+            check(configuration.get("backend") == "cpu" and configuration.get("threads") == 4,
+                  "unexpected OpenVINO controls configuration")
+        check(live_timing_passes(observations, openvino_cpu=openvino_cpu), "strict service p99/loss/thirteen-phase gate failed")
         check(bool(native["timing"]) and all(x["driver_position_observed"] and not x["driver_position_discontinuities"] and
               not x["driver_recovery_flags"] and x["graph_quantum_min"] == x["graph_quantum_max"] == 256
               for x in native["timing"]), "driver continuity/quantum fault")
@@ -1046,10 +1051,11 @@ def run_live(args):
             raise RuntimeError("Actual-model host check requires the exact model for the selected runtime")
         if openvino_cpu:
             runtime = assets["runtime"].resolve()
-            if (not hour_workload or not args.expected_runtime_sha256
+            allowed_controls = active_controls and not (background or normal_redraw) and args.seconds == 120
+            if (not (hour_workload or allowed_controls) or not args.expected_runtime_sha256
                     or runtime.parent != assets["worker"].resolve().parent
                     or runtime.name not in ("openvino_runtime.py", "conflux-stem-runtime-openvino")):
-                raise RuntimeError("OpenVINO sustained workloads require the pinned bundled CPU runtime beside its worker")
+                raise RuntimeError("OpenVINO playback requires an admitted workload and the pinned bundled CPU runtime beside its worker")
         if expected_runtime != FLASH_RUNTIME_SHA256:
             result["expected_runtime_sha256"] = expected_runtime
         result["guard_before"] = live_guard()
@@ -1182,7 +1188,8 @@ def run_live(args):
         result["host_after"] = observation(sensors); result["thermal_summary"] = thermal_summary(output / "host-observations.jsonl")
         result["power_after"] = power_state(); result["guard_after"] = live_guard()
         if active_controls:
-            result["active_controls"] = validate_active_controls(native, result["observations"], normal_redraw=normal_redraw)
+            result["active_controls"] = validate_active_controls(native, result["observations"],
+                                                                  normal_redraw=normal_redraw, openvino_cpu=openvino_cpu)
         if hour or screen:
             key = "hour_screen_checks" if screen else "hour_gates"
             result[key] = validate_hour_result(native, result["observations"], background,
@@ -1314,7 +1321,7 @@ def main():
     for name in ("python", "exporter", "worker", "service", "runtime", "model", "readiness-decision"):
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--openvino-cpu", action="store_true",
-                        help="use the pinned OpenVINO CPU runtime for the hour or nine-minute screen")
+                        help="use the pinned OpenVINO CPU runtime for the hour, nine-minute screen or two-minute visible active controls")
     parser.add_argument("--expected-runtime-sha256", metavar="HEX",
                         help="Expected SHA-256 of the actual live runtime (default: promoted Flash runtime)")
     parser.add_argument("--master-sink", metavar="PIPEWIRE_NODE",
@@ -1338,9 +1345,6 @@ def main():
         digest = args.expected_runtime_sha256
         if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
             parser.error("--expected-runtime-sha256 requires 64 lowercase hexadecimal digits")
-    if args.openvino_cpu and (not (args.live_stems_hour or args.live_stems_hour_screen)
-                              or args.expected_runtime_sha256 is None):
-        parser.error("--openvino-cpu requires the hour or hour screen and an exact runtime SHA-256")
     if args.active_controls and (not args.live_stems or args.live_stems_hour or args.background):
         parser.error("--active-controls requires short visible --live-stems")
     if args.background and not live_mode:
@@ -1350,6 +1354,10 @@ def main():
         args.seconds = fixed_seconds or (120 if args.live_stems else 1800)
     if args.normal_redraw and (not args.active_controls or not args.live_stems or args.live_stems_hour or args.background or args.seconds != 120):
         parser.error("--normal-redraw requires exactly 120 seconds of short visible --live-stems --active-controls")
+    if args.openvino_cpu:
+        allowed_controls = args.active_controls and not args.normal_redraw and args.seconds == 120
+        if not (args.live_stems_hour or args.live_stems_hour_screen or allowed_controls) or args.expected_runtime_sha256 is None:
+            parser.error("--openvino-cpu requires the hour, hour screen or 120-second visible active controls and an exact runtime SHA-256")
     live_names = ("python", "exporter", "worker", "service", "runtime", "model", "readiness_decision")
     if live_mode:
         valid_duration = args.seconds == fixed_seconds if fixed_seconds else 120 <= args.seconds <= 180

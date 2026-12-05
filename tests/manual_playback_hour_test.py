@@ -1146,6 +1146,39 @@ class HourPlaybackTest(unittest.TestCase):
                         openvino_cpu=True, expected_runtime_sha256=runtime, model_bytes=model, expect_launch=False)
                     self.assertRegex(result["error"], error)
 
+    def test_openvino_controls_require_exact_visible_two_minute_mode(self):
+        mode = ("--live-stems", "--active-controls", "--openvino-cpu")
+        pin = ("--expected-runtime-sha256", "1" * 64)
+        _, args = self.cli(*mode, *pin)
+        self.assertEqual(args.seconds, 120)
+        for extra in (("--background",), ("--normal-redraw",), ("--seconds", "121")):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                self.cli(*mode, *pin, *extra)
+        with self.assertRaises(SystemExit):
+            self.cli(*mode)
+
+    def test_openvino_controls_use_cpu_phase_schema_and_strict_tail(self):
+        native, observations = self.controls_fixture()
+        native["configuration"] = {"backend": "cpu", "threads": 4}
+        for key in soak.OPENVINO_ABSENT_PHASES:
+            observations["chunk_phases"]["fields"][key] = {"count": 0}
+        self.assertEqual(soak.validate_active_controls(native, observations, openvino_cpu=True)["actions"], 16)
+        for invalid in (
+            {"inferred_service_hops": {"count": 21, "nearest_rank_p99_ms": 4095}},
+            {"service_hops": observations["service_hops"] | {"nearest_rank_p99_ms": 4095}},
+            {"chunk_phases": {"fields": observations["chunk_phases"]["fields"] |
+                              {"native_graph_compute_ms": {"count": 21}}}},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, "strict service p99"):
+                soak.validate_active_controls(native, observations | invalid, openvino_cpu=True)
+        runtime = b"generated OpenVINO fixture"
+        digest = hashlib.sha256(runtime).hexdigest()
+        _, result, _, _, _ = self.live_watchdog_run(0, [.1], completed_controls=(native, observations),
+            runtime_bytes=runtime, expected_runtime_sha256=digest, openvino_cpu=True, completed_exit=1)
+        self.assertEqual(result["command"][1], "--live-stems-controls")
+        self.assertEqual(result["active_controls"]["actions"], 16)
+        self.assertTrue(result["pins_unchanged"])
+
     def test_openvino_hour_requires_an_hour_readiness_receipt(self):
         with tempfile.TemporaryDirectory() as area:
             path = Path(area) / "ready.json"
