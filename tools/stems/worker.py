@@ -480,6 +480,9 @@ class _FinalizedHops:
         if self.hops and start < max(self.hops):
             # Fill unused space on rewind without displacing the retained suffix.
             extra = samples.nbytes + (0 if successor_retained else tail.nbytes)
+            prior_tail = self.tails.get(start - HOP)
+            if prior_tail is not None:
+                extra -= prior_tail.nbytes
             if len(self.hops) >= _FINALIZED_HOPS or extra > spare_bytes:
                 return False
         samples.setflags(write=False)
@@ -1246,7 +1249,16 @@ class StemWorker:
                 if source.source_format == "f32le" and weighted is not None:
                     if completed_hop is not None:
                         # Keep one body per complete hop within the shared budget.
+                        # The complete hop replaces any weighted data for
+                        # this window, so only its net retained size is new.
                         spare = _CACHE_PCM_BYTES - self._replay_cache_bytes_locked()
+                        cached_window = self._weighted_windows.get(start)
+                        if cached_window is not None:
+                            body, tail = cached_window[2]
+                            spare += body.nbytes + tail.nbytes
+                        cached_overlap = self._weighted_overlaps.get(start)
+                        if cached_overlap is not None:
+                            spare += cached_overlap[1].nbytes
                         if finalized.add(start, source, request_id, completed_hop, overlap_tail,
                                          spare_bytes=spare):
                             self._weighted_windows.pop(start, None)
