@@ -712,15 +712,16 @@ def unmeasured_intervals(beat_frames, silent_cores):
         # its preceding beat is also inside the confirmed silence.
         for index in range(first + 1, bisect_right(beat_frames, end, lo=last)):
             unmeasured[index] = True
-        # A nearby break bounds each audible flank. Beats on the far
-        # side of another break cannot establish this passage's clock.
-        left_start = max(0, first - 4)
+        # A nearby break bounds each audible flank. Include a beat at
+        # the start of a rest because its preceding interval is still audible.
+        left_end = bisect_right(beat_frames, begin, lo=first)
+        left_start = max(0, left_end - 4)
         if core:
-            left_start = bisect_left(beat_frames, silent_cores[core - 1][1], left_start, first)
+            left_start = bisect_left(beat_frames, silent_cores[core - 1][1], left_start, left_end)
         right_end = min(len(beat_frames), last + 4)
         if core + 1 < len(silent_cores):
-            right_end = bisect_left(beat_frames, silent_cores[core + 1][0], last, right_end)
-        left = beat_frames[left_start:first]
+            right_end = bisect_right(beat_frames, silent_cores[core + 1][0], last, right_end)
+        left = beat_frames[left_start:left_end]
         right = beat_frames[last:right_end]
         if len(left) < 3 or len(right) < 3:
             # One longer flank can establish the clock when all available
