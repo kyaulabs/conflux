@@ -27,7 +27,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.stems.export import _PinnedFile
 from tools.stems.worker import (CHANNELS, HOP, OVERLAP, RATE, STEMS, WINDOW,
-                                NativeRuntime, StemWorker, _SEEK_CACHE_WINDOWS)
+                                NativeRuntime, StemWorker, _CACHE_PCM_BYTES, _SEEK_CACHE_WINDOWS)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "benchmarks"))
 from stem_worker import Load
 
@@ -1106,6 +1106,38 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(len(repeat), len(first))
         for i, chunk in enumerate(repeat):
             np.testing.assert_array_equal(chunk["samples"], first[i]["samples"][:, 1 if i == 0 else 0:])
+
+    def test_rewind_reuses_completed_hop_when_replacing_its_weighted_audio(self):
+        raw = self.root / "rewind-replace-weighted.f32"
+        np.resize(self.audio, (36 * HOP - 7, CHANNELS)).astype("<f4").tofile(raw)
+        worker, backend = self.worker(max_ready=1, _finalized_replay=True)
+
+        def consume_prefix(generation, count):
+            chunks = [self.event(worker, "chunk", generation) for _ in range(count - 1)]
+            with worker._condition:
+                # Observe the last lease without freeing the sole ready slot.
+                # The next seek clears it before the worker can decode its successor.
+                self.assertTrue(worker._condition.wait_for(
+                    lambda: worker._chunks and worker._chunks[0]["generation"] == generation,
+                    timeout=4))
+                chunks.append(worker._chunks[0])
+                self.assertLessEqual(worker._replay_cache_bytes_locked(), _CACHE_PCM_BYTES)
+            return chunks
+
+        consume_prefix(worker.load_f32(raw), 28)
+        consume_prefix(worker.seek(30 * HOP + 17), 4)
+        frame = 27 * HOP + 17
+        original = consume_prefix(worker.seek(frame), 4)
+        consume_prefix(worker.seek(frame), 4)
+        calls = backend.calls
+        replay = consume_prefix(worker.seek(frame), 4)
+
+        self.assertEqual(backend.calls, calls)
+        self.assertEqual([chunk["frame_start"] for chunk in replay],
+                         [frame, 28 * HOP, 29 * HOP, 30 * HOP])
+        self.assertTrue(all(chunk["inference_reused"] for chunk in replay))
+        for expected, received in zip(original, replay, strict=True):
+            np.testing.assert_array_equal(expected["samples"], received["samples"])
 
     def test_nearby_rewind_preserves_cached_suffix_after_missing_windows(self):
         target_window = 2
