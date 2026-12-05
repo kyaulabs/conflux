@@ -111,18 +111,62 @@ class ProtocolTest(unittest.TestCase):
                              {port: completed.get_tensor.return_value.data})
             completed.cancel.assert_not_called()
 
-            os.write(writer, (3).to_bytes(8, "little"))
+            def cancel_during_wait(request_id):
+                def wait(_timeout):
+                    os.write(writer, request_id.to_bytes(8, "little"))
+                    return False
+                return wait
+
             cancelled = Mock()
-            cancelled.wait_for.return_value = False
+            cancelled.wait_for.side_effect = cancel_during_wait(3)
             cancelled.wait.side_effect = RuntimeError("Infer Request was canceled\n")
             self.assertIsNone(cancellable_infer(cancelled, reader, 3, inputs, {"audio": port}))
+            cancelled.start_async.assert_called_once_with(inputs, share_inputs=True)
             cancelled.cancel.assert_called_once_with()
             cancelled.get_tensor.assert_not_called()
 
-            os.write(writer, (4).to_bytes(8, "little"))
+            cancelled.wait_for.side_effect = cancel_during_wait(4)
             cancelled.wait.side_effect = RuntimeError("unexpected model error")
             with self.assertRaisesRegex(RuntimeError, "unexpected model error"):
                 cancellable_infer(cancelled, reader, 4, inputs, {"audio": port})
+
+    def test_cancelled_request_skips_reading_and_transforming_audio(self):
+        infer = MODULE["infer"]
+        transform, compiled, inference = Mock(), Mock(), Mock()
+        request = {"id": 2, "input": "/unused/input", "output": "/unused/output"}
+        with ExitStack() as cleanup:
+            reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            cleanup.callback(os.close, reader)
+            cleanup.callback(os.close, writer)
+            os.write(writer, (1).to_bytes(8, "little") + (2).to_bytes(8, "little"))
+            with patch.dict(infer.__globals__, {"send": Mock()}) as runtime:
+                infer(transform, compiled, {}, request, (inference, reader))
+                runtime["send"].assert_called_once_with(event="cancelled", id=2)
+            transform.graph_inputs.assert_not_called()
+            transform.graph_output.assert_not_called()
+            inference.start_async.assert_not_called()
+            compiled.assert_not_called()
+
+    def test_cancelled_request_skips_dispatch_and_the_next_request_runs(self):
+        cancellable_infer = MODULE["cancellable_infer"]
+        inference, port = Mock(), object()
+        inputs = {"audio": object()}
+        outputs = {"audio": port}
+        with ExitStack() as cleanup:
+            reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            cleanup.callback(os.close, reader)
+            cleanup.callback(os.close, writer)
+            os.write(writer, (1).to_bytes(8, "little") + (2).to_bytes(8, "little"))
+            self.assertIsNone(cancellable_infer(inference, reader, 2, inputs, outputs))
+            inference.start_async.assert_not_called()
+            inference.cancel.assert_not_called()
+            inference.get_tensor.assert_not_called()
+
+            inference.wait_for.return_value = True
+            self.assertEqual(cancellable_infer(inference, reader, 3, inputs, outputs),
+                             {port: inference.get_tensor.return_value.data})
+            inference.start_async.assert_called_once_with(inputs, share_inputs=True)
+            inference.cancel.assert_not_called()
 
     def test_runtime_cache_identity_changes_with_dependencies(self):
         revision = MODULE["runtime_revision"]
