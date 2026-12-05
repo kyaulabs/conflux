@@ -348,9 +348,11 @@ public:
         calls.append(QVariantMap{{"action", "jog"}, {"deck", deck}, {"frames", frames}});
         if (!acceptJog_)
             return false;
-        const auto state = decks_[deck].toMap();
-        snapshotPosition(deck, std::clamp(state["positionSeconds"].toDouble() + frames / 48000.0,
-                                         0.0, state["durationSeconds"].toDouble()));
+        if (acknowledgeNumeric_) {
+            const auto state = decks_[deck].toMap();
+            snapshotPosition(deck, std::clamp(state["positionSeconds"].toDouble() + frames / 48000.0,
+                                             0.0, state["durationSeconds"].toDouble()));
+        }
         return true;
     }
     // This endpoint records routing only. It neither produces scratch PCM nor
@@ -4234,14 +4236,14 @@ private slots:
                 QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
                 const auto call = ui_->endpoint.calls.last().toMap();
                 const bool gain = QString(suffix) == "Gain";
-                QCOMPARE(call.value("action").toString(), gain ? QString("gainStep") : QString("seek"));
+                QCOMPARE(call.value("action").toString(), gain ? QString("gainStep") : QString("jog"));
                 QCOMPARE(call.value("deck").toInt(), deck);
                 if (gain) {
                     QCOMPARE(call.value("delta").toDouble(), .01);
                     QVERIFY(slider->property("value").toDouble() > initial);
                 } else {
-                    QVERIFY(call.value("value").toDouble() > initial);
-                    QCOMPARE(call.value("value").toDouble(), slider->property("value").toDouble());
+                    QCOMPARE(call.value("frames").toLongLong(), qint64{4800});
+                    QCOMPARE(slider->property("value").toDouble(), initial + .1);
                 }
             }
         }
@@ -5853,6 +5855,57 @@ private slots:
         QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
         QCOMPARE(ui_->endpoint.calls.last().toMap()["action"].toString(), QString("crossfaderStep"));
         QCOMPARE(ui_->endpoint.calls.last().toMap()["delta"].toDouble(), -.01);
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
+    void rapidOverviewStepsComposeBeforeAcknowledgement_data()
+    {
+        QTest::addColumn<int>("deck");
+        QTest::addColumn<bool>("viaAccessibility");
+        for (int deck = 0; deck < 2; ++deck) {
+            QTest::addRow("deck %d keyboard", deck) << deck << false;
+            QTest::addRow("deck %d accessible actions", deck) << deck << true;
+        }
+    }
+
+    void rapidOverviewStepsComposeBeforeAcknowledgement()
+    {
+        QFETCH(int, deck);
+        QFETCH(bool, viaAccessibility);
+        ui_->endpoint.loadState(0, 2.5);
+        ui_->endpoint.loadState(1, 2.5);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.setNumericAcknowledgement(false);
+        auto* overview = ui_->item(QString("deck%1Seek").arg(deck).toUtf8().constData());
+        auto* peer = ui_->item(QString("deck%1Seek").arg(1 - deck).toUtf8().constData());
+        QVERIFY(overview && peer);
+        overview->forceActiveFocus();
+        QTRY_VERIFY(overview->hasActiveFocus());
+        const double initial = overview->property("value").toDouble();
+        const double peerPosition = peer->property("value").toDouble();
+
+        queueNumericSteps(overview, viaAccessibility);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        QCOMPARE(overview->property("value").toDouble(), initial);
+        const qint64 initialFrame = std::llround(initial * 48000);
+        const qint64 endFrame = std::llround(overview->property("to").toDouble() * 48000);
+        qint64 finalFrame = initialFrame;
+        for (const auto& entry : ui_->endpoint.calls) {
+            const auto call = entry.toMap();
+            QCOMPARE(call["deck"].toInt(), deck);
+            if (call["action"] == "jog")
+                finalFrame = std::clamp(finalFrame + call["frames"].toLongLong(), qint64{0}, endFrame);
+            else {
+                QCOMPARE(call["action"].toString(), QString("seek"));
+                finalFrame = std::llround(call["value"].toDouble() * 48000);
+            }
+        }
+
+        QCOMPARE(finalFrame, initialFrame + 9600);
+        ui_->endpoint.snapshotPosition(deck, finalFrame / 48000.0);
+        QTRY_COMPARE(overview->property("value").toDouble(), finalFrame / 48000.0);
+        QCOMPARE(peer->property("value").toDouble(), peerPosition);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
@@ -7578,7 +7631,8 @@ private slots:
         QTRY_VERIFY(seek->hasActiveFocus());
         QTest::keyClick(ui_->window, Qt::Key_Right);
         QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
-        verifyCueCall(0, "seek", 0);
+        verifyCueCall(0, "jog", 0);
+        QCOMPARE(ui_->endpoint.calls[0].toMap()["frames"].toLongLong(), qint64{4800});
         QCOMPARE(ui_->endpoint.decks()[1], peer);
         QCoreApplication::processEvents();
         QCOMPARE(ui_->endpoint.calls.size(), 1);
@@ -7719,8 +7773,8 @@ private slots:
             const auto count = ui_->endpoint.calls.size();
             QTest::keyClick(ui_->window, Qt::Key_Right);
             QTRY_COMPARE(ui_->endpoint.calls.size(), count + 1);
-            QCOMPARE(ui_->endpoint.calls.last().toMap()["action"].toString(), QString("seek"));
-            QCOMPARE(ui_->endpoint.calls.last().toMap()["deck"].toInt(), deck);
+            verifyCueCall(count, "jog", deck);
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["frames"].toLongLong(), qint64{4800});
         }
         verifyControlsFit({"deck0Cue", "deck0Play", "deck0Seek", "deck0Gain", "deck1Cue", "deck1Play", "deck1Seek", "deck1Gain"});
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
