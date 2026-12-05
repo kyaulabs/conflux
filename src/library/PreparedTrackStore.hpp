@@ -121,7 +121,7 @@ public:
     // A captured key can reject an absent bank before using source/engine and
     // authenticate a present bank's description against the live pipeline.
     // A present candidate still requires their full current identity checks.
-    // A lookup with no captured key runs a bounded engine --describe.
+    // An uncaptured lookup runs bounded engine --describe when a bank may match.
     std::optional<PreparedStemTrack> findPreparedStemBank(const QString& sourcePath,
         const StemEngine& engine, std::stop_token stop = {}, const QString& expectedArtifactKey = {},
         const QString& expectedSource = {});

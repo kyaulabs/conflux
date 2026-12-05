@@ -154,6 +154,18 @@ std::uint64_t cacheUsage(int root, const PreparedTrackStore::Limits& limits, std
     return cacheUsage(root, limits, stop, true); // Existing preparation still collects stale stages.
 }
 
+static void lockCacheLookup(QLockFile& lock, std::stop_token stop)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!lock.tryLock(0)) {
+        checkStop(stop);
+        if (lock.error() != QLockFile::LockFailedError) throw std::runtime_error("Cannot lock prepared cache");
+        if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Prepared cache is busy");
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    checkStop(stop);
+}
+
 static bool capturedArtifactPresent(const QString& cacheRoot, const QByteArray& key,
     const PreparedTrackStore::Limits& limits, std::stop_token stop)
 {
@@ -164,14 +176,7 @@ static bool capturedArtifactPresent(const QString& cacheRoot, const QByteArray& 
         return false;
     }
     QLockFile lock(QDir(cacheRoot).filePath(".lock"));
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!lock.tryLock(0)) {
-        checkStop(stop);
-        if (lock.error() != QLockFile::LockFailedError) throw std::runtime_error("Cannot lock prepared cache");
-        if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Prepared cache is busy");
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    checkStop(stop);
+    lockCacheLookup(lock, stop);
     (void)cacheUsage(root.get(), limits, stop, false);
     struct stat entry{};
     if (fstatat(root.get(), key.constData(), &entry, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -229,6 +234,43 @@ QJsonObject readManifest(int directory, const PreparedTrackStore::Limits& limits
     const auto document = QJsonDocument::fromJson(bytes);
     if (!document.isObject()) throw std::invalid_argument("Prepared cache manifest is malformed");
     return document.object();
+}
+
+static bool mayContainStemBank(const QString& cacheRoot, const QByteArray& sourceId,
+                              const PreparedTrackStore::Limits& limits, std::stop_token stop)
+{
+    Descriptor root(open(QFile::encodeName(cacheRoot).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (root.get() < 0) {
+        if (errno != ENOENT) ioError("Cannot open prepared cache root");
+        checkStop(stop);
+        return false;
+    }
+    QLockFile lock(QDir(cacheRoot).filePath(".lock"));
+    lockCacheLookup(lock, stop);
+    (void)cacheUsage(root.get(), limits, stop, false);
+    for (const auto& name : directoryNames(root.get(), limits.maxEntries + staleStageLimit + 1, stop)) {
+        const auto key = QByteArray::fromStdString(name);
+        if (!hexDigest(key)) continue; // The bounded scan verified live jobs and rejected staging.
+        Descriptor entry(openat(root.get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        if (entry.get() < 0) return true; // Let the full keyed lookup handle an uncertain entry.
+        try {
+            const auto manifest = readManifest(entry.get(), limits, stop);
+            const auto storedSource = manifest.value("source_sha256").toString().toLatin1();
+            const auto pipeline = manifest.value("pipeline").toObject();
+            // Exclude an entry only when its directory name binds both its
+            // claimed source and pipeline. A bad manifest cannot hide a hit.
+            if (!hexDigest(storedSource) || pipeline.isEmpty() ||
+                manifest.value("artifact_key").toString().toLatin1() != key ||
+                preparedArtifactKey(storedSource, pipeline) != key ||
+                (storedSource == sourceId && pipeline.value("kind").toString() == "stem_bank"))
+                return true;
+        } catch (const std::exception&) {
+            checkStop(stop);
+            return true; // Preserve the full lookup's validation of a potentially matching entry.
+        }
+    }
+    checkStop(stop);
+    return false;
 }
 
 audio::PreparedAudio readEntry(int directory, const QByteArray& sourceId, const QByteArray& key,
@@ -682,18 +724,24 @@ std::optional<PreparedStemTrack> PreparedTrackStore::findPreparedStemBank(
     if (!unchanged(sourceBefore, statusOf(source.get()))) throw std::runtime_error("Audio source changed during hashing");
     requireExpectedSource(sourceId, expectedSource);
     const auto files = pinEngine(engine, stop);
-    QJsonObject describe, pipeline;
-    auto key = expectedKey;
-    if (key.isEmpty()) {
-        describe = describeEngine(engine, files, stop);
-        pipeline = stemPipeline(engine, files, describe);
-        key = preparedArtifactKey(sourceId, pipeline);
-    }
     const auto verifyUsed = [&] {
         verifySource(sourcePath, source.get(), sourceBefore, sourceId, stop);
         verifyEngine(files, stop);
         checkStop(stop);
     };
+    QJsonObject describe, pipeline;
+    auto key = expectedKey;
+    if (key.isEmpty()) {
+        // No cached bank can match the snapshot, so the exporter has no
+        // artifact to describe. Keep the source and engine checks on misses.
+        if (!mayContainStemBank(cacheRoot_, sourceId, limits_, stop)) {
+            verifyUsed();
+            return std::nullopt;
+        }
+        describe = describeEngine(engine, files, stop);
+        pipeline = stemPipeline(engine, files, describe);
+        key = preparedArtifactKey(sourceId, pipeline);
+    }
     Descriptor root(open(QFile::encodeName(cacheRoot_).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (root.get() < 0) {
         if (errno != ENOENT) ioError("Cannot open prepared cache root");
@@ -703,14 +751,7 @@ std::optional<PreparedStemTrack> PreparedTrackStore::findPreparedStemBank(
     // The cooperative lock is the only permitted root write. Lookup does not
     // change root permissions or collect/repair any stage or complete artifact.
     QLockFile lock(QDir(cacheRoot_).filePath(".lock"));
-    const auto lockDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!lock.tryLock(0)) {
-        checkStop(stop);
-        if (lock.error() != QLockFile::LockFailedError) throw std::runtime_error("Cannot lock prepared cache");
-        if (std::chrono::steady_clock::now() >= lockDeadline) throw std::runtime_error("Prepared cache is busy");
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    checkStop(stop);
+    lockCacheLookup(lock, stop);
     (void)cacheUsage(root.get(), limits_, stop, false);
     struct stat entryStatus{};
     if (fstatat(root.get(), key.constData(), &entryStatus, AT_SYMLINK_NOFOLLOW) != 0) {
