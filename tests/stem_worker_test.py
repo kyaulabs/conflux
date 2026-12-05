@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Behavior tests for the M0 supervisor, requiring neither model nor GPU."""
 
+from concurrent.futures import Future
 from contextlib import ExitStack
 import hashlib
 import io
@@ -751,6 +752,70 @@ class WorkerTest(unittest.TestCase):
                 final, = self.collect(worker, repeat)
                 np.testing.assert_array_equal(final["samples"], expected[:, 2 * HOP:])
                 self.assertEqual(fake.calls, calls_to_target + 1)
+
+    def test_cold_seek_service_includes_preroll_in_both_replay_modes(self):
+        raw = self.root / "cold-seek-service.f32"
+        self.audio.astype("<f4").tofile(raw)
+        reference, _ = self.worker()
+        expected = np.concatenate([chunk["samples"] for chunk in
+                                   self.collect(reference, reference.load_f32(raw))], axis=1)
+
+        for disk in (False, True):
+            for adopt in (False, True):
+                with self.subTest(disk=disk, adopt=adopt):
+                    directory = self.root / f"timed-replay-{adopt}" if disk else None
+                    if directory is not None:
+                        directory.mkdir()
+                    worker, fake = self.worker(FakeRuntime(blocked=True), max_ready=1,
+                                               _finalized_replay=True, _replay_directory=directory)
+                    try:
+                        if adopt:
+                            opening = worker.load_f32(raw)
+                            self.event(worker, "started", opening)
+                            self.assertTrue(fake.wait_call(1))
+                        else:
+                            opened = worker.load_f32(raw, start_frame=len(self.audio))
+                            self.assertEqual(self.collect(worker, opened), [])
+
+                        frame = HOP + 17
+                        if adopt:
+                            wait_started = Future()
+                            original_wait = worker._wait_inference
+
+                            def timed_wait(command=None, *, adopt=False, keep_pending=False):
+                                if (adopt and command is not None and command.start == frame
+                                        and not wait_started.done()):
+                                    wait_started.set_result(time.monotonic())
+                                return original_wait(command, adopt=adopt, keep_pending=keep_pending)
+
+                            worker._wait_inference = timed_wait
+                        seek = worker.seek(frame)
+                        if not adopt:
+                            preroll = self.event(worker, "started", seek)
+                            self.assertTrue(preroll["preroll"])
+                            preroll_started = preroll["timestamp"]
+                        else:
+                            # Confirm the worker is waiting on the old window
+                            # for this seek before allowing it to complete.
+                            preroll_started = wait_started.result(timeout=2)
+                        fake.release()
+                        target = self.event(worker, "started", seek)
+                        self.assertEqual(target["window_start_frame"], HOP)
+                        self.assertFalse(target["preroll"])
+                        fake.release()
+                        first = self.event(worker, "chunk", seek)
+                        self.assertEqual(first["request_id"], target["request_id"])
+                        self.assertGreaterEqual(first["hop_service_ms"],
+                                                (first["ready_at"] - preroll_started) * 1000)
+                        np.testing.assert_array_equal(first["samples"], expected[:, frame:2 * HOP])
+                        fake.release()
+                        tail, = self.collect(worker, seek)
+                        self.assertLessEqual(tail["hop_service_ms"],
+                                             (tail["ready_at"] - first["ready_at"]) * 1000)
+                        np.testing.assert_array_equal(tail["samples"], expected[:, 2 * HOP:])
+                        self.assertEqual(fake.calls, 3)
+                    finally:
+                        worker.close()
 
     def test_repeat_cold_seek_reuses_preroll_while_suffix_is_pending(self):
         raw = self.root / "cold-seek-preroll.f32"

@@ -1359,7 +1359,7 @@ class StemWorker:
                 finalized.disk.forget(entry)
         return complete
 
-    def _produce(self, command, source, retained_service=None):
+    def _produce(self, command, source, retained_service_started=None):
         if command.start >= source.frames:
             self._emit("complete", command.generation, source_id=source.identity,
                        frame_start=command.start)
@@ -1367,7 +1367,10 @@ class StemWorker:
         target_window = command.start // HOP
         first_window = _first_contributing_window(command.start)
         finalized = self._finalized_hops if source.source_format == "f32le" else None
-        first_lookup_started = time.monotonic()
+        # The first published hop owns its cache lookup and any required
+        # overlap window. Count adopted work from when this seek waits for it.
+        first_service_started = (time.monotonic() if retained_service_started is None
+                                 else retained_service_started)
         first_complete = self._read_finalized(finalized, target_window * HOP, source) if finalized is not None else None
         if first_complete is not None:
             first_window = target_window
@@ -1383,11 +1386,9 @@ class StemWorker:
                     self._condition.wait()
                 cached = self._weighted_window_locked(start)
                 overlap_only = self._weighted_overlap_locked(start, source) if preroll else None
-            service_started = time.monotonic()
+            service_started = first_service_started if index == target_window else time.monotonic()
             complete = None
             if index == target_window:
-                if finalized is not None and finalized.disk is not None:
-                    service_started = first_lookup_started
                 complete = first_complete
                 first_complete = None
             elif finalized is not None and (not preroll or overlap_only is None):
@@ -1398,9 +1399,6 @@ class StemWorker:
             if overlap_only is not None and _signature(source.path) == source.signature:
                 previous = overlap_only
                 continue
-            if retained_service is not None and (retained_service[0] == start or
-                    self._matches_window(self._retained_target, command, source, start)):
-                service_started = min(service_started, retained_service[1])
             completed_hop = None
             if complete is not None and _signature(source.path) == source.signature:
                 request_id, hop, previous = complete
@@ -1527,7 +1525,7 @@ class StemWorker:
                         # still running. Keep its result for a same-source seek.
                         self._wait_inference(recipient if obsolete else None)
                         continue
-                    retained_service = None
+                    retained_service_started = None
                     if self._pending_inference is not None:
                         cached_prefix, retain = self._seek_prefix_status(command)
                         if not cached_prefix:
@@ -1540,7 +1538,7 @@ class StemWorker:
                                 self._cancel_distant_inference(command, pending)
                                 reply = self._wait_inference(command, adopt=retain, keep_pending=retain)
                                 if retain and reply is not None:
-                                    retained_service = pending.event["window_start_frame"], service_started
+                                    retained_service_started = service_started
                             except _Superseded:
                                 raise
                             except Exception as error:
@@ -1558,7 +1556,7 @@ class StemWorker:
                         self._ensure_runtime(command)
                     self._check(command)
                     source = self._source(command)
-                    self._produce(command, source, retained_service)
+                    self._produce(command, source, retained_service_started)
                 except _Superseded:
                     continue
                 except Exception as error:
