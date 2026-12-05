@@ -423,6 +423,10 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
         appendMeasuredInterval(state, aborted); measurementEndOutputFrame = state.outputFrame;
         measurementIntervalsClosed = true;
     };
+    constexpr std::uint64_t diskReplayInputFrames = 16511040, diskReplayOutputFrames = 17971201;
+    // Fit a partial pass, a full pass and a terminal replay in the nine-minute
+    // screen while still using the stock replay cache. The hour keeps its early seek.
+    constexpr std::uint64_t diskReplayScreenSeekFrames = 235ULL * 48000;
     auto beginRecovery = [&](double target, const char* kind) {
         const auto state = controller.audioState();
         appendMeasuredInterval(state);
@@ -519,12 +523,13 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
         if (hourWorkload) {
             const bool fresh = (context.inputFrames44100 == 4127760 && context.outputFrames48000 == 4492801) ||
                 (context.inputFrames44100 == 5933655 && context.outputFrames48000 == 6458401) ||
-                (context.inputFrames44100 == 10319400 && context.outputFrames48000 == 11232001);
+                (context.inputFrames44100 == 10319400 && context.outputFrames48000 == 11232001) ||
+                (context.inputFrames44100 == diskReplayInputFrames && context.outputFrames48000 == diskReplayOutputFrames);
             const bool legacy = context.inputFrames44100 == legacyHourInputFrames &&
                 context.outputFrames48000 == legacyHourOutputFrames;
             require(fresh || (!hourScreen && legacy),
-                hourScreen ? "The hour screen requires the 16-, 23-, or 40-window fresh-replay source geometry" :
-                    "Hour mode requires the measured 23.4-second playback or 16-, 23-, or 40-window fresh-replay source geometry");
+                hourScreen ? "The hour screen requires a supported fresh-replay source geometry" :
+                    "Hour mode requires the measured 23.4-second playback or a supported fresh-replay source geometry");
         } else {
             require(context.outputFrames48000 && context.outputFrames48000 <= 48000ULL * 30,
                 "Use a bounded short source for EOF/replay");
@@ -627,7 +632,9 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
                 ++replayCount; replayPending = true; eofAtOutput = 0;
             } else if (replayPending && !eof) replayPending = false;
             if (!seekIssued && firstAdvanceNs && !recovering && !controlPending && !eof && measure.elapsed() < seconds * 1000LL - (shortFunctional ? 200 : 15000) && acceptedGeneration && acceptedGeneration != completedGeneration) {
-                auto target = std::min<std::uint64_t>(280800, state.sourceFrames[0] / 2);
+                const bool diskReplayScreen = hourScreen && state.sourceFrames[0] == diskReplayOutputFrames;
+                auto target = diskReplayScreen ? diskReplayScreenSeekFrames :
+                    std::min<std::uint64_t>(280800, state.sourceFrames[0] / 2);
                 if (target == state.sourceFrame[0]) target = 0;
                 beginRecovery(double(target) / 48000, "incomplete_generation_seek"); seekIssued = true;
             }
