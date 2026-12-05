@@ -13,6 +13,9 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <spa/monitor/utils.h>
+#include <spa/param/route.h>
+#include <spa/pod/filter.h>
 #include <cmath>
 #include <cerrno>
 #include <cstdio>
@@ -136,7 +139,7 @@ void failureDiagnostic(LiveSession& session, const char* stage, const char* mess
 
 class Sink {
 public:
-    Sink(std::string name, std::size_t channels, bool cueOnly = false)
+    Sink(std::string name, std::size_t channels, bool cueOnly = false, std::uint32_t device = SPA_ID_INVALID, int profile = -1)
         : name_(std::move(name)), channels_(channels)
     {
         if (channels_ != 2 && channels_ != 4)
@@ -145,12 +148,15 @@ public:
             expected_[channel] = channel >= 2 || cueOnly ? cueValue[channel % 2] : masterValue[channel % 2];
         loop_ = pw_thread_loop_new(name_.c_str(), nullptr);
         if (!loop_) throw std::runtime_error("Cannot create private sink loop");
-        filter_ = pw_filter_new_simple(pw_thread_loop_get_loop(loop_), name_.c_str(),
-            pw_properties_new(PW_KEY_NODE_NAME, name_.c_str(), PW_KEY_MEDIA_CLASS, "Audio/Sink",
+        auto* props = pw_properties_new(PW_KEY_NODE_NAME, name_.c_str(), PW_KEY_MEDIA_CLASS, "Audio/Sink",
                 PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Playback",
                 PW_KEY_NODE_AUTOCONNECT, "false", "node.always-process", "true",
-                PW_KEY_NODE_LATENCY, "256/48000", PW_KEY_NODE_RATE, "1/48000", nullptr),
-            &events(), this);
+                PW_KEY_NODE_LATENCY, "256/48000", PW_KEY_NODE_RATE, "1/48000", nullptr);
+        if (device!=SPA_ID_INVALID) {
+            pw_properties_setf(props, PW_KEY_DEVICE_ID, "%u", device);
+            pw_properties_setf(props, "card.profile.device", "%d", profile);
+        }
+        filter_ = pw_filter_new_simple(pw_thread_loop_get_loop(loop_), name_.c_str(), props, &events(), this);
         if (!filter_) { stop(); throw std::runtime_error("Cannot create private sink filter"); }
         for (std::size_t channel = 0; channel < channels_; ++channel) {
             const auto portName = "input_" + std::to_string(channel);
@@ -2064,6 +2070,241 @@ void validatePrivateEnvironment(const std::filesystem::path& runtime)
     require(::lstat(socket.c_str(), &info) == 0 && S_ISSOCK(info.st_mode) && info.st_uid == ::getuid(),
             "Explicit private daemon socket exists and is owned by this user");
 }
+class TestRouteDevice {
+public:
+    TestRouteDevice()
+    {
+        try {
+            start();
+        } catch (...) {
+            stop();
+            throw;
+        }
+    }
+
+    ~TestRouteDevice() { stop(); }
+
+    static constexpr std::int32_t profile = 5;
+
+    std::uint32_t id() const
+    {
+        pw_thread_loop_lock(loop_);
+        const auto value = pw_proxy_get_bound_id(proxy_);
+        pw_thread_loop_unlock(loop_);
+        return value;
+    }
+
+    void set(bool first, bool second, std::int32_t selected)
+    {
+        pw_thread_loop_lock(loop_);
+        available_[0] = first;
+        available_[1] = second;
+        selected_ = selected;
+        for (auto& param : params_) param.flags ^= SPA_PARAM_INFO_SERIAL;
+        spa_device_emit_info(&listeners_, &info_);
+        pw_thread_loop_unlock(loop_);
+    }
+
+private:
+    void start()
+    {
+        spa_hook_list_init(&listeners_);
+        spa_.iface = SPA_INTERFACE_INIT(SPA_TYPE_INTERFACE_Device, SPA_VERSION_DEVICE, &methods(), this);
+        loop_ = pw_thread_loop_new("private-route-notifications", nullptr);
+        require(loop_ != nullptr, "Fake device loop created");
+        context_ = pw_context_new(pw_thread_loop_get_loop(loop_), nullptr, 0);
+        require(context_ != nullptr, "Fake device context created");
+        core_ = pw_context_connect(context_, nullptr, 0);
+        require(core_ != nullptr, "Fake device connected to the private core");
+        auto* properties = pw_properties_new(PW_KEY_DEVICE_NAME, "conflux-route-notification-fixture",
+            PW_KEY_DEVICE_DESCRIPTION, "Generated cue route device", PW_KEY_MEDIA_CLASS, "Audio/Device", nullptr);
+        require(properties != nullptr, "Fake device properties allocated");
+        proxy_ = pw_core_export(core_, SPA_TYPE_INTERFACE_Device, &properties->dict, &spa_, 0);
+        pw_properties_free(properties);
+        require(proxy_ != nullptr, "Fake SPA device exported");
+        require(pw_thread_loop_start(loop_) == 0, "Fake device loop started");
+        started_ = true;
+        wait([&] { return id() != SPA_ID_INVALID; }, "Fake device global ID did not arrive");
+    }
+
+    void stop() noexcept
+    {
+        if (!loop_) return;
+        if (started_) pw_thread_loop_lock(loop_);
+        if (proxy_) pw_proxy_destroy(proxy_);
+        if (core_) pw_core_disconnect(core_);
+        if (context_) pw_context_destroy(context_);
+        if (started_) {
+            pw_thread_loop_unlock(loop_);
+            pw_thread_loop_stop(loop_);
+        }
+        pw_thread_loop_destroy(loop_);
+    }
+
+    inline static const spa_dict_item properties_[] = {
+        {PW_KEY_DEVICE_NAME, "conflux-route-notification-fixture"},
+        {PW_KEY_DEVICE_DESCRIPTION, "Generated cue route device"},
+        {PW_KEY_MEDIA_CLASS, "Audio/Device"}
+    };
+    const spa_dict dictionary_{SPA_DICT_INIT_ARRAY(properties_)};
+    spa_param_info params_[2] = {
+        SPA_PARAM_INFO(SPA_PARAM_EnumRoute, SPA_PARAM_INFO_READ),
+        SPA_PARAM_INFO(SPA_PARAM_Route, SPA_PARAM_INFO_READ)
+    };
+    spa_device_info info_{.version=SPA_VERSION_DEVICE_INFO,
+        .change_mask=SPA_DEVICE_CHANGE_MASK_PROPS|SPA_DEVICE_CHANGE_MASK_PARAMS,
+        .flags=0, .props=&dictionary_, .params=params_, .n_params=2};
+    bool available_[2]{true,true};
+    std::int32_t selected_ = 0;
+    spa_hook_list listeners_{};
+    spa_device spa_{};
+    pw_thread_loop* loop_ = nullptr;
+    pw_context* context_ = nullptr;
+    pw_core* core_ = nullptr;
+    pw_proxy* proxy_ = nullptr;
+    bool started_ = false;
+
+    static int listen(void* data, spa_hook* listener, const spa_device_events* events, void* object)
+    {
+        auto& self = *static_cast<TestRouteDevice*>(data);
+        spa_hook_list original;
+        spa_hook_list_isolate(&self.listeners_, &original, listener, events, object);
+        spa_device_emit_info(&self.listeners_, &self.info_);
+        spa_hook_list_join(&self.listeners_, &original);
+        return 0;
+    }
+
+    static int sync(void* data, int sequence)
+    {
+        auto& self = *static_cast<TestRouteDevice*>(data);
+        spa_device_emit_result(&self.listeners_, sequence, 0, 0, nullptr);
+        return 0;
+    }
+
+    static int enumerate(void* data, int sequence, std::uint32_t id, std::uint32_t index,
+                         std::uint32_t limit, const spa_pod* filter)
+    {
+        auto& self = *static_cast<TestRouteDevice*>(data);
+        if (id != SPA_PARAM_Route && id != SPA_PARAM_EnumRoute) return -ENOENT;
+        const auto routes = id == SPA_PARAM_Route ? 1u : 2u;
+        for (std::uint32_t count=0; index<routes && count<limit; ++index) {
+            const auto route = id == SPA_PARAM_Route ? self.selected_ : static_cast<std::int32_t>(index);
+            std::array<std::uint8_t,384> wire{}, filtered{};
+            spa_pod_builder builder = SPA_POD_BUILDER_INIT(wire.data(), wire.size());
+            const auto* object = static_cast<spa_pod*>(spa_pod_builder_add_object(&builder,
+                SPA_TYPE_OBJECT_ParamRoute, id,
+                SPA_PARAM_ROUTE_index, SPA_POD_Int(route),
+                SPA_PARAM_ROUTE_direction, SPA_POD_Id(SPA_DIRECTION_OUTPUT),
+                SPA_PARAM_ROUTE_device, SPA_POD_Int(profile),
+                SPA_PARAM_ROUTE_available, SPA_POD_Id(self.available_[route] ?
+                    SPA_PARAM_AVAILABILITY_yes : SPA_PARAM_AVAILABILITY_no)));
+            spa_pod_builder result = SPA_POD_BUILDER_INIT(filtered.data(), filtered.size());
+            spa_pod* param = nullptr;
+            if (!object || spa_pod_filter(&result, &param, object, filter)<0) continue;
+            spa_result_device_params reply{id,index,index+1,param};
+            spa_device_emit_result(&self.listeners_, sequence, 0, SPA_RESULT_TYPE_DEVICE_PARAMS, &reply);
+            ++count;
+        }
+        return 0;
+    }
+
+    static const spa_device_methods& methods()
+    {
+        static const spa_device_methods implementation{
+            .version=SPA_VERSION_DEVICE_METHODS, .add_listener=listen, .sync=sync, .enum_params=enumerate,
+            .set_param=nullptr};
+        return implementation;
+    }
+};
+
+int unavailableChannels(const RoutingSnapshot& status, const std::string& name)
+{
+    return std::count_if(status.playbackPorts.begin(), status.playbackPorts.end(), [&](const auto& port) {
+        return port.nodeName==name && port.unavailable;
+    });
+}
+
+void runAvailabilityChange(const std::filesystem::path& directory)
+{
+    TestRouteDevice device;
+    Sink master("conflux-routing-check-route-events-master",2);
+    Sink cue("conflux-routing-check-route-events-cue",2,true,device.id(),TestRouteDevice::profile);
+    device.set(true, false, 1);
+    auto snapshot = discover(4);
+    require(unavailableChannels(snapshot, cue.name()) == 2,
+        "Discovery waits for the active cue route and its unavailable status");
+    device.set(true, true, 0);
+    snapshot = discover(4);
+    require(unavailableChannels(snapshot, cue.name()) == 0,
+        "Discovery observes the restored cue availability");
+    auto routing=RoutingConfig{pair(snapshot,master.name(),0),pair(snapshot,cue.name(),0)};
+    std::vector<float> a(48000*20*2), b(a.size());
+    for (std::size_t i=0; i<a.size(); i+=2) {
+        a[i]=.125F; a[i+1]=-.25F; b[i]=.0625F; b[i+1]=.03125F;
+    }
+    LiveSession::InitialState state;
+    state.playing={true,true}; state.deckGain={.5F,.25F}; state.masterGain=.5F;
+    state.cueSelected={false,true}; state.cueGain=.75F;
+    const auto file=directory/"route-notifications.wav";
+    StereoRecorder recorder(file);
+    LiveSession session(a,b,state);
+    std::string error;
+    require(session.start(error,routing), "Selected master and cue connected to generated sinks: "+error);
+    awaitSteadySamples(session);
+    master.validateSamples(true);
+    cue.validateSamples(true);
+    wait([&] { return session.routingSnapshot().cueReady &&
+              master.received(0)>=2048 && master.received(1)>=2048 && cue.received(0)>=2048 && cue.received(1)>=2048; },
+         "Both selected pairs did not start passing samples");
+    require(session.requestRecorder(&recorder), "Recorder attachment accepted");
+    wait([&] { return session.recorderAttached() && recorder.acceptedFrames()>=4096; }, "Recorder did not settle");
+    device.set(false,true,1);
+    std::this_thread::sleep_for(150ms);
+    require(unavailableChannels(session.routingSnapshot(), cue.name()) == 0 && session.routingSnapshot().cueReady,
+        "Changing the active parameter to another available route keeps cue active");
+    const auto before=recorder.acceptedFrames();
+    const auto beforeMaster=master.received(0);
+    device.set(true,false,1);
+    try {
+        wait([&] { return unavailableChannels(session.routingSnapshot(), cue.name()) == 2; },
+            "The server did not publish unavailability without changing sink identities");
+    } catch (const std::exception& failure) {
+        failureDiagnostic(session,"device-availability",failure.what());
+        throw;
+    }
+    std::this_thread::sleep_for(250ms);
+    auto unavailable = session.routingSnapshot();
+    require(unavailable.masterReady && session.error().empty(), "Cue-only parameter change leaves master healthy");
+    const auto currentPair=pair(unavailable,cue.name(),0);
+    for (const auto& pair : {std::pair{currentPair.left,routing.cue->left},
+                            std::pair{currentPair.right,routing.cue->right}}) {
+        require(conflux::audio::samePortIdentity(pair.first,pair.second), "Cue port keeps its exact global ID and serial");
+    }
+    require(recorder.acceptedFrames()>before+4096 && master.received(0)>beforeMaster+4096 && master.wrong()==0,
+        "Master and recorder keep receiving samples during cue route loss");
+    require(!unavailable.cueReady && unavailable.cueStatus == CueRouteStatus::MissingEndpoint,
+        "A device availability change without port removal mutes both cue links");
+    const std::array silenceAt{cue.received(0), cue.received(1)};
+    std::this_thread::sleep_for(100ms);
+    require(cue.received(0) == silenceAt[0] && cue.received(1) == silenceAt[1] && cue.wrong() == 0,
+        "Neither cue channel publishes sound while the selected route is unavailable");
+    device.set(true,true,1);
+    wait([&]{ return unavailableChannels(session.routingSnapshot(), cue.name()) == 0; }, "The restored route was not observed");
+    require(!session.routingSnapshot().cueReady, "Route restoration leaves cue muted until explicit selection");
+    cue.validateSamples(false);
+    require(session.reconfigureCue(routing), "Explicit reselection accepted after availability returns");
+    wait([&] { return session.routingSnapshot().cueReady; }, "Reselection did not publish cue readiness");
+    std::this_thread::sleep_for(60ms);
+    cue.validateSamples(true);
+    wait([&] { return cue.received(0) > silenceAt[0] + 4096 && cue.received(1) > silenceAt[1] + 4096; },
+        "Reselection did not restore usable stereo cue PCM");
+    require(cue.wrong()==0 && master.wrong()==0, "Restored cue and continuing master PCM are exact");
+    require(session.requestRecorder(nullptr), "Recorder detach accepted");
+    wait([&]{ return !session.recorderChangePending() && !session.recorderAttached(); }, "Recorder did not detach");
+    recorder.stop();
+    verifyRecording(file,recorder.writtenFrames());
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -2075,6 +2316,8 @@ int main(int argc, char** argv)
         if (index < argc && std::string_view(argv[index]) == "--functional-only") {
             executionDeadlineGate = false; ++index;
         }
+        const bool deviceRouteOnly = index < argc && std::string_view(argv[index]) == "--device-route-only";
+        if (deviceRouteOnly) ++index;
         std::string residentCase;
         if (index < argc && std::string_view(argv[index]) == "--resident-takeover-case" && index+2 == argc) {
             residentCase = argv[index+1]; index += 2;
@@ -2084,14 +2327,21 @@ int main(int argc, char** argv)
                 residentCase != "tempo-master-fast-auto")
                 throw std::runtime_error("Unknown resident takeover case");
         }
-        if (argc < 3 || index != argc)
-            throw std::runtime_error("Usage: manual-routing-check PRIVATE_RUNTIME EMPTY_OUTPUT_DIRECTORY [--functional-only] [--resident-takeover-case interior|boundary|entry|tempo-fast|tempo-slow|tempo-master-fast|tempo-master-slow|tempo-master-fast-auto]");
+        if (argc < 3 || index != argc || (deviceRouteOnly && !residentCase.empty()))
+            throw std::runtime_error("Usage: manual-routing-check PRIVATE_RUNTIME EMPTY_OUTPUT_DIRECTORY [--functional-only] [--device-route-only | --resident-takeover-case interior|boundary|entry|tempo-fast|tempo-slow|tempo-master-fast|tempo-master-slow|tempo-master-fast-auto]");
         validatePrivateEnvironment(argv[1]);
         const std::filesystem::path output(argv[2]);
         diagnosticDirectory = output.parent_path();
         require(output.is_absolute() && std::filesystem::is_directory(output) && std::filesystem::is_empty(output),
                 "Fresh absolute recording output directory validated");
         pw_init(nullptr, nullptr);
+        if (deviceRouteOnly) {
+            runAvailabilityChange(output);
+            std::cout << "{\"passed\":true,\"qualified\":false,\"checks\":";
+            writeChecks(std::cout);
+            std::cout << "}\n";
+            return 0;
+        }
         if (!residentCase.empty()) {
             if (residentCase.starts_with("tempo-")) runProcessedResidentContinuation(output, residentCase);
             else runResidentSourceContinuation(output, residentCase);

@@ -247,29 +247,35 @@ public:
             std::vector<std::int32_t> devices;
             std::uint32_t availability = SPA_PARAM_AVAILABILITY_unknown;
         };
+        struct Routes {
+            std::map<std::int32_t, Route> routes;
+            std::map<std::int32_t, std::int32_t> active;
+
+            bool unavailable(std::int32_t profileDevice) const
+            {
+                if (const auto selected = active.find(profileDevice); selected != active.end()) {
+                    if (const auto route = routes.find(selected->second); route != routes.end())
+                        return route->second.availability == SPA_PARAM_AVAILABILITY_no;
+                }
+                // Some profiles expose nodes for unplugged ports without selecting a
+                // route. Hide the node only if every reported route says unavailable.
+                bool known = false;
+                for (const auto& [index, route] : routes) {
+                    (void)index;
+                    if (std::ranges::find(route.devices, profileDevice) == route.devices.end()) continue;
+                    if (route.availability != SPA_PARAM_AVAILABILITY_no) return false;
+                    known = true;
+                }
+                return known;
+            }
+        };
+
         Impl* self = nullptr;
         pw_device* proxy = nullptr;
         spa_hook hook{};
-        std::map<std::int32_t, Route> routes;
-        std::map<std::int32_t, std::int32_t> active;
-
-        bool unavailable(std::int32_t profileDevice) const
-        {
-            if (const auto selected = active.find(profileDevice); selected != active.end()) {
-                if (const auto route = routes.find(selected->second); route != routes.end())
-                    return route->second.availability == SPA_PARAM_AVAILABILITY_no;
-            }
-            // Some profiles expose nodes for unplugged ports without selecting a
-            // route. Hide the node only if every reported route says unavailable.
-            bool known = false;
-            for (const auto& [index, route] : routes) {
-                (void)index;
-                if (std::ranges::find(route.devices, profileDevice) == route.devices.end()) continue;
-                if (route.availability != SPA_PARAM_AVAILABILITY_no) return false;
-                known = true;
-            }
-            return known;
-        }
+        Routes current, pending;
+        int syncSequence = -1;
+        bool enumReadable = false, activeReadable = false, updated = false;
     };
     struct PortWatch {
         Impl* self = nullptr;
@@ -413,17 +419,50 @@ public:
             node.self->routingChanged();
         });
     }
-    static void deviceParam(void* data, int, std::uint32_t id, std::uint32_t index, std::uint32_t,
+    void requestDeviceRoutes(DeviceWatch& device)
+    {
+        if (shuttingDown_) return;
+        device.pending = {};
+        // Exported devices can announce changes in info without sending the
+        // updated param payloads to subscribers. Request both tables explicitly
+        // and validate routes only after both responses have reached the client.
+        if ((device.enumReadable && pw_device_enum_params(device.proxy, 0, SPA_PARAM_EnumRoute,
+                0, UINT32_MAX, nullptr) < 0) ||
+            (device.activeReadable && pw_device_enum_params(device.proxy, 0, SPA_PARAM_Route,
+                0, UINT32_MAX, nullptr) < 0)) {
+            setError("Cannot enumerate audio device routes");
+            return;
+        }
+        device.syncSequence = pw_core_sync(core_, PW_ID_CORE, 0);
+        if (device.syncSequence < 0) setError("Cannot confirm audio device routes");
+    }
+
+    static void deviceInfo(void* data, const pw_device_info* info) noexcept
+    {
+        auto& device = *static_cast<DeviceWatch*>(data);
+        device.self->control([&] {
+            if (!(info->change_mask & PW_DEVICE_CHANGE_MASK_PARAMS)) return;
+            device.enumReadable = device.activeReadable = false;
+            for (std::uint32_t i = 0; i < info->n_params; ++i) {
+                const auto& param = info->params[i];
+                if (!(param.flags & SPA_PARAM_INFO_READ)) continue;
+                if (param.id == SPA_PARAM_EnumRoute) device.enumReadable = true;
+                if (param.id == SPA_PARAM_Route) device.activeReadable = true;
+            }
+            if (device.syncSequence >= 0) device.updated = true;
+            else if (device.enumReadable || device.activeReadable ||
+                     !device.current.routes.empty() || !device.current.active.empty())
+                device.self->requestDeviceRoutes(device);
+        });
+    }
+
+    static void deviceParam(void* data, int, std::uint32_t id, std::uint32_t, std::uint32_t,
                             const spa_pod* param) noexcept
     {
         auto& device = *static_cast<DeviceWatch*>(data);
         device.self->control([&] {
-            if (id != SPA_PARAM_EnumRoute && id != SPA_PARAM_Route) return;
-            if (index == 0) {
-                if (id == SPA_PARAM_EnumRoute) device.routes.clear();
-                else device.active.clear();
-            }
-            if (!param) return;
+            if (device.syncSequence < 0 || !param ||
+                (id != SPA_PARAM_EnumRoute && id != SPA_PARAM_Route)) return;
             std::int32_t route = -1, profileDevice = -1;
             std::uint32_t direction = SPA_DIRECTION_INPUT, availability = SPA_PARAM_AVAILABILITY_unknown;
             const spa_pod* devices = nullptr;
@@ -435,7 +474,7 @@ public:
                     SPA_PARAM_ROUTE_devices, SPA_POD_OPT_Pod(&devices)) < 0 ||
                 direction != SPA_DIRECTION_OUTPUT || route < 0) return;
             if (id == SPA_PARAM_Route) {
-                if (profileDevice >= 0) device.active[profileDevice] = route;
+                if (profileDevice >= 0) device.pending.active[profileDevice] = route;
                 return;
             }
             DeviceWatch::Route detail;
@@ -447,7 +486,7 @@ public:
                 detail.devices.assign(ids, ids + SPA_POD_ARRAY_N_VALUES(devices));
             }
             if (profileDevice >= 0) detail.devices.push_back(profileDevice);
-            device.routes[route] = std::move(detail);
+            device.pending.routes[route] = std::move(detail);
         });
     }
     static void portInfo(void* data, const pw_port_info* info) noexcept
@@ -534,8 +573,6 @@ public:
                 auto* record = device.get();
                 self.devices_.emplace(id, std::move(device));
                 pw_device_add_listener(record->proxy, &record->hook, &deviceEvents(), record);
-                std::uint32_t params[] = {SPA_PARAM_EnumRoute, SPA_PARAM_Route};
-                pw_device_subscribe_params(record->proxy, params, std::size(params));
             } else if (std::strcmp(type, PW_TYPE_INTERFACE_Port) == 0) {
                 auto port = std::make_unique<PortWatch>();
                 port->self = &self; port->identity.globalId = id;
@@ -606,6 +643,18 @@ public:
         auto& self = *static_cast<Impl*>(data);
         self.control([&] {
             if (id != PW_ID_CORE) return;
+            for (const auto& [deviceId, device] : self.devices_) {
+                (void)deviceId;
+                if (device->syncSequence != sequence) continue;
+                device->syncSequence = -1;
+                if (std::exchange(device->updated, false)) {
+                    self.requestDeviceRoutes(*device);
+                } else {
+                    device->current = std::move(device->pending);
+                    self.routingChanged();
+                }
+                break;
+            }
             if (sequence == self.discoverySequence_) {
                 if (self.discoveryRound_++ == 0)
                     self.discoverySequence_ = pw_core_sync(self.core_, PW_ID_CORE, 0);
@@ -703,7 +752,7 @@ public:
 
     // Event tables must outlive listener registration.
     static const pw_node_events& nodeEvents() { static const auto value = [] { pw_node_events v{}; v.version=PW_VERSION_NODE_EVENTS; v.info=nodeInfo; return v; }(); return value; }
-    static const pw_device_events& deviceEvents() { static const auto value = [] { pw_device_events v{}; v.version=PW_VERSION_DEVICE_EVENTS; v.param=deviceParam; return v; }(); return value; }
+    static const pw_device_events& deviceEvents() { static const auto value = [] { pw_device_events v{}; v.version=PW_VERSION_DEVICE_EVENTS; v.info=deviceInfo; v.param=deviceParam; return v; }(); return value; }
     static const pw_port_events& portEvents() { static const auto value = [] { pw_port_events v{}; v.version=PW_VERSION_PORT_EVENTS; v.info=portInfo; return v; }(); return value; }
     static const pw_link_events& observedLinkEvents() { static const auto value = [] { pw_link_events v{}; v.version=PW_VERSION_LINK_EVENTS; v.info=observedLinkInfo; return v; }(); return value; }
     static const pw_link_events& ownedLinkEvents() { static const auto value = [] { pw_link_events v{}; v.version=PW_VERSION_LINK_EVENTS; v.info=ownedLinkInfo; return v; }(); return value; }
@@ -739,7 +788,7 @@ public:
             identity.nodeDescription = node->second->description;
             if (node->second->profileDevice <= std::uint32_t(std::numeric_limits<std::int32_t>::max())) {
                 if (const auto device = devices_.find(node->second->device); device != devices_.end())
-                    identity.unavailable = device->second->unavailable(static_cast<std::int32_t>(node->second->profileDevice));
+                    identity.unavailable = device->second->current.unavailable(static_cast<std::int32_t>(node->second->profileDevice));
             }
             identity.audioSink = node->second->mediaClass == "Audio/Sink" && node->second->state != PW_NODE_STATE_ERROR;
             identity.monitor |= watch->control;
@@ -838,11 +887,18 @@ public:
         pw_link_add_listener(link.proxy, &link.infoHook, &ownedLinkEvents(), &link);
         return true;
     }
+    bool routingDiscoveryReady() const
+    {
+        return discoveryReady_ && std::ranges::none_of(devices_, [](const auto& entry) {
+            return entry.second->syncSequence >= 0;
+        });
+    }
+
     void routingChanged()
     {
         if (shuttingDown_ || !filter_) return;
         if (discoveryOnly_) return;
-        if (!routesCreated_ && discoveryReady_ && findOutputPorts()) {
+        if (!routesCreated_ && routingDiscoveryReady() && findOutputPorts()) {
             routes_ = resolveAudioRouting(collectRouting(), config_);
             cueStatus_.store(routes_.cueStatus, std::memory_order_release);
             cueError_ = routes_.cueError;
@@ -856,6 +912,14 @@ public:
         }
         refreshRouting();
     }
+    static void cueResetComplete(void* data, std::uint64_t) noexcept
+    {
+        auto& self = *static_cast<Impl*>(data);
+        self.control([&] {
+            if (self.cueReconfiguring_) self.refreshRouting();
+        });
+    }
+
     void installPendingCue()
     {
         if (!cueReconfiguring_ || cueCleanupSequence_ >= 0 || cueRetireSequence_ >= 0 ||
@@ -1207,11 +1271,18 @@ public:
         // Acknowledge only after this callback returns its buffers. Until then
         // the control loop cannot open another cue route on these ports.
         struct CueResetReceipt {
-            std::atomic<std::uint32_t>& applied;
+            Impl& self;
             std::uint32_t requested;
             bool pending;
-            ~CueResetReceipt() { if (pending) applied.store(requested, std::memory_order_release); }
-        } cueResetReceipt{self.cueResetApplied_, cueReset, resettingCue};
+            ~CueResetReceipt()
+            {
+                if (!pending) return;
+                self.cueResetApplied_.store(requested, std::memory_order_release);
+                // Without a wake-up, both link barriers can finish before this
+                // callback and leave a cue-only rebuild waiting for unrelated I/O.
+                pw_loop_signal_event(pw_thread_loop_get_loop(self.loop_), self.cueResetEvent_);
+            }
+        } cueResetReceipt{self, cueReset, resettingCue};
         if (resettingCue) {
             self.cueMissedBlock_ = false;
             if (self.lastPublication_) self.lastPublication_->hasCueSamples = false;
@@ -1602,6 +1673,8 @@ public:
         started_=Clock::now();
         loop_=pw_thread_loop_new("conflux-audio", nullptr);
         if (!loop_) setError("Cannot create PipeWire thread loop");
+        else if (!(cueResetEvent_ = pw_loop_add_event(pw_thread_loop_get_loop(loop_), cueResetComplete, this)))
+            setError("Cannot register cue reset notification");
         else {
             filter_=pw_filter_new_simple(pw_thread_loop_get_loop(loop_), "CONFLUX manual audio",
                 pw_properties_new(PW_KEY_MEDIA_TYPE,"Audio", PW_KEY_MEDIA_CATEGORY,"Filter", PW_KEY_MEDIA_ROLE,"DSP",
@@ -1648,7 +1721,7 @@ public:
             if (bufferFault_.load(std::memory_order_relaxed)) setError("PipeWire master output buffer validation or queueing failed");
             if (loopStarted_) {
                 refreshRouting();
-                const bool pending = discoveryOnly_ ? !discoveryReady_ :
+                const bool pending = discoveryOnly_ ? !routingDiscoveryReady() :
                     !playbackInitialized_.load(std::memory_order_acquire);
                 if (pending && !error_[0] && Clock::now()-started_>=std::chrono::seconds(5))
                     setError(discoveryOnly_ ? "PipeWire routing discovery did not complete within five seconds" :
@@ -1690,6 +1763,10 @@ public:
         }
         if (core_) { spa_hook_remove(&coreHook_); core_=nullptr; }
         if (filter_) { pw_filter_disconnect(filter_); pw_filter_destroy(filter_); filter_=nullptr; }
+        if (cueResetEvent_) {
+            pw_loop_destroy_source(pw_thread_loop_get_loop(loop_), cueResetEvent_);
+            cueResetEvent_ = nullptr;
+        }
         if (loopStarted_) { pw_thread_loop_unlock(loop_); pw_thread_loop_stop(loop_); loopStarted_=false; }
         if (loop_) { pw_thread_loop_destroy(loop_); loop_=nullptr; }
         retained_.valid = false;
@@ -1762,6 +1839,7 @@ public:
     TransportQueue commands_; StateQueue states_;
     pw_thread_loop* loop_=nullptr; pw_filter* filter_=nullptr; pw_core* core_=nullptr; pw_registry* registry_=nullptr;
     pw_metadata* metadata_=nullptr; std::uint32_t metadataId_=invalidId;
+    spa_source* cueResetEvent_ = nullptr;
     spa_hook coreHook_{},registryHook_{},metadataHook_{};
     std::map<std::uint32_t,std::unique_ptr<NodeWatch>> nodes_;
     std::map<std::uint32_t,std::unique_ptr<DeviceWatch>> devices_;
