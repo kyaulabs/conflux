@@ -154,6 +154,18 @@ std::uint64_t cacheUsage(int root, const PreparedTrackStore::Limits& limits, std
     return cacheUsage(root, limits, stop, true); // Existing preparation still collects stale stages.
 }
 
+static void lockCacheLookup(QLockFile& lock, std::stop_token stop)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!lock.tryLock(0)) {
+        checkStop(stop);
+        if (lock.error() != QLockFile::LockFailedError) throw std::runtime_error("Cannot lock prepared cache");
+        if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Prepared cache is busy");
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    checkStop(stop);
+}
+
 static bool capturedArtifactPresent(const QString& cacheRoot, const QByteArray& key,
     const PreparedTrackStore::Limits& limits, std::stop_token stop)
 {
@@ -164,14 +176,7 @@ static bool capturedArtifactPresent(const QString& cacheRoot, const QByteArray& 
         return false;
     }
     QLockFile lock(QDir(cacheRoot).filePath(".lock"));
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!lock.tryLock(0)) {
-        checkStop(stop);
-        if (lock.error() != QLockFile::LockFailedError) throw std::runtime_error("Cannot lock prepared cache");
-        if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Prepared cache is busy");
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    checkStop(stop);
+    lockCacheLookup(lock, stop);
     (void)cacheUsage(root.get(), limits, stop, false);
     struct stat entry{};
     if (fstatat(root.get(), key.constData(), &entry, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -229,6 +234,43 @@ QJsonObject readManifest(int directory, const PreparedTrackStore::Limits& limits
     const auto document = QJsonDocument::fromJson(bytes);
     if (!document.isObject()) throw std::invalid_argument("Prepared cache manifest is malformed");
     return document.object();
+}
+
+static bool mayContainStemBank(const QString& cacheRoot, const QByteArray& sourceId,
+                              const PreparedTrackStore::Limits& limits, std::stop_token stop)
+{
+    Descriptor root(open(QFile::encodeName(cacheRoot).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (root.get() < 0) {
+        if (errno != ENOENT) ioError("Cannot open prepared cache root");
+        checkStop(stop);
+        return false;
+    }
+    QLockFile lock(QDir(cacheRoot).filePath(".lock"));
+    lockCacheLookup(lock, stop);
+    (void)cacheUsage(root.get(), limits, stop, false);
+    for (const auto& name : directoryNames(root.get(), limits.maxEntries + staleStageLimit + 1, stop)) {
+        const auto key = QByteArray::fromStdString(name);
+        if (!hexDigest(key)) continue; // The bounded scan verified live jobs and rejected staging.
+        Descriptor entry(openat(root.get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        if (entry.get() < 0) return true; // Let the full keyed lookup handle an uncertain entry.
+        try {
+            const auto manifest = readManifest(entry.get(), limits, stop);
+            const auto storedSource = manifest.value("source_sha256").toString().toLatin1();
+            const auto pipeline = manifest.value("pipeline").toObject();
+            // Exclude an entry only when its directory name binds both its
+            // claimed source and pipeline. A bad manifest cannot hide a hit.
+            if (!hexDigest(storedSource) || pipeline.isEmpty() ||
+                manifest.value("artifact_key").toString().toLatin1() != key ||
+                preparedArtifactKey(storedSource, pipeline) != key ||
+                (storedSource == sourceId && pipeline.value("kind").toString() == "stem_bank"))
+                return true;
+        } catch (const std::exception&) {
+            checkStop(stop);
+            return true; // Preserve the full lookup's validation of a potentially matching entry.
+        }
+    }
+    checkStop(stop);
+    return false;
 }
 
 audio::PreparedAudio readEntry(int directory, const QByteArray& sourceId, const QByteArray& key,
@@ -439,14 +481,16 @@ QJsonObject describeEngine(const StemEngine& engine, const EngineFiles& files, s
     for (const auto* key : {"OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"})
         environment.insert(QString::fromLatin1(key), QStringLiteral("1"));
     process.setProcessEnvironment(environment);
-    const auto output = process.run(files[0].invocation, {"-B", files[1].path, "--describe"}, stop,
+    QStringList arguments{"-B", files[1].path, "--describe"};
+    if (bundledOpenVino(engine, files)) arguments.append({"--backend", "cpu", "--runtime", files[3].path});
+    const auto output = process.run(files[0].invocation, arguments, stop,
         std::chrono::seconds(std::min(engine.maxSeconds, 5)), engine.maxDiagnosticBytes);
     verifyEngine(files, stop);
     if (output.size() > 4096) throw std::length_error("Stem description exceeds its byte budget");
     const auto document = QJsonDocument::fromJson(output);
     const auto object = document.object();
     if (!document.isObject()) throw std::invalid_argument("Stem description must be an object");
-    validateDescription(object, files);
+    validateDescription(object, engine, files);
     return object;
 }
 
@@ -459,7 +503,7 @@ void validateExport(const QJsonObject& object, const StemEngine& engine, const E
     const QJsonObject source{{"format", "f32le"}, {"sample_rate", 44100}, {"channels", 2},
         {"frames", double(frames)}, {"bytes", double(frames * frameBytes)}, {"sha256", QString::fromLatin1(inputDigest)}};
     const auto ready = object.value("runtime").toObject().value("ready").toObject();
-    validateRuntimeReady(ready, engine);
+    validateRuntimeReady(ready, engine, describe);
     auto runtime = files[3].identity;
     runtime.insert("ready", ready);
     const auto separation = object.value("separation").toObject();
@@ -500,12 +544,11 @@ void validateExport(const QJsonObject& object, const StemEngine& engine, const E
     }
 }
 
-PreparedStemTrack readStemEntry(int directory, const QByteArray& sourceId, const QByteArray& key,
-                               const QJsonObject& pipeline, const StemEngine& engine, const EngineFiles& files,
-                               const QJsonObject& describe, const PreparedTrackStore::Limits& limits,
-                               std::stop_token stop)
+PreparedStemTrack readStemEntry(int directory, const QJsonObject& object,
+                               const QByteArray& sourceId, const QByteArray& key, const QJsonObject& pipeline,
+                               const StemEngine& engine, const EngineFiles& files, const QJsonObject& describe,
+                               const PreparedTrackStore::Limits& limits, std::stop_token stop)
 {
-    const auto object = readManifest(directory, limits, stop);
     if (object.size() != 9 || object.value("schema") != QJsonValue(2) || object.value("kind") != QJsonValue("stem_bank") ||
         object.value("source_sha256") != QJsonValue(QString::fromLatin1(sourceId)) ||
         object.value("artifact_key") != QJsonValue(QString::fromLatin1(key)) || object.value("pipeline").toObject() != pipeline)
@@ -529,6 +572,7 @@ PreparedStemTrack readStemEntry(int directory, const QByteArray& sourceId, const
     if (stems.size() != 4) throw std::invalid_argument("Prepared stem cache is incomplete");
     std::vector<audio::PreparedAudio> prepared;
     prepared.reserve(4);
+    std::array<std::vector<double>, stemNames.size()> stemPower;
     for (std::size_t index = 0; index < stemNames.size(); ++index) {
         const auto stem = stems[qsizetype(index)].toObject();
         if (stem.size() != 4 || stem.value("name") != QJsonValue(QString::fromLatin1(stemRoles[index])) ||
@@ -540,14 +584,15 @@ PreparedStemTrack readStemEntry(int directory, const QByteArray& sourceId, const
         const auto before = statusOf(pcm.get());
         if (before.st_size < 0 || std::uint64_t(before.st_size) != frames * frameBytes)
             throw std::invalid_argument("Prepared stem cache PCM size differs");
-        const auto observed = scan(pcm.get(), frames * frameBytes, stop, frames);
+        auto observed = scanPreparedStem(pcm.get(), frames, stop);
         if (observed.sha256 != stem.value("sha256").toString().toLatin1() || !unchanged(before, statusOf(pcm.get())))
             throw std::invalid_argument("Prepared stem cache PCM digest differs");
         prepared.push_back(audio::reopenPreparedAudio(pcm.get(), frames, observed.peaks, limits.maxPreparedBytes));
         if (!unchanged(before, statusOf(pcm.get()))) throw std::invalid_argument("Prepared stem cache PCM changed");
+        stemPower[index] = std::move(observed.windowPower);
     }
     return {{{std::move(prepared[0]), std::move(prepared[1]), std::move(prepared[2]), std::move(prepared[3])}},
-        QString::fromLatin1(sourceId), QString::fromLatin1(key), true};
+        QString::fromLatin1(sourceId), QString::fromLatin1(key), true, {}, classifyVocalActivity(stemPower)};
 }
 } // namespace
 
@@ -568,7 +613,8 @@ PreparedTrackStore::PreparedTrackStore(QString cacheRoot, Limits limits)
         throw std::invalid_argument("Invalid prepared cache limits or directory");
 }
 
-PreparedTrack PreparedTrackStore::prepare(const QString& sourcePath, std::stop_token stop)
+PreparedTrack PreparedTrackStore::prepare(const QString& sourcePath, std::stop_token stop,
+                                           const QString& expectedSource)
 {
     checkStop(stop);
     Descriptor source(open(QFile::encodeName(sourcePath).constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
@@ -579,6 +625,7 @@ PreparedTrack PreparedTrackStore::prepare(const QString& sourcePath, std::stop_t
         throw std::length_error("Audio source byte budget exceeded");
     const auto sourceId = scan(source.get(), std::uint64_t(sourceBefore.st_size), stop).sha256;
     if (!unchanged(sourceBefore, statusOf(source.get()))) throw std::runtime_error("Audio source changed during hashing");
+    requireExpectedSource(sourceId, expectedSource);
     const auto presentation = readTrackPresentation(source.get(), sourcePath, stop);
     const auto pipeline = pipelineIdentity();
     const auto key = QCryptographicHash::hash(sourceId + '\n' + QJsonDocument(pipeline).toJson(QJsonDocument::Compact),
@@ -604,7 +651,7 @@ PreparedTrack PreparedTrackStore::prepare(const QString& sourcePath, std::stop_t
         if (entry.get() < 0) ioError("Cannot open prepared cache entry");
         try {
             auto prepared = readEntry(entry.get(), sourceId, key, pipeline, limits_, stop);
-            verifySource(source.get(), sourceBefore, sourceId, stop);
+            verifySource(sourcePath, source.get(), sourceBefore, sourceId, stop);
             return {std::move(prepared), QString::fromLatin1(sourceId), QString::fromLatin1(key), true, presentation};
         } catch (const std::invalid_argument&) {
             removeEntry(root.get(), key.toStdString(), entry.get());
@@ -648,14 +695,15 @@ PreparedTrack PreparedTrackStore::prepare(const QString& sourcePath, std::stop_t
     if (metadata.get() < 0) ioError("Cannot create prepared cache manifest");
     writeAll(metadata.get(), manifest.constData(), std::size_t(manifest.size()), stop);
     if (fsync(metadata.get()) != 0) ioError("Cannot synchronize prepared cache manifest");
-    verifySource(source.get(), sourceBefore, sourceId, stop);
+    verifySource(sourcePath, source.get(), sourceBefore, sourceId, stop);
     checkStop(stop);
     stage.publish(key);
     return {std::move(persisted), QString::fromLatin1(sourceId), QString::fromLatin1(key), false, presentation};
 }
 
 std::optional<PreparedStemTrack> PreparedTrackStore::findPreparedStemBank(
-    const QString& sourcePath, const StemEngine& engine, std::stop_token stop, const QString& expectedArtifactKey)
+    const QString& sourcePath, const StemEngine& engine, std::stop_token stop, const QString& expectedArtifactKey,
+    const QString& expectedSource)
 {
     checkStop(stop);
     const auto expectedKey = expectedArtifactKey.toLatin1();
@@ -674,18 +722,25 @@ std::optional<PreparedStemTrack> PreparedTrackStore::findPreparedStemBank(
         throw std::length_error("Audio source byte budget exceeded");
     const auto sourceId = scan(source.get(), std::uint64_t(sourceBefore.st_size), stop).sha256;
     if (!unchanged(sourceBefore, statusOf(source.get()))) throw std::runtime_error("Audio source changed during hashing");
+    requireExpectedSource(sourceId, expectedSource);
     const auto files = pinEngine(engine, stop);
-    const auto describe = describeEngine(engine, files, stop);
-    const auto pipeline = stemPipeline(engine, files, describe);
-    const auto key = preparedArtifactKey(sourceId, pipeline);
     const auto verifyUsed = [&] {
-        verifySource(source.get(), sourceBefore, sourceId, stop);
+        verifySource(sourcePath, source.get(), sourceBefore, sourceId, stop);
         verifyEngine(files, stop);
         checkStop(stop);
     };
-    if (!expectedKey.isEmpty() && expectedKey != key) {
-        verifyUsed();
-        return std::nullopt;
+    QJsonObject describe, pipeline;
+    auto key = expectedKey;
+    if (key.isEmpty()) {
+        // No cached bank can match the snapshot, so the exporter has no
+        // artifact to describe. Keep the source and engine checks on misses.
+        if (!mayContainStemBank(cacheRoot_, sourceId, limits_, stop)) {
+            verifyUsed();
+            return std::nullopt;
+        }
+        describe = describeEngine(engine, files, stop);
+        pipeline = stemPipeline(engine, files, describe);
+        key = preparedArtifactKey(sourceId, pipeline);
     }
     Descriptor root(open(QFile::encodeName(cacheRoot_).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (root.get() < 0) {
@@ -696,14 +751,7 @@ std::optional<PreparedStemTrack> PreparedTrackStore::findPreparedStemBank(
     // The cooperative lock is the only permitted root write. Lookup does not
     // change root permissions or collect/repair any stage or complete artifact.
     QLockFile lock(QDir(cacheRoot_).filePath(".lock"));
-    const auto lockDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!lock.tryLock(0)) {
-        checkStop(stop);
-        if (lock.error() != QLockFile::LockFailedError) throw std::runtime_error("Cannot lock prepared cache");
-        if (std::chrono::steady_clock::now() >= lockDeadline) throw std::runtime_error("Prepared cache is busy");
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    checkStop(stop);
+    lockCacheLookup(lock, stop);
     (void)cacheUsage(root.get(), limits_, stop, false);
     struct stat entryStatus{};
     if (fstatat(root.get(), key.constData(), &entryStatus, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -714,14 +762,30 @@ std::optional<PreparedStemTrack> PreparedTrackStore::findPreparedStemBank(
     if (!S_ISDIR(entryStatus.st_mode)) throw std::runtime_error("unsafe cache entry: non-directory artifact");
     Descriptor entry(openat(root.get(), key.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
     if (entry.get() < 0) ioError("Cannot open prepared cache entry");
-    auto prepared = readStemEntry(entry.get(), sourceId, key, pipeline, engine, files, describe, limits_, stop);
+    const auto manifest = readManifest(entry.get(), limits_, stop);
+    if (!expectedKey.isEmpty()) {
+        // The key captured by the live service binds the validated description
+        // to the source and pipeline. Verify that binding before reusing it.
+        const auto storedSource = manifest.value("source_sha256").toString().toLatin1();
+        const auto storedPipeline = manifest.value("pipeline").toObject();
+        if (!hexDigest(storedSource) || preparedArtifactKey(storedSource, storedPipeline) != expectedKey)
+            throw std::invalid_argument("Prepared stem cache identity differs from the captured key");
+        describe = storedPipeline.value("describe").toObject();
+        pipeline = stemPipeline(engine, files, describe);
+        if (storedSource != sourceId || storedPipeline != pipeline) {
+            verifyUsed();
+            return std::nullopt;
+        }
+        validateDescription(describe, engine, files);
+    }
+    auto prepared = readStemEntry(entry.get(), manifest, sourceId, key, pipeline, engine, files, describe, limits_, stop);
     prepared.presentation = readTrackPresentation(source.get(), sourcePath, stop);
     verifyUsed();
     return prepared;
 }
 
 PreparedStemTrack PreparedTrackStore::prepareStemBank(const QString& sourcePath, const StemEngine& engine,
-                                                       std::stop_token stop)
+    std::stop_token stop, const QString& expectedSource, const StemInputPreview& onInput)
 {
     checkStop(stop);
     Descriptor source(open(QFile::encodeName(sourcePath).constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
@@ -732,6 +796,15 @@ PreparedStemTrack PreparedTrackStore::prepareStemBank(const QString& sourcePath,
         throw std::length_error("Audio source byte budget exceeded");
     const auto sourceId = scan(source.get(), std::uint64_t(sourceBefore.st_size), stop).sha256;
     if (!unchanged(sourceBefore, statusOf(source.get()))) throw std::runtime_error("Audio source changed during hashing");
+    requireExpectedSource(sourceId, expectedSource);
+    const auto verifyCapturedSource = [&] {
+        // Direct exports deliberately finish the pinned snapshot. Catalog
+        // loads additionally require the selected path to keep that identity.
+        if (expectedSource.isEmpty())
+            verifySource(source.get(), sourceBefore, sourceId, stop);
+        else
+            verifySource(sourcePath, source.get(), sourceBefore, sourceId, stop);
+    };
     const auto presentation = readTrackPresentation(source.get(), sourcePath, stop);
     const auto files = pinEngine(engine, stop);
     const auto describe = describeEngine(engine, files, stop);
@@ -757,9 +830,10 @@ PreparedStemTrack PreparedTrackStore::prepareStemBank(const QString& sourcePath,
         Descriptor entry(openat(root.get(), key.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         if (entry.get() < 0) ioError("Cannot open prepared cache entry");
         try {
-            auto prepared = readStemEntry(entry.get(), sourceId, key, pipeline, engine, files, describe, limits_, stop);
+            const auto manifest = readManifest(entry.get(), limits_, stop);
+            auto prepared = readStemEntry(entry.get(), manifest, sourceId, key, pipeline, engine, files, describe, limits_, stop);
             prepared.presentation = presentation;
-            verifySource(source.get(), sourceBefore, sourceId, stop);
+            verifyCapturedSource();
             verifyEngine(files, stop);
             return prepared;
         } catch (const std::invalid_argument&) {
@@ -800,8 +874,11 @@ PreparedStemTrack PreparedTrackStore::prepareStemBank(const QString& sourcePath,
             if (total > available) throw std::length_error("Prepared cache byte budget lacks complete stem-job headroom");
             Descriptor named(openat(stage.directory(), "input.f32", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
             if (named.get() < 0) ioError("Cannot create named stem input");
-            inputDigest = scan(input.descriptor(), inputBytes, stop, 0, named.get()).sha256;
+            const auto captured = scan(input.descriptor(), inputBytes, stop,
+                                       onInput ? inputFrames : 0, named.get(), true);
+            inputDigest = captured.sha256;
             if (fsync(named.get()) != 0) ioError("Cannot synchronize named stem input");
+            if (onInput) onInput(presentation, captured.peaks);
         } // Anonymous copy closes before raw outputs/native spools are created.
         Descriptor input(openCacheFile(stage.directory(), "input.f32"));
         const auto inputBefore = statusOf(input.get());
@@ -840,6 +917,7 @@ PreparedStemTrack PreparedTrackStore::prepareStemBank(const QString& sourcePath,
         std::vector<audio::PreparedAudio> prepared;
         prepared.reserve(4);
         QJsonArray stems;
+        std::array<std::vector<double>, stemNames.size()> stemPower;
         std::uint64_t frames = 0;
         for (std::size_t index = 0; index < stemNames.size(); ++index) {
             Descriptor rawStem(openCacheFile(raw.get(), stemNames[index]));
@@ -859,11 +937,12 @@ PreparedStemTrack PreparedTrackStore::prepareStemBank(const QString& sourcePath,
             if (fsync(destination.get()) != 0) ioError("Cannot synchronize prepared stem PCM");
             Descriptor readable(openCacheFile(stage.directory(), stemNames[index]));
             auto persisted = audio::reopenPreparedAudio(readable.get(), frames, converted.peaks(), limits_.maxPreparedBytes);
-            const auto observed = scan(persisted.descriptor(), frames * frameBytes, stop, frames);
+            auto observed = scanPreparedStem(persisted.descriptor(), frames, stop);
             if (observed.sha256 != copied.sha256 || !std::ranges::equal(observed.peaks, converted.peaks()))
                 throw std::runtime_error("Prepared stem copy digest or overview differs");
             stems.append(QJsonObject{{"name", QString::fromLatin1(stemRoles[index])}, {"file", QString::fromLatin1(stemNames[index])},
                 {"bytes", double(frames * frameBytes)}, {"sha256", QString::fromLatin1(observed.sha256)}});
+            stemPower[index] = std::move(observed.windowPower);
             prepared.push_back(std::move(persisted));
         }
         const QJsonObject object{{"schema", 2}, {"kind", "stem_bank"}, {"source_sha256", QString::fromLatin1(sourceId)},
@@ -875,7 +954,7 @@ PreparedStemTrack PreparedTrackStore::prepareStemBank(const QString& sourcePath,
         if (metadata.get() < 0) ioError("Cannot create prepared stem manifest");
         writeAll(metadata.get(), manifest.constData(), std::size_t(manifest.size()), stop);
         if (fsync(metadata.get()) != 0) ioError("Cannot synchronize prepared stem manifest");
-        verifySource(source.get(), sourceBefore, sourceId, stop);
+        verifyCapturedSource();
         verifyEngine(files, stop);
         checkStop(stop);
         rawJobContents(raw.get(), true, true);
@@ -883,9 +962,11 @@ PreparedStemTrack PreparedTrackStore::prepareStemBank(const QString& sourcePath,
             ioError("Cannot remove completed stem-job scratch");
         if (unlinkat(stage.directory(), ".raw.export.lock", 0) != 0 && errno != ENOENT) ioError("Cannot remove completed export lock");
         checkEntryContents(stage.directory());
+        auto vocalActivity = classifyVocalActivity(stemPower);
+        checkStop(stop);
         stage.publish(key);
         return {{{std::move(prepared[0]), std::move(prepared[1]), std::move(prepared[2]), std::move(prepared[3])}},
-            QString::fromLatin1(sourceId), QString::fromLatin1(key), false, presentation};
+            QString::fromLatin1(sourceId), QString::fromLatin1(key), false, presentation, std::move(vocalActivity)};
     } catch (const std::exception& error) {
         if (!groupsGone) {
             stage.preserve();

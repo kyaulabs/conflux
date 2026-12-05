@@ -79,16 +79,55 @@ std::uint64_t cueFrame(const QString& value, qsizetype line)
     return ticks * 640; // 48,000 / 75 is exact; no floating-point seek rounding.
 }
 
-std::vector<CuePoint> parse(const QString& text, const QString& cuePath,
-                            const LibraryTrack& selected, std::stop_token stop)
+bool isOpenedSource(const QString& path, const struct stat& source)
+{
+    struct stat current{};
+    return stat(QFile::encodeName(path).constData(), &current) == 0 && detail::unchanged(source, current);
+}
+
+QString matchingSourcePath(const QString& directory, const QString& filename,
+                           const QString& selectedPath, const struct stat& source)
+{
+    // Keep the original components for the filesystem lookup. A symbolic
+    // link before ".." can point elsewhere even when the clean paths agree.
+    const bool absolute = QDir::isAbsolutePath(filename);
+    const auto literal = absolute ? filename : directory + filename;
+    if (QDir::cleanPath(literal) == selectedPath && isOpenedSource(literal, source)) return literal;
+
+    // A copied Windows sheet can use backslashes in a relative FILE path.
+    // Drive, rooted and UNC paths must still match the native path exactly.
+    if (!filename.contains(QLatin1Char('\\')) || filename.startsWith(QLatin1Char('\\')) ||
+        filename.contains(QLatin1Char(':')) || absolute)
+        return {};
+
+    auto relative = filename;
+    relative.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    const auto portable = directory + relative;
+    if (QDir::cleanPath(portable) != selectedPath) return {};
+
+    // A literal backslash is legal on Linux. Do not let the portable spelling
+    // override a real entry, including a broken symlink.
+    struct stat existing{};
+    if (lstat(QFile::encodeName(literal).constData(), &existing) == 0 ||
+        (errno != ENOENT && errno != ENOTDIR)) return {};
+    return isOpenedSource(portable, source) ? portable : QString{};
+}
+
+struct ParsedCueSheet {
+    QString sourceReference;
+    std::vector<CuePoint> cues;
+};
+
+ParsedCueSheet parse(const QString& text, const QString& cuePath, const LibraryTrack& selected,
+                     const struct stat& source, std::stop_token stop)
 {
     const auto lines = text.split(QLatin1Char('\n'));
     if (lines.size() > maximumLines) throw std::length_error("CUE line count exceeds limit");
     const auto selectedPath = QDir::cleanPath(selected.sourcePath);
-    const QDir directory(QFileInfo(cuePath).absolutePath());
-    std::vector<CuePoint> result;
+    const auto directory = cuePath.first(cuePath.lastIndexOf(QLatin1Char('/')) + 1);
+    ParsedCueSheet result;
     bool file = false, selectedFile = false, fileHasTrack = false, track = false, audio = false;
-    int matchingFiles = 0, lastTrack = 0, trackNumber = 0, lastIndex = -1;
+    int lastTrack = 0, trackNumber = 0, lastIndex = -1;
     QString title;
     bool titleSeen = false;
     std::optional<std::uint64_t> indexOne, lastIndexFrame, previousStart;
@@ -100,7 +139,7 @@ std::vector<CuePoint> parse(const QString& text, const QString& cuePath,
         if (selectedFile && audio) {
             if (*indexOne >= selected.frames) invalid(line, "Cue is outside the selected source");
             const auto label = title.trimmed().isEmpty() ? QString("Track %1").arg(trackNumber, 2, 10, QLatin1Char('0')) : title;
-            result.push_back({trackNumber, label, *indexOne});
+            result.cues.push_back({trackNumber, label, *indexOne});
         }
         track = false;
     };
@@ -121,10 +160,13 @@ std::vector<CuePoint> parse(const QString& text, const QString& cuePath,
             const auto type = fields[2].toUpper();
             if (type != "WAVE" && type != "AIFF" && type != "MP3" && type != "BINARY" && type != "MOTOROLA")
                 invalid(number, "Unsupported FILE type");
-            const auto path = QDir::cleanPath(QFileInfo(fields[1]).isAbsolute() ? fields[1] : directory.absoluteFilePath(fields[1]));
-            selectedFile = path == selectedPath;
-            if (selectedFile && (++matchingFiles > 1 || type == "BINARY" || type == "MOTOROLA"))
-                invalid(number, "Selected source FILE is ambiguous or uses a raw data format");
+            const auto sourcePath = matchingSourcePath(directory, fields[1], selectedPath, source);
+            selectedFile = !sourcePath.isEmpty();
+            if (selectedFile) {
+                if (!result.sourceReference.isEmpty() || type == "BINARY" || type == "MOTOROLA")
+                    invalid(number, "Selected source FILE is ambiguous or uses a raw data format");
+                result.sourceReference = sourcePath;
+            }
             file = true; fileHasTrack = false; previousStart.reset();
         } else if (command == "TRACK") {
             finishTrack(number);
@@ -165,7 +207,7 @@ std::vector<CuePoint> parse(const QString& text, const QString& cuePath,
     }
     finishTrack(lines.size());
     if (file && !fileHasTrack) invalid(lines.size(), "FILE has no TRACK");
-    if (matchingFiles != 1 || result.empty())
+    if (result.cues.empty())
         throw std::invalid_argument("CUE sheet has no AUDIO track starts for the selected source path");
     return result;
 }
@@ -198,24 +240,25 @@ CueSheetResult readCueSheet(const QString& absoluteCuePath, const LibraryTrack& 
         QString text = decoder(bytes);
         if (decoder.hasError() || text.contains(QChar(0))) throw std::invalid_argument("CUE sheet must contain valid UTF-8 text without NUL");
         if (text.startsWith(QChar(0xfeff))) text.remove(0, 1);
-        auto points = parse(text, absoluteCuePath, selected, stop);
         detail::Descriptor source(open(QFile::encodeName(selected.sourcePath).constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
         if (source.get() < 0) detail::ioError("Cannot open selected cue source");
         const auto sourceBefore = detail::statusOf(source.get());
         if (!S_ISREG(sourceBefore.st_mode) || sourceBefore.st_size < 0 ||
             std::uint64_t(sourceBefore.st_size) > PreparedTrackStore::Limits{}.maxSourceBytes)
             throw std::invalid_argument("Selected cue source must be a bounded regular file");
+        auto parsed = parse(text, absoluteCuePath, selected, sourceBefore, stop);
         detail::verifySource(source.get(), sourceBefore, selected.sourceSha256.toLatin1(), stop);
-        struct stat current{};
-        if (stat(QFile::encodeName(selected.sourcePath).constData(), &current) || !detail::unchanged(sourceBefore, current))
+        if (!isOpenedSource(selected.sourcePath, sourceBefore))
             throw std::runtime_error("Selected cue source changed during import");
+        if (parsed.sourceReference != selected.sourcePath && !isOpenedSource(parsed.sourceReference, sourceBefore))
+            throw std::runtime_error("CUE FILE reference changed during import");
         if (!detail::unchanged(before, detail::statusOf(cue.get()))) throw std::runtime_error("CUE sheet changed during import");
         struct stat currentCue{};
         if (lstat(QFile::encodeName(absoluteCuePath).constData(), &currentCue) ||
             !S_ISREG(currentCue.st_mode) || !detail::unchanged(before, currentCue))
             throw std::runtime_error("CUE sheet path changed during import");
         detail::checkStop(stop);
-        return {std::move(points), {}, false};
+        return {std::move(parsed.cues), {}, false};
     } catch (const std::exception& error) {
         return {{}, QString::fromUtf8(error.what()), stop.stop_requested()};
     }

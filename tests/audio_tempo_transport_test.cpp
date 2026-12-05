@@ -139,6 +139,38 @@ void commandsAndDiscontinuities()
             !plain.tempoState(0).supported, "memory source unexpectedly supported processing");
 }
 
+void relativeTempoCommandsUseTheRequestedSpeed()
+{
+    Source a, b;
+    RenderCore core(a.ref(), b.ref());
+    require(core.setTempoPercent(0, 5.75) && core.toggleMasterTempo(0) && core.setTempoPercent(1, -1),
+            "Cannot set initial tempos");
+    const auto initialGeneration = core.tempoState(0).generation;
+    RenderCore::Command command;
+    command.type = RenderCore::Command::Type::TempoPercent;
+    command.relativeTempo = true;
+    for (const auto [step, expected] : std::array<std::array<double,2>,4>{{
+             {.5, 6.}, {-.25, 5.75}, {.125, 5.875}, {-.5, 5.375}}}) {
+        command.tempoPercent = step;
+        require(core.apply(command) && core.tempoState(0).percent == expected &&
+                    core.tempoState(0).appliedPercent == 0 && core.tempoState(0).keyLock &&
+                    core.tempoState(0).generation == initialGeneration && core.tempoState(1).percent == -1,
+                "Relative tempo used the applied speed, lost order, or mutated the peer or mode");
+    }
+    require(core.setTempoPercent(0, -5.75), "Cannot set an absolute tempo after key steps");
+    command.tempoPercent = -.5;
+    require(core.apply(command) && core.tempoState(0).percent == -6., "Relative tempo did not clamp at -6");
+    for (const auto bad : {-6.01, 6.01, std::numeric_limits<double>::infinity(),
+                           std::numeric_limits<double>::quiet_NaN()}) {
+        command.tempoPercent = bad;
+        require(!core.apply(command) && core.tempoState(0).percent == -6.,
+                "Invalid relative tempo changed the source");
+    }
+    command.deck = 2;
+    command.tempoPercent = .5;
+    require(!core.apply(command), "Relative tempo accepted an invalid deck");
+}
+
 void malformedMetadataFailsClosed()
 {
     for (int mode = 1; mode <= 5; ++mode) {
@@ -165,6 +197,7 @@ int main()
     try {
         independentClocksPauseStarvationAndTail();
         commandsAndDiscontinuities();
+        relativeTempoCommandsUseTheRequestedSpeed();
         malformedMetadataFailsClosed();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n'; return 1;

@@ -8,6 +8,7 @@
 #include "audio/SourceHandoff.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -26,6 +27,8 @@ class LiveSession {
 public:
     struct InitialState {
         std::array<std::uint64_t, RenderCore::deckCount> sourceFrame{};
+        // Only for the same loop or active-tempo owner from a quiesced session.
+        std::array<std::optional<double>, RenderCore::deckCount> preparedResumePosition{};
         std::array<std::uint64_t, RenderCore::deckCount> cueFrame{};
         std::array<bool, RenderCore::deckCount> playing{};
         std::array<RenderCore::HotCues, RenderCore::deckCount> hotCues{};
@@ -97,12 +100,17 @@ public:
     // owners for explicit stop/off-thread retirement and cannot be restarted.
     bool start(std::string& error);
     bool start(std::string& error, const RoutingConfig& routing);
+    // Apply cue links on the existing filter if the ready master pair is unchanged.
+    // The control owner observes Pending until the old pair has retired.
+    bool reconfigureCue(const RoutingConfig& routing);
     // Export an inactive, unlinked filter for control-only endpoint discovery.
     // No audio is processed. Stop before starting a playback session.
     bool startDiscovery(std::string& error);
     [[nodiscard]] bool ready() const noexcept;
     [[nodiscard]] std::string error();
     bool submit(const RenderCore::Command& command) noexcept;
+    // At 48 kHz with 256-frame callbacks this holds about 341 ms of state.
+    static constexpr std::size_t stateQueueCapacity = 64;
     bool pollState(State& state) noexcept;
     struct SourceReplacementResult {
         SourceHandoff::Completion completion;
@@ -115,7 +123,7 @@ public:
     bool requestSourceReplacement(std::size_t deck, std::unique_ptr<PreparedPlayback>& candidate,
                                   std::uint64_t generation) noexcept;
     // Same-deck prepared-bank continuation. The caller proves same-track PCM
-    // provenance and primes this exact frame off-thread before publication.
+    // provenance and primes this exact nominal position and mode off-thread before publication.
     // After queued controls drain, the callback validates source generation,
     // transport revision, exact cursor and supported modes before any swap.
     // Rejection never pauses/uncues the old deck; candidate ownership follows
@@ -124,7 +132,7 @@ public:
     // queued manual controls invalidate the request before any later swap.
     bool requestSourceContinuation(std::size_t deck, std::unique_ptr<PreparedPlayback>& candidate,
                                    std::uint64_t expectedSourceGeneration,
-                                   std::uint64_t expectedTransportRevision, std::uint64_t frame,
+                                   std::uint64_t expectedTransportRevision, double position,
                                    std::uint64_t generation, std::uint64_t residentHoldRangeId = 0) noexcept;
     [[nodiscard]] bool sourceReplacementPending() const noexcept;
     std::optional<SourceReplacementResult> takeSourceReplacementResult() noexcept;
@@ -137,7 +145,7 @@ public:
     // GUI; this session becomes terminal and detached callbacks are never used.
     StoppedPlaybacks stopAndTakePlaybacks() noexcept;
     // Control owner only. Current exact endpoint identities and route status;
-    // stale selections stay muted until explicitly selected in a new session.
+    // stale selections stay muted until explicitly selected again.
     [[nodiscard]] RoutingSnapshot routingSnapshot() const;
     // No percentile scan while callbacks run. Throws if the session is active.
     [[nodiscard]] CallbackTiming::Summary stoppedTimingSummary() const;
