@@ -225,18 +225,26 @@ def read_request(stream):
     return request
 
 
+def cancellation_requested(cancel_fd, token):
+    try:
+        # The private pipe uses fixed-size atomic writes, one per request ID.
+        while pending := os.read(cancel_fd, 8):
+            if pending == token:
+                return True
+    except BlockingIOError:
+        pass
+    return False
+
+
 def cancellable_infer(inference, cancel_fd, request_id, inputs, outputs):
+    token = request_id.to_bytes(8, "little")
+    # A seek can supersede the request while its input transform is running.
+    if cancellation_requested(cancel_fd, token):
+        return None
     # AudioTransform keeps the input views unchanged until this request retires.
     inference.start_async(inputs, share_inputs=True)
-    token = request_id.to_bytes(8, "little")
     while not inference.wait_for(20):
-        try:
-            # Fixed-size atomic writes on the private pipe preserve request boundaries.
-            while (pending := os.read(cancel_fd, 8)) and pending != token:
-                pass
-        except BlockingIOError:
-            continue
-        if pending == token:
+        if cancellation_requested(cancel_fd, token):
             inference.cancel()
             try:
                 inference.wait()
@@ -248,6 +256,9 @@ def cancellable_infer(inference, cancel_fd, request_id, inputs, outputs):
 
 
 def infer(transform, compiled, outputs, request, cancellable=None):
+    if cancellable is not None and cancellation_requested(cancellable[1], request["id"].to_bytes(8, "little")):
+        send(event="cancelled", id=request["id"])
+        return
     np = transform.np
     started = monotonic()
     with Path(request["input"]).open("rb") as stream:
