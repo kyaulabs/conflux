@@ -3,6 +3,8 @@
 """Optional CPU runtime for CONFLUX's local stem worker."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from hashlib import sha256
 import json
 import os
@@ -86,8 +88,9 @@ def pack_model(graph, weights, package):
 
 
 class AudioTransform:
-    def __init__(self, np):
+    def __init__(self, np, restore_pool=None):
         self.np = np
+        self.restore_pool = restore_pool
         self.epsilon = np.float32(1e-5)
         self.window = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(FFT) / FFT)).astype(np.float32)
         window_power = self.window ** 2
@@ -142,10 +145,26 @@ class AudioTransform:
                 or freq.dtype != np.float32 or time.dtype != np.float32
                 or not np.isfinite(freq).all() or not np.isfinite(time).all()):
             raise ValueError("unexpected or nonfinite model output")
-        freq_mean, freq_std, time_mean, time_std = norm
         freq = freq.reshape(4, 2, 2, BINS, LANES)
         time = time.reshape(4, 2, FRAMES)
         output = np.empty((4, FRAMES, 2), dtype=np.float32)
+        if self.restore_pool is None:
+            self._restore_stems(freq, time, norm, output)
+        else:
+            # Each lane owns scratch space and writes disjoint stem samples.
+            # Wait for both lanes before the next inference reuses its views.
+            pending = self.restore_pool.submit(self._restore_stems, freq[2:], time[2:], norm, output[2:])
+            try:
+                self._restore_stems(freq[:2], time[:2], norm, output[:2])
+            finally:
+                pending.result()
+        if not np.isfinite(output).all():
+            raise ValueError("nonfinite restored PCM")
+        return output
+
+    def _restore_stems(self, freq, time, norm, output):
+        np = self.np
+        freq_mean, freq_std, time_mean, time_std = norm
         bins = np.empty((2, LANES, BINS + 1), dtype=np.complex64)
         bins[..., -1] = 0
         inverse = np.empty((2, LANES, FFT), dtype=np.float32)
@@ -174,9 +193,6 @@ class AudioTransform:
             np.add(time_pair, time_mean, out=time_pair)
             np.add(restored, time_pair, out=restored)
             output[index] = restored.T
-        if not np.isfinite(output).all():
-            raise ValueError("nonfinite restored PCM")
-        return output
 
 
 def send(**row):
@@ -280,12 +296,14 @@ def serve(model, threads, cache):
     outputs = {tuple(port.shape): port for port in compiled.outputs}
     if set(outputs) != {FREQ_SHAPE, TIME_SHAPE}:
         raise ValueError("OpenVINO stem graph returned unexpected output shapes")
-    transform = AudioTransform(np)
-    send(event="ready", backend="cpu", threads=threads, sample_rate=RATE, segment_frames=FRAMES, channels=2,
-         stems=SOURCES, revision=runtime_revision(ov.get_version(), np.__version__),
-         weight_storage="native", fence_wait_mode="blocking", pid=os.getpid())
-    while (request := read_request(sys.stdin.buffer)) is not None:
-        infer(transform, compiled, outputs, request)
+    restore_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stem-restore") if threads >= 2 else nullcontext()
+    with restore_pool as pool:
+        transform = AudioTransform(np, pool)
+        send(event="ready", backend="cpu", threads=threads, sample_rate=RATE, segment_frames=FRAMES, channels=2,
+             stems=SOURCES, revision=runtime_revision(ov.get_version(), np.__version__),
+             weight_storage="native", fence_wait_mode="blocking", pid=os.getpid())
+        while (request := read_request(sys.stdin.buffer)) is not None:
+            infer(transform, compiled, outputs, request)
 
 
 def main():
