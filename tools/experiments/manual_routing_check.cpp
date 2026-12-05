@@ -2070,11 +2070,13 @@ void validatePrivateEnvironment(const std::filesystem::path& runtime)
     require(::lstat(socket.c_str(), &info) == 0 && S_ISSOCK(info.st_mode) && info.st_uid == ::getuid(),
             "Explicit private daemon socket exists and is owned by this user");
 }
+enum class RouteReporting { Enumerated, ActiveOnly, Conflicting };
+
 class TestRouteDevice {
 public:
-    explicit TestRouteDevice(bool enumerateAlternatives)
+    explicit TestRouteDevice(RouteReporting reporting) : reporting_(reporting)
     {
-        if (!enumerateAlternatives) {
+        if (reporting == RouteReporting::ActiveOnly) {
             info_.params = params_ + 1;
             info_.n_params = 1;
         }
@@ -2158,6 +2160,7 @@ private:
     spa_device_info info_{.version=SPA_VERSION_DEVICE_INFO,
         .change_mask=SPA_DEVICE_CHANGE_MASK_PROPS|SPA_DEVICE_CHANGE_MASK_PARAMS,
         .flags=0, .props=&dictionary_, .params=params_, .n_params=2};
+    RouteReporting reporting_;
     bool available_[2]{true,true};
     std::int32_t selected_ = 0;
     spa_hook_list listeners_{};
@@ -2195,9 +2198,13 @@ private:
             const auto route = id == SPA_PARAM_Route ? self.selected_ : static_cast<std::int32_t>(index);
             std::array<std::uint8_t,384> wire{}, filtered{};
             spa_pod_builder builder = SPA_POD_BUILDER_INIT(wire.data(), wire.size());
-            const auto availability = id == SPA_PARAM_Route && self.info_.n_params != 1
+            // A listed route can disagree with the current route snapshot.
+            const bool invertListed = id == SPA_PARAM_EnumRoute &&
+                self.reporting_ == RouteReporting::Conflicting && route == self.selected_;
+            const bool available = self.available_[route] != invertListed;
+            const auto availability = id == SPA_PARAM_Route && self.reporting_ == RouteReporting::Enumerated
                 ? SPA_PARAM_AVAILABILITY_unknown
-                : self.available_[route] ? SPA_PARAM_AVAILABILITY_yes : SPA_PARAM_AVAILABILITY_no;
+                : available ? SPA_PARAM_AVAILABILITY_yes : SPA_PARAM_AVAILABILITY_no;
             const auto* object = static_cast<spa_pod*>(spa_pod_builder_add_object(&builder,
                 SPA_TYPE_OBJECT_ParamRoute, id,
                 SPA_PARAM_ROUTE_index, SPA_POD_Int(route),
@@ -2230,20 +2237,21 @@ int unavailableChannels(const RoutingSnapshot& status, const std::string& name)
     });
 }
 
-void runAvailabilityChange(const std::filesystem::path& directory, bool enumerateAlternatives)
+void runAvailabilityChange(const std::filesystem::path& directory, RouteReporting reporting)
 {
-    TestRouteDevice device(enumerateAlternatives);
+    TestRouteDevice device(reporting);
     Sink master("conflux-routing-check-route-events-master",2);
     Sink cue("conflux-routing-check-route-events-cue",2,true,device.id(),TestRouteDevice::profile);
     device.set(true, false, 1);
     auto snapshot = discover(4);
     require(unavailableChannels(snapshot, cue.name()) == 2,
-        enumerateAlternatives ? "Discovery waits for the active cue route and its unavailable status" :
-        "Discovery honors unavailable status from the active-only cue device");
+        "Discovery honors the selected cue route's unavailable status");
     device.set(true, true, 0);
     snapshot = discover(4);
     require(unavailableChannels(snapshot, cue.name()) == 0,
-        "Discovery observes the restored cue availability");
+        reporting == RouteReporting::Conflicting
+            ? "Discovery honors available active cue despite an unavailable listed route"
+            : "Discovery observes the restored cue availability");
     auto routing=RoutingConfig{pair(snapshot,master.name(),0),pair(snapshot,cue.name(),0)};
     std::vector<float> a(48000*20*2), b(a.size());
     for (std::size_t i=0; i<a.size(); i+=2) {
@@ -2252,7 +2260,8 @@ void runAvailabilityChange(const std::filesystem::path& directory, bool enumerat
     LiveSession::InitialState state;
     state.playing={true,true}; state.deckGain={.5F,.25F}; state.masterGain=.5F;
     state.cueSelected={false,true}; state.cueGain=.75F;
-    const auto file=directory/(enumerateAlternatives ? "route-notifications.wav" : "active-route-notifications.wav");
+    const auto file = directory / (reporting == RouteReporting::Enumerated ? "route-notifications.wav" :
+        reporting == RouteReporting::ActiveOnly ? "active-route-notifications.wav" : "conflicting-route-notifications.wav");
     StereoRecorder recorder(file);
     LiveSession session(a,b,state);
     std::string error;
@@ -2343,8 +2352,9 @@ int main(int argc, char** argv)
                 "Fresh absolute recording output directory validated");
         pw_init(nullptr, nullptr);
         if (deviceRouteOnly) {
-            runAvailabilityChange(output, true);
-            runAvailabilityChange(output, false);
+            runAvailabilityChange(output, RouteReporting::Enumerated);
+            runAvailabilityChange(output, RouteReporting::ActiveOnly);
+            runAvailabilityChange(output, RouteReporting::Conflicting);
             std::cout << "{\"passed\":true,\"qualified\":false,\"checks\":";
             writeChecks(std::cout);
             std::cout << "}\n";
