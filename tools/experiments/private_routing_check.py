@@ -32,6 +32,8 @@ def main():
     parser.add_argument("--functional-only", action="store_true",
                         help="run instrumented functional checks with bounded cold setup and no execution deadline qualification")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--device-route-only", action="store_true",
+                       help="run only the generated device route availability check")
     modes.add_argument("--live-failure-only", action="store_true",
                        help="run only the preparation binary's generated live stall/exit checks")
     modes.add_argument("--continuation-case", choices=("takeover", "miss", "cancel", "stop", "foreground", "resident-hold", "resident-takeover", "resident-cancel", "resident-tempo-takeover"),
@@ -179,6 +181,8 @@ context.modules = [
                     command = [str(binary), str(runtime), str(recordings)]
                     if args.functional_only:
                         command.append("--functional-only")
+                    if args.device_route_only:
+                        command.append("--device-route-only")
                     if args.live_failure_only:
                         command.append("--live-failure-only")
                     if args.continuation_case:

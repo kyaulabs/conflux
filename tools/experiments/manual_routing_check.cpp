@@ -2316,6 +2316,8 @@ int main(int argc, char** argv)
         if (index < argc && std::string_view(argv[index]) == "--functional-only") {
             executionDeadlineGate = false; ++index;
         }
+        const bool deviceRouteOnly = index < argc && std::string_view(argv[index]) == "--device-route-only";
+        if (deviceRouteOnly) ++index;
         std::string residentCase;
         if (index < argc && std::string_view(argv[index]) == "--resident-takeover-case" && index+2 == argc) {
             residentCase = argv[index+1]; index += 2;
@@ -2325,14 +2327,21 @@ int main(int argc, char** argv)
                 residentCase != "tempo-master-fast-auto")
                 throw std::runtime_error("Unknown resident takeover case");
         }
-        if (argc < 3 || index != argc)
-            throw std::runtime_error("Usage: manual-routing-check PRIVATE_RUNTIME EMPTY_OUTPUT_DIRECTORY [--functional-only] [--resident-takeover-case interior|boundary|entry|tempo-fast|tempo-slow|tempo-master-fast|tempo-master-slow|tempo-master-fast-auto]");
+        if (argc < 3 || index != argc || (deviceRouteOnly && !residentCase.empty()))
+            throw std::runtime_error("Usage: manual-routing-check PRIVATE_RUNTIME EMPTY_OUTPUT_DIRECTORY [--functional-only] [--device-route-only | --resident-takeover-case interior|boundary|entry|tempo-fast|tempo-slow|tempo-master-fast|tempo-master-slow|tempo-master-fast-auto]");
         validatePrivateEnvironment(argv[1]);
         const std::filesystem::path output(argv[2]);
         diagnosticDirectory = output.parent_path();
         require(output.is_absolute() && std::filesystem::is_directory(output) && std::filesystem::is_empty(output),
                 "Fresh absolute recording output directory validated");
         pw_init(nullptr, nullptr);
+        if (deviceRouteOnly) {
+            runAvailabilityChange(output);
+            std::cout << "{\"passed\":true,\"qualified\":false,\"checks\":";
+            writeChecks(std::cout);
+            std::cout << "}\n";
+            return 0;
+        }
         if (!residentCase.empty()) {
             if (residentCase.starts_with("tempo-")) runProcessedResidentContinuation(output, residentCase);
             else runResidentSourceContinuation(output, residentCase);
@@ -2348,7 +2357,6 @@ int main(int argc, char** argv)
         }
         results.push_back(runTopology(output, false, a, b));
         results.push_back(runTopology(output, true, a, b));
-        runAvailabilityChange(output);
         const auto handoff = runSourceHandoff(output, a);
         runSourceContinuation(output);
         runLiveOwnerDetach(output, true);
