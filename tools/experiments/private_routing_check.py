@@ -84,6 +84,7 @@ context.modules = [
     { name = libpipewire-module-protocol-native }
     { name = libpipewire-module-spa-node-factory }
     { name = libpipewire-module-client-node }
+    { name = libpipewire-module-client-device }
     { name = libpipewire-module-link-factory }
     { name = libpipewire-module-metadata }
     { name = libpipewire-module-access args = {
@@ -112,6 +113,7 @@ context.spa-libs = {
 context.modules = [
     { name = libpipewire-module-protocol-native }
     { name = libpipewire-module-client-node }
+    { name = libpipewire-module-client-device }
     { name = libpipewire-module-metadata }
 ]
 """, encoding="utf-8")
