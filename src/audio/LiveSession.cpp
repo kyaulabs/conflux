@@ -260,9 +260,9 @@ public:
                 if (const auto selected = active.find(profileDevice); selected != active.end()) {
                     const auto& selection = selected->second;
                     if (selection.availability == SPA_PARAM_AVAILABILITY_no) return true;
+                    if (selection.availability == SPA_PARAM_AVAILABILITY_yes) return false;
                     if (const auto route = routes.find(selection.index); route != routes.end())
                         return route->second.availability == SPA_PARAM_AVAILABILITY_no;
-                    if (selection.availability == SPA_PARAM_AVAILABILITY_yes) return false;
                 }
                 // Some profiles expose nodes for unplugged ports without selecting a
                 // route. Hide the node only if every reported route says unavailable.
