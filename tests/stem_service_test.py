@@ -154,7 +154,8 @@ class FakeWorker:
 
 
 class Harness:
-    def __init__(self, case, frames=17, configure=None, limits=None, prefill_output=False, worker_factory=FakeWorker):
+    def __init__(self, case, frames=17, configure=None, limits=None, prefill_output=False,
+                 worker_factory=FakeWorker, replay=False):
         self.case = case
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
@@ -195,7 +196,7 @@ class Harness:
             try:
                 self.result = service.serve_f32(self.source, self.directory, self.runtime, self.model,
                     limits=limits or replace(service.ServiceLimits(), max_seconds=15), stop=self.stop,
-                    input_fd=self.input_read, output_fd=self.output_write, _worker_factory=factory)
+                    input_fd=self.input_read, output_fd=self.output_write, _worker_factory=factory, replay=replay)
             except BaseException as error:
                 self.error = error
             finally:
@@ -1477,6 +1478,21 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue(worker.closed)
         self.assertEqual(worker.load_calls, 0)
         self.assertFalse(any(harness.directory.glob("slot*.f32")))
+
+    def test_replay_storage_requires_the_full_service_reservation(self):
+        initial = service.ServiceLimits()
+        base = service.reservation_bytes(17 * 8, initial.max_diagnostic_bytes)
+        too_small = Harness(self, limits=replace(initial, max_job_bytes=base + service.REPLAY_DISK_BYTES - 1),
+                            replay=True).start()
+        too_small.finish(error=True)
+        self.assertEqual(too_small.workers, [])
+        self.assertFalse(too_small.directory.exists())
+
+        limit = replace(initial, max_job_bytes=base + service.REPLAY_DISK_BYTES)
+        admitted = Harness(self, limits=limit, replay=True).start()
+        self.assertEqual(admitted.event("ready")["reservation_bytes"], limit.max_job_bytes)
+        self.assertEqual(admitted.workers[0].options["_replay_directory"], admitted.directory)
+        admitted.close_clean()
 
     def test_owned_paths_and_reservations_reject_before_worker(self):
         for mode in ("source-symlink", "source-fifo", "model-symlink", "runtime-symlink", "directory", "lock-symlink",

@@ -25,7 +25,7 @@ import numpy as np
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.stems import export as exporter
-from tools.stems.worker import CHANNELS, HOP, RATE, STEMS, NativeRuntime, StemWorker
+from tools.stems.worker import CHANNELS, HOP, RATE, REPLAY_DISK_BYTES, STEMS, NativeRuntime, StemWorker
 
 VERSION = 1
 MAX_INTEGER = 2**53 - 1
@@ -422,7 +422,7 @@ class _Session:
 
 
 def serve_f32(source_f32, directory, runtime, model, *, backend="vulkan", threads=2,
-              limits=ServiceLimits(), stop=None, input_fd=0, output_fd=1, _worker_factory=None):
+              limits=ServiceLimits(), stop=None, input_fd=0, output_fd=1, replay=False, _worker_factory=None):
     """Serve one pinned source until close/EOF/signal; return None after cleanup.
 
     Exceptions preserve the primary operation failure. Native cleanup failure
@@ -452,6 +452,8 @@ def serve_f32(source_f32, directory, runtime, model, *, backend="vulkan", thread
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         source = exporter._PinnedFile(source_f32, limits.max_input_bytes, stack, stop, deadline, prepare_f32=True)
         reserved = reservation_bytes(source.size, limits.max_diagnostic_bytes)
+        if replay:
+            reserved += REPLAY_DISK_BYTES
         if reserved > limits.max_job_bytes:
             raise ValueError("service exceeds whole-job byte reservation")
         model_pin = exporter._PinnedFile(model, exporter.MAX_ASSET_BYTES, stack, stop, deadline)
@@ -468,10 +470,11 @@ def serve_f32(source_f32, directory, runtime, model, *, backend="vulkan", thread
             wire = _Wire(input_fd, output_fd, stack)
             native_factory = lambda *args: NativeRuntime(*args, spool_directory=directory / "native",
                                                          max_stderr_bytes=limits.max_diagnostic_bytes)
+            options = {"_replay_directory": directory} if replay else {}
             worker = (_worker_factory or StemWorker)(runtime_pin.path, model_pin.path, backend=backend,
                 threads=threads, max_ready=1, request_timeout=limits.request_timeout,
                 _backend_factory=native_factory, _model_pin=model_pin, _runtime_pin=runtime_pin,
-                _prepared_source=source.prepared_source, _finalized_replay=True)
+                _prepared_source=source.prepared_source, _finalized_replay=True, **options)
             session = _Session(source, model_pin, runtime_pin, directory, wire, worker, pins,
                                description.get("runtime_revision"))
             wire.emit({"event": "ready", "generation": 0, "describe": description,
@@ -586,7 +589,7 @@ def main(argv=None):
             handlers[number] = signal.signal(number, lambda signum, frame: stop.set())
         serve_f32(args.input, args.directory, args.runtime, args.model, backend=args.backend,
                   threads=args.threads, limits=ServiceLimits(**{key: getattr(args, key) for key in asdict(ServiceLimits())}),
-                  stop=stop)
+                  stop=stop, replay=os.environ.get("CONFLUX_STEM_REPLAY") == "1")
         return 130 if stop.is_set() else 0
     except exporter.ExportCancelled as error:
         sys.stderr.write("stem service stopped\n")

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import selectors
@@ -447,18 +448,159 @@ _CACHE_PCM_BYTES = (((_SEEK_CACHE_WINDOWS + 1) * WINDOW + _SEEK_CACHE_OVERLAPS *
                     * len(STEMS) * CHANNELS * 4)
 
 
+_REPLAY_ALIGNMENT = 4096
+_REPLAY_TRANSFER_BYTES = 256 * 1024
+_REPLAY_SLOTS = 24
+_REPLAY_FRAME_BYTES = len(STEMS) * CHANNELS * 4
+_REPLAY_STRIDE = (WINDOW * _REPLAY_FRAME_BYTES + _REPLAY_ALIGNMENT - 1) // _REPLAY_ALIGNMENT * _REPLAY_ALIGNMENT
+REPLAY_DISK_BYTES = _REPLAY_SLOTS * _REPLAY_STRIDE + _REPLAY_ALIGNMENT
+
+
+@dataclass(frozen=True)
+class _ReplaySlot:
+    start: int
+    request_id: int
+    frames: int
+    digest: bytes
+
+
+class _ReplayFile:
+    """Optional anonymous direct-I/O storage for whole, exact stem hops.
+
+    The worker condition protects slot metadata. The producer alone opens,
+    reads, writes, and closes the file outside that condition.
+    """
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.entries = {}
+        self.fd = self.buffer = None
+        self.unavailable = False
+
+    def clear(self):
+        self.entries.clear()
+
+    @staticmethod
+    def _slot(start):
+        return start // HOP % _REPLAY_SLOTS
+
+    def find(self, start):
+        entry = self.entries.get(self._slot(start))
+        return entry if entry is not None and entry.start == start else None
+
+    def forget(self, entry):
+        slot = self._slot(entry.start)
+        if self.entries.get(slot) is entry:
+            del self.entries[slot]
+
+    def begin_write(self, start):
+        if self.unavailable or self.find(start) is not None:
+            return False
+        self.entries.pop(self._slot(start), None)
+        return True
+
+    def remember(self, entry):
+        self.entries[self._slot(entry.start)] = entry
+
+    def _open(self):
+        allocation = _REPLAY_SLOTS * _REPLAY_STRIDE
+        flags = os.O_TMPFILE | os.O_RDWR | os.O_DIRECT | os.O_CLOEXEC
+        fd = os.open(self.directory, flags, 0o600)
+        try:
+            os.posix_fallocate(fd, 0, allocation)
+            info = os.fstat(fd)
+            if info.st_nlink or info.st_size != allocation or info.st_blocks * 512 > REPLAY_DISK_BYTES:
+                raise OSError("Unbounded live replay allocation")
+            self.buffer = mmap.mmap(-1, _REPLAY_TRANSFER_BYTES)
+        except BaseException:
+            os.close(fd)
+            raise
+        self.fd = fd
+
+    @staticmethod
+    def _block_length(length):
+        return (length + _REPLAY_ALIGNMENT - 1) // _REPLAY_ALIGNMENT * _REPLAY_ALIGNMENT
+
+    def read(self, entry):
+        total = (entry.frames + OVERLAP) * _REPLAY_FRAME_BYTES
+        payload = bytearray(total)
+        base = self._slot(entry.start) * _REPLAY_STRIDE
+        try:
+            with memoryview(self.buffer) as workspace:
+                for offset in range(0, total, _REPLAY_TRANSFER_BYTES):
+                    length = min(total - offset, _REPLAY_TRANSFER_BYTES)
+                    padded = self._block_length(length)
+                    if os.preadv(self.fd, [workspace[:padded]], base + offset) != padded:
+                        return None
+                    payload[offset:offset + length] = workspace[:length]
+        except OSError:
+            return None
+        if hashlib.sha256(payload).digest() != entry.digest:
+            return None
+        values = np.frombuffer(payload, dtype="<f4")
+        boundary = entry.frames * len(STEMS) * CHANNELS
+        body = values[:boundary].reshape(len(STEMS), entry.frames, CHANNELS)
+        tail = values[boundary:].reshape(len(STEMS), OVERLAP, CHANNELS)
+        body.setflags(write=False)
+        tail.setflags(write=False)
+        return entry.request_id, body, tail
+
+    def write(self, start, request_id, samples, tail):
+        if self.fd is None:
+            try:
+                self._open()
+            except (AttributeError, OSError):
+                return None
+        with memoryview(samples).cast("B") as body, memoryview(tail).cast("B") as overlap:
+            total = len(body) + len(overlap)
+            base = self._slot(start) * _REPLAY_STRIDE
+            digest = hashlib.sha256()
+            try:
+                with memoryview(self.buffer) as workspace:
+                    for offset in range(0, total, _REPLAY_TRANSFER_BYTES):
+                        length = min(total - offset, _REPLAY_TRANSFER_BYTES)
+                        prefix = max(0, min(len(body) - offset, length))
+                        workspace[:prefix] = body[offset:offset + prefix]
+                        if prefix < length:
+                            tail_start = offset + prefix - len(body)
+                            workspace[prefix:length] = overlap[tail_start:tail_start + length - prefix]
+                        digest.update(workspace[:length])
+                        padded = self._block_length(length)
+                        workspace[length:padded] = bytes(padded - length)
+                        if os.pwritev(self.fd, [workspace[:padded]], base + offset) != padded:
+                            return None
+            except OSError:
+                return None
+        return _ReplaySlot(start, request_id, samples.shape[1], digest.digest())
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                self.buffer.close()
+            finally:
+                fd, self.fd = self.fd, None
+                os.close(fd)
+
+
 class _FinalizedHops:
     """Complete hops with one overlap at the end of each retained range."""
 
-    def __init__(self):
+    def __init__(self, replay_directory=None):
         self.hops = {}
         self.tails = {}
         self.source = None
+        self.disk = _ReplayFile(replay_directory) if replay_directory is not None else None
 
     def clear(self):
         self.hops.clear()
         self.tails.clear()
         self.source = None
+        if self.disk is not None:
+            self.disk.clear()
+
+    def contains(self, start, source):
+        return (source is self.source and
+                (start in self.hops or (self.disk is not None and self.disk.find(start) is not None)))
 
     def get(self, start, source):
         if source is not self.source or start not in self.hops:
@@ -508,7 +650,7 @@ class StemWorker:
 
     def __init__(self, runtime, model, backend="vulkan", threads=4, max_ready=2,
                  request_timeout=30, *, _backend_factory=NativeRuntime, _model_pin=None,
-                 _runtime_pin=None, _prepared_source=None, _finalized_replay=False):
+                 _runtime_pin=None, _prepared_source=None, _finalized_replay=False, _replay_directory=None):
         if (backend not in ("cpu", "vulkan") or isinstance(threads, bool)
                 or not isinstance(threads, int) or threads < 1 or threads > 64
                 or isinstance(max_ready, bool) or not isinstance(max_ready, int)
@@ -558,7 +700,7 @@ class StemWorker:
         self._model_signature = None
         self._cached_source = None
         self._prepared_source = _prepared_source
-        self._finalized_hops = _FinalizedHops() if _finalized_replay else None
+        self._finalized_hops = _FinalizedHops(_replay_directory) if _finalized_replay else None
         self._opening_weighted_window = None
         self._weighted_windows = OrderedDict()
         self._weighted_overlaps = OrderedDict()
@@ -984,7 +1126,7 @@ class StemWorker:
         target = command.start // HOP
         cached_prefix = True
         with self._condition:
-            if self._finalized_hops is not None and self._finalized_hops.get(target * HOP, source):
+            if self._finalized_hops is not None and self._finalized_hops.contains(target * HOP, source):
                 return True, False
             for index in range(_first_contributing_window(command.start), target + 1):
                 start = index * HOP
@@ -1153,6 +1295,20 @@ class StemWorker:
         timings = dict(request_ms=elapsed, metrics=metrics, source_read_ms=source_read_ms)
         return request_id, weighted, overlap_started, timings
 
+    def _read_finalized(self, finalized, start, source):
+        with self._condition:
+            complete = finalized.get(start, source)
+            if complete is not None or finalized.source is not source or finalized.disk is None:
+                return complete
+            entry = finalized.disk.find(start)
+        if entry is None:
+            return None
+        complete = finalized.disk.read(entry)
+        if complete is None:
+            with self._condition:
+                finalized.disk.forget(entry)
+        return complete
+
     def _produce(self, command, source, retained_service=None):
         if command.start >= source.frames:
             self._emit("complete", command.generation, source_id=source.identity,
@@ -1161,9 +1317,10 @@ class StemWorker:
         target_window = command.start // HOP
         first_window = _first_contributing_window(command.start)
         finalized = self._finalized_hops if source.source_format == "f32le" else None
-        with self._condition:
-            if finalized is not None and finalized.get(target_window * HOP, source):
-                first_window = target_window
+        first_lookup_started = time.monotonic()
+        first_complete = self._read_finalized(finalized, target_window * HOP, source) if finalized is not None else None
+        if first_complete is not None:
+            first_window = target_window
         previous = None
         for index in range(first_window, (source.frames + HOP - 1) // HOP):
             self._check(command)
@@ -1174,17 +1331,26 @@ class StemWorker:
                     if self._closed or self._command != command:
                         raise _Superseded
                     self._condition.wait()
-                complete = finalized.get(start, source) if finalized is not None and not preroll else None
                 cached = self._weighted_window_locked(start)
                 overlap_only = self._weighted_overlap_locked(start, source) if preroll else None
+            service_started = time.monotonic()
+            complete = None
+            if index == target_window:
+                if finalized is not None and finalized.disk is not None:
+                    service_started = first_lookup_started
+                complete = first_complete
+                first_complete = None
+            elif finalized is not None and (not preroll or overlap_only is None):
+                complete = self._read_finalized(finalized, start, source)
+                if preroll and complete is not None:
+                    overlap_only, complete = complete[2], None
             self._check(command)
             if overlap_only is not None and _signature(source.path) == source.signature:
                 previous = overlap_only
                 continue
-            service_started = time.monotonic()
             if retained_service is not None and (retained_service[0] == start or
                     self._matches_window(self._retained_target, command, source, start)):
-                service_started = retained_service[1]
+                service_started = min(service_started, retained_service[1])
             completed_hop = None
             if complete is not None and _signature(source.path) == source.signature:
                 request_id, hop, previous = complete
@@ -1243,6 +1409,7 @@ class StemWorker:
                      "overlap_ms": (ready - overlap_started) * 1000,
                      "hop_service_ms": (ready - service_started) * 1000,
                      "control_latency_ms": (ready - command.issued) * 1000}
+            archive = False
             with self._condition:
                 if self._closed or self._command != command:
                     raise _Superseded
@@ -1264,6 +1431,7 @@ class StemWorker:
                             self._weighted_windows.pop(start, None)
                             self._weighted_overlaps.pop(start, None)
                             self._trim_replay_cache_locked()
+                        archive = finalized.disk is not None and finalized.disk.begin_write(start)
                     else:
                         self._remember_window_locked(start, source, request_id, weighted)
                     self._retire_inference_locked(request_id)
@@ -1271,6 +1439,13 @@ class StemWorker:
                 self._ready_high_water = max(self._ready_high_water, len(self._chunks))
                 event["ready_queue_depth"] = len(self._chunks)
                 self._condition.notify_all()
+            if archive:
+                entry = finalized.disk.write(start, request_id, completed_hop, overlap_tail)
+                with self._condition:
+                    if entry is not None and not self._closed and finalized.source is source:
+                        finalized.disk.remember(entry)
+                    elif entry is None:
+                        finalized.disk.unavailable = True
         self._check(command)
         self._emit("complete", command.generation, source_id=source.identity,
                    frame_start=source.frames)
@@ -1351,5 +1526,14 @@ class StemWorker:
                     if not self._drop_runtime():
                         return
         finally:
-            self._drop_runtime()
-            self._executor.shutdown(wait=True)
+            try:
+                self._drop_runtime()
+                self._executor.shutdown(wait=True)
+            finally:
+                if self._finalized_hops is not None and self._finalized_hops.disk is not None:
+                    try:
+                        self._finalized_hops.disk.close()
+                    except OSError as error:
+                        with self._condition:
+                            if self._cleanup_error is None:
+                                self._cleanup_error = error

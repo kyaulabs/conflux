@@ -149,6 +149,11 @@ using Converter = audio::StemRateConverter;
 using Buffer = audio::LiveStemBuffer;
 constexpr std::uint64_t frameBytes = 8, hop = 257985;
 constexpr std::uint64_t slotBytes = 8255520, spoolBytes = 13759200, metadataBytes = 16384;
+// Keep this whole-job charge in sync with worker.py's aligned anonymous file.
+constexpr std::uint64_t replayAlignment = 4096, replaySlots = 24, ramReplayHops = 16;
+constexpr std::uint64_t replayWindowBytes = 343980 * 4 * frameBytes;
+constexpr std::uint64_t replayStride = (replayWindowBytes + replayAlignment - 1) / replayAlignment * replayAlignment;
+constexpr std::uint64_t replayDiskBytes = replaySlots * replayStride + replayAlignment;
 constexpr std::uint64_t wireMaximum = StemServiceJsonl::maxWireInteger;
 const QJsonArray roles{"drums", "bass", "other", "vocals"};
 [[noreturn]] void invalid(const char* message) { throw std::invalid_argument(message); }
@@ -342,7 +347,7 @@ public:
     std::unique_ptr<Descriptor> root, directory, ownerLock, input;
     std::string name;
     QByteArray inputDigest;
-    std::uint64_t charge = 0, inputFrames = 0, serviceBytes = 0;
+    std::uint64_t charge = 0, inputFrames = 0, serviceBytes = 0, replayBytes = 0;
     bool admitted = false, cleaned = false, groupsGone = true;
     std::mutex mutex;
     std::condition_variable condition;
@@ -367,6 +372,8 @@ public:
             // never request the additional field in their strict close schema.
             auto environment = QProcessEnvironment::systemEnvironment();
             environment.insert("CONFLUX_STEM_NATIVE_SHUTDOWN", "1");
+            if (job_->replayBytes) environment.insert("CONFLUX_STEM_REPLAY", "1");
+            else environment.remove("CONFLUX_STEM_REPLAY");
             process_.setProcessEnvironment(environment);
             process_.start(job_->files[0].invocation, {"-B", job_->service.path,
                 "--input", input, "--directory", directory, "--runtime", job_->files[3].path, "--model", job_->files[4].path,
@@ -632,9 +639,12 @@ private:
         const QJsonObject expectedLimits{{"max_input_bytes", double(job_->inputFrames * 8)}, {"max_job_bytes", double(job_->serviceBytes)},
             {"max_seconds", job_->engine.maxSeconds}, {"request_timeout", job_->engine.requestTimeout},
             {"max_diagnostic_bytes", double(job_->engine.maxDiagnosticBytes)}};
+        const auto reserved = integer(value.value("reservation_bytes"));
+        // A service without replay storage can use the base portion of the retained charge.
         require(object(value.value("source")) == expectedSource && object(value.value("model")) == job_->files[4].identity &&
             object(value.value("runtime")) == job_->files[3].identity && object(value.value("limits")) == expectedLimits &&
-            integer(value.value("reservation_bytes")) == job_->serviceBytes, "Stem service launch geometry or identity differs");
+            (reserved == job_->serviceBytes || reserved == job_->serviceBytes - job_->replayBytes),
+            "Stem service launch geometry or identity differs");
         serviceDirectory_ = std::make_unique<Descriptor>(openat(job_->directory->get(), "service", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         if (serviceDirectory_->get() < 0) ioError("Cannot open live service directory");
         job_->preparedDescription = std::move(description);
@@ -1185,10 +1195,16 @@ PreparedLiveStemTrack PreparedTrackStore::prepareLiveStem(const QString& sourceP
     job->serviceBytes = job->inputFrames * 8 + serviceOverhead;
     {
         QLockFile lock(QDir(rootPath).filePath(".lock")); lockRoot(lock, stop);
-        // Same record atomically shrinks; no uncharged interval or second
-        // admission can spend this operation's decoder headroom prematurely.
-        // Both resident PCM allocations are C++ owned. Python service geometry is unchanged.
-        job->publishRecord(job->serviceBytes + metadataBytes + residentBytes, stop);
+        const auto baseCharge = job->serviceBytes + metadataBytes + residentBytes;
+        if (job->inputFrames > ramReplayHops * hop) {
+            const auto usage = cacheUsage(job->root->get(), limits_, stop);
+            require(usage >= job->charge && job->charge >= baseCharge, "Live reservation differs from its decoder charge");
+            if (replayDiskBytes <= limits_.maxCacheBytes - usage + (job->charge - baseCharge))
+                job->replayBytes = replayDiskBytes;
+        }
+        // The same record accounts for decoder, resident PCM and optional replay storage.
+        job->serviceBytes += job->replayBytes;
+        job->publishRecord(baseCharge + job->replayBytes, stop);
     }
     verifySource(sourcePath, original.get(), originalBefore, originalDigest, stop);
     if (!unchanged(inputBefore, statusOf(job->input->get())))
