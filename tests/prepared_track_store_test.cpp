@@ -439,7 +439,7 @@ private slots:
             const auto key = captured ? QString(64, QChar(u'a')) : QString{};
             QVERIFY(!PreparedTrackStore(root).findPreparedStemBank(source, engine, {}, key).has_value());
             QVERIFY(!QFileInfo::exists(root));
-            if (captured) QVERIFY(!QFileInfo::exists(marker + ".prefix"));
+            QVERIFY(!QFileInfo::exists(marker + ".prefix"));
             QVERIFY(!QFileInfo::exists(marker + ".calls"));
             QVERIFY(!QFileInfo::exists(marker + ".started"));
 
@@ -460,7 +460,7 @@ private slots:
             QCOMPARE(QDir(root).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot), names);
             QCOMPARE(readBytes(entryPath(root, normal, "manifest.json")), manifest);
             QCOMPARE(readBytes(entryPath(root, normal, "audio.f32")), pcm);
-            if (captured) QVERIFY(!QFileInfo::exists(marker + ".prefix"));
+            QVERIFY(!QFileInfo::exists(marker + ".prefix"));
             QVERIFY(!QFileInfo::exists(marker + ".calls"));
             QVERIFY(!QFileInfo::exists(marker + ".started"));
         });
@@ -601,12 +601,21 @@ private slots:
             QVERIFY(!QFileInfo::exists(marker + ".prefix"));
             QCOMPARE(QDir(root).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot), names);
 
-            // A later, valid content change selects a different absent key;
-            // it neither adopts nor repairs the prior bank.
+            auto discovered = PreparedTrackStore(root, exact).findPreparedStemBank(alias, engine);
+            QVERIFY(discovered.has_value());
+            QVERIFY(discovered->cacheHit);
+            QCOMPARE(discovered->artifactKey, seeded.artifactKey);
+            QVERIFY(bankSamplesMatch(*discovered));
+            QVERIFY(QFile::remove(marker + ".prefix"));
+
+            // A later, valid content change selects an absent bank even with
+            // another source's bank present. There is no exporter to consult.
             auto changed = stemSamples();
             changed[0] = .125F;
             wave(alias, changed, 44100);
             QVERIFY(!PreparedTrackStore(root).findPreparedStemBank(alias, engine, {}, seeded.artifactKey).has_value());
+            QVERIFY(!PreparedTrackStore(root).findPreparedStemBank(alias, engine).has_value());
+            QVERIFY(!QFileInfo::exists(marker + ".prefix"));
             QCOMPARE(readBytes(marker + ".calls"), calls);
             QVERIFY(!QFileInfo::exists(marker + ".started"));
             QVERIFY(bankSamplesMatch(seeded));
@@ -832,13 +841,21 @@ private slots:
             const auto marker = engine.exporterPath.left(engine.exporterPath.size() - 3);
             PreparedTrackStore store(root);
             QVERIFY(!store.findPreparedStemBank(source, engine));
-            QCOMPARE(QJsonDocument::fromJson(readBytes(marker + ".describe-env")).object(), expectedDescription);
+            QVERIFY(!QFileInfo::exists(marker + ".describe-env"));
             QVERIFY(!QFileInfo::exists(marker + ".export-env"));
 
             auto prepared = store.prepareStemBank(source, engine);
             QVERIFY(bankSamplesMatch(prepared));
             QCOMPARE(QJsonDocument::fromJson(readBytes(marker + ".describe-env")).object(), expectedDescription);
             QCOMPARE(QJsonDocument::fromJson(readBytes(marker + ".export-env")).object(), expectedExport);
+            QVERIFY(QFile::remove(marker + ".describe-env"));
+            QVERIFY(QFile::remove(marker + ".export-env"));
+
+            auto found = store.findPreparedStemBank(source, engine);
+            QVERIFY(found.has_value());
+            QVERIFY(found->cacheHit);
+            QCOMPARE(QJsonDocument::fromJson(readBytes(marker + ".describe-env")).object(), expectedDescription);
+            QVERIFY(!QFileInfo::exists(marker + ".export-env"));
             const auto manifest = QJsonDocument::fromJson(readBytes(bankPath(root, prepared, "manifest.json"))).object();
             QCOMPARE(manifest.value("export").toObject().value("runtime").toObject().value("ready").toObject().value("threads"), QJsonValue(3));
             const auto parent = QProcessEnvironment::systemEnvironment();
