@@ -559,6 +559,23 @@ Item {
             readonly property var hostWindow: Window.window
             Accessible.name: surface.deckName + " overview position"
             Accessible.description: "Seek within the loaded track. Overview peaks are normalized to that source."
+            function accessibleIncreaseAction() { requestStep(stepSize) }
+            function accessibleDecreaseAction() { requestStep(-stepSize) }
+            function requestStep(seconds) {
+                if (enabled && visible && !seekInput.gestureActive)
+                    surface.controller.jogFrames(surface.deckIndex, Math.round(seconds * 48000))
+            }
+            Keys.onPressed: event => {
+                if (event.key !== Qt.Key_Left && event.key !== Qt.Key_Right)
+                    return
+                const increase = (event.key === Qt.Key_Right) !== mirrored
+                requestStep(increase ? stepSize : -stepSize)
+                event.accepted = true
+            }
+            Keys.onReleased: event => {
+                if (event.key === Qt.Key_Left || event.key === Qt.Key_Right)
+                    event.accepted = true
+            }
             property bool inputReady: false
             property bool restoringAcknowledgement: false
             property real acknowledgedValue: 0
