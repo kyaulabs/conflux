@@ -1505,14 +1505,17 @@ class WorkerTest(unittest.TestCase):
         with raw.open("wb") as stream:
             for _ in range((_SEEK_CACHE_WINDOWS + 4) // 2):
                 audio.tofile(stream)
-        target = (_SEEK_CACHE_WINDOWS + 2) * HOP + 17
-        for final_target in (target, 0):
-            with self.subTest(final_target=final_target):
+        forward = (_SEEK_CACHE_WINDOWS + 2) * HOP + 17
+        later = (_SEEK_CACHE_WINDOWS + 3) * HOP
+        rewind = HOP + 17
+        for initial, target, final_target in ((0, forward, forward), (0, forward, 0),
+                                              (later, rewind, rewind), (later, rewind, later)):
+            with self.subTest(initial=initial, target=target, final_target=final_target):
                 reference, _ = self.worker(max_ready=1)
                 expected = self.event(reference, "chunk", reference.load_f32(raw, final_target))
                 reference.close()
                 worker, fake = self.worker(CancellableRuntime(), max_ready=1)
-                original = worker.load_f32(raw)
+                original = worker.load_f32(raw, initial)
                 pending = self.event(worker, "started", original)
                 try:
                     latest = worker.seek(target)

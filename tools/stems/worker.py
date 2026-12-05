@@ -1084,10 +1084,15 @@ class StemWorker:
 
     def _cancel_distant_inference(self, command, pending):
         cancel = getattr(self._native, "cancel_inference", None)
-        lead = _first_contributing_window(command.start) * HOP - pending.event["window_start_frame"]
+        pending_start = pending.event["window_start_frame"]
+        first_start = _first_contributing_window(command.start) * HOP
+        target_start = command.start // HOP * HOP
+        # A distant seek in either direction leaves this window outside the
+        # contributing range. Keep nearby work available for replay.
+        distance = max(first_start - pending_start, pending_start - target_start)
         if (cancel is None or pending.source.source_format != "f32le"
                 or pending.command.source_generation != command.source_generation
-                or lead <= _SEEK_CACHE_WINDOWS * HOP):
+                or distance <= _SEEK_CACHE_WINDOWS * HOP):
             return
         with self._condition:
             if self._command == command and not self._closed and not pending.future.done():
