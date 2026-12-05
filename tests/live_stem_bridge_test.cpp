@@ -1726,6 +1726,28 @@ private slots:
         });
     }
 
+    void optionalReplayReservationSharesLiveBudget()
+    {
+        checked([&] {
+            QTemporaryDir directory;
+            const auto source = directory.filePath("long.wav"), root = directory.filePath("cache");
+            writeSource(source, 17 * 257985ULL + 137);
+            const auto fixture = conflux::test::makeStemServiceFixture(directory.path());
+            auto cap = limits();
+            cap.maxPreparedBytes = 48 * 1024 * 1024;
+            cap.maxCacheBytes = 1024ULL * 1024 * 1024;
+            auto first = PreparedTrackStore(root, cap).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            cap.maxCacheBytes = first.reservedDiskBytes + 100 * 1024 * 1024;
+            auto second = PreparedTrackStore(root, cap).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            require(first.reservedDiskBytes == second.reservedDiskBytes + 264245248,
+                    "An optional replay reservation was skipped or charged to both jobs");
+            require(second.playback->prime(0, std::chrono::seconds(10)), "Live playback failed under the smaller budget");
+            stop(first);
+            stop(second);
+            require(rootNames(root).isEmpty(), "Replay reservation retained its job after shutdown");
+        });
+    }
+
     void concurrentLiveAdmissionsCannotOverspend()
     {
         checked([&] {

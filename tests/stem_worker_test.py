@@ -1139,6 +1139,60 @@ class WorkerTest(unittest.TestCase):
         for expected, received in zip(original, replay, strict=True):
             np.testing.assert_array_equal(expected["samples"], received["samples"])
 
+    def test_replay_file_recovers_evicted_audio(self):
+        raw = self.root / "file-replay.f32"
+        np.resize(self.audio, (28 * HOP - 7, CHANNELS)).astype("<f4").tofile(raw)
+        worker, backend = self.worker(max_ready=1, _finalized_replay=True, _replay_directory=self.root)
+        wanted = 8 * HOP
+        reference = []
+        generation = worker.load_f32(raw)
+        while True:
+            event = worker.poll(4)
+            self.assertIsNotNone(event)
+            self.assertNotEqual(event["event"], "error")
+            if event["event"] == "chunk" and event["window_start_frame"] in (wanted, wanted + HOP):
+                reference.append(event["samples"])
+            if event["event"] == "complete":
+                break
+        self.assertEqual(len(reference), 2)
+        finalized = worker._finalized_hops
+        disk = finalized.disk
+        if disk.fd is None:
+            self.skipTest("Test filesystem lacks anonymous direct I/O")
+        self.assertIsNone(finalized.get(wanted, finalized.source))
+        self.assertIsNotNone(disk.find(wanted))
+        self.assertEqual(os.fstat(disk.fd).st_nlink, 0)
+
+        frame = wanted + 17
+        calls = backend.calls
+        replay = worker.seek(frame)
+        first = self.event(worker, "chunk", replay)
+        second = self.event(worker, "chunk", replay)
+        self.assertEqual(backend.calls, calls)
+        self.assertTrue(first["inference_reused"] and second["inference_reused"])
+        np.testing.assert_array_equal(first["samples"], reference[0][:, 17:])
+        np.testing.assert_array_equal(second["samples"], reference[1])
+        self.collect(worker, replay)
+
+        # Invalidate one archived hop. Its exact predecessor overlap remains usable.
+        from tools.stems.worker import _REPLAY_ALIGNMENT, _REPLAY_STRIDE
+        slot_offset = disk._slot(wanted) * _REPLAY_STRIDE
+        with memoryview(disk.buffer) as workspace:
+            workspace[:_REPLAY_ALIGNMENT] = b"\xa5" * _REPLAY_ALIGNMENT
+            self.assertEqual(os.pwritev(disk.fd, [workspace[:_REPLAY_ALIGNMENT]], slot_offset), _REPLAY_ALIGNMENT)
+        replay = worker.seek(frame)
+        repaired = self.event(worker, "chunk", replay)
+        next_chunk = self.event(worker, "chunk", replay)
+        self.assertFalse(repaired.get("inference_reused", False))
+        self.assertTrue(next_chunk["inference_reused"])
+        self.assertEqual(backend.calls, calls + 1)
+        np.testing.assert_array_equal(repaired["samples"], reference[0][:, 17:])
+        np.testing.assert_array_equal(next_chunk["samples"], reference[1])
+
+        worker.close()
+        self.assertIsNone(disk.fd)
+        self.assertEqual(list(self.root.glob("*replay*")), [raw])
+
     def test_nearby_rewind_preserves_cached_suffix_after_missing_windows(self):
         target_window = 2
         latest = target_window + _SEEK_CACHE_WINDOWS
