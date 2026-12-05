@@ -770,6 +770,36 @@ class AnalyzeBpmTest(unittest.TestCase):
                     for index, t in enumerate(seconds)
                 ])
 
+    def test_beat_at_rest_entry_supplies_the_preceding_audible_clock(self):
+        import numpy as np
+
+        cases = (
+            ("rest after a short audible clock", 5, [(1.01, 3.71)],
+             [(1.08, 3.64)], [.08, .58, 1.08, 3.84], [3.84], 120.),
+            ("audible clock between two rests", 9, [(1.01, 3.35), (5.51, 7.85)],
+             [(1.08, 3.28), (5.58, 7.78)], [1.06, 3.58, 4.58, 5.58, 7.9], [3.58, 7.9], 60.),
+        )
+        for name, duration, spans, expected_cores, beats, withheld, expected_bpm in cases:
+            with self.subTest(case=name):
+                rate = bpm.RATE
+                pcm = np.full((duration * rate, 2), .1, dtype="<f4")
+                for begin, end in spans:
+                    pcm[round(begin * rate):round(end * rate)] = 0
+                cores = bpm.interior_silence_cores(pcm, 0, len(pcm) - 1, bpm.MIN_LOCAL_SILENCE)
+                self.assertEqual(cores, [(round(a * rate), round(b * rate)) for a, b in expected_cores])
+                estimate, count = bpm.summarize_beats(beats, len(pcm), silent_cores=cores)
+                self.assertEqual((estimate, count), (expected_bpm, len(beats)))
+                anchors = beats[::2]
+                wire = bpm.encode_result(len(pcm), hashlib.sha256(pcm.tobytes()).hexdigest(),
+                                         estimate, beats, anchors, cores)
+                header, *events = map(json.loads, wire.splitlines())
+                self.assertEqual(header["bpm"], expected_bpm)
+                self.assertEqual([row["frame"] for row in events], [round(t * rate) for t in beats])
+                self.assertEqual([row["frame"] for row in events if row["downbeat"]],
+                                 [round(t * rate) for t in anchors])
+                self.assertEqual([row["frame"] for row in events if row["unmeasured_before"]],
+                                 [round(t * rate) for t in withheld])
+
     def test_detected_beats_inside_rest_with_one_stable_audible_flank(self):
         rate = bpm.RATE
         frames = 7 * rate
