@@ -14,6 +14,8 @@
 #include <QQmlContext>
 #include <QQmlError>
 #include <QQmlExpression>
+#include <QQmlListReference>
+#include <QJSValue>
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
@@ -180,6 +182,7 @@ public:
     }
     void setBusy(bool value) { busy_ = value; emit stateChanged(); }
     void setReady(bool value) { ready_ = value; emit stateChanged(); }
+    void setCueRouteReady(bool value) { routing_["cueReady"] = value; emit stateChanged(); }
     void setError(const QString& value) { error_ = value; emit stateChanged(); }
     void setCueAccepted(bool value) { acceptCue_ = value; }
     void setJogAccepted(bool value) { acceptJog_ = value; }
@@ -786,6 +789,68 @@ private slots:
         QTest::keyClick(ui_->window, Qt::Key_Escape);
         QTRY_VERIFY(!popup->property("visible").toBool());
         QTRY_VERIFY(button->hasActiveFocus());
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
+    void mixerTextContrastUsesTheActualBackground()
+    {
+        const auto luminance = [](const QColor& color) {
+            const auto linear = [](double x) { return x <= .04045 ? x / 12.92 : std::pow((x + .055) / 1.055, 2.4); };
+            return .2126 * linear(color.redF()) + .7152 * linear(color.greenF()) + .0722 * linear(color.blueF());
+        };
+        const auto contrast = [&](const QColor& foreground, const QColor& background) {
+            const auto [low, high] = std::minmax({luminance(foreground), luminance(background)});
+            return (high + .05) / (low + .05);
+        };
+        const auto findText = [](auto&& self, QQuickItem* item, const QString& text) -> QQuickItem* {
+            if (item->isVisible() && item->property("text").toString() == text) return item;
+            for (auto* child : item->childItems())
+                if (auto* found = self(self, child, text)) return found;
+            return nullptr;
+        };
+        const auto checkText = [&](const QString& text, bool isChannel, bool dark) {
+            auto* item = findText(findText, ui_->window->contentItem(), text);
+            QVERIFY2(item, qPrintable(text));
+            const QColor foreground = item->property("color").value<QColor>();
+            QVERIFY(foreground.isValid());
+            auto* panel = item->parentItem();
+            if (isChannel) {
+                while (panel && !panel->property("deckColor").isValid()) panel = panel->parentItem();
+                QVERIFY(panel);
+                const auto background = panel->property("color").value<QColor>();
+                QVERIFY(background.isValid());
+                const auto ratio = contrast(foreground, background);
+                QVERIFY2(ratio >= 4.5, qPrintable(QString("%1 contrast %2").arg(text).arg(ratio)));
+                return;
+            }
+            while (panel && !panel->property("etched").isValid()) panel = panel->parentItem();
+            QVERIFY(panel);
+            const auto gradient = panel->property("gradient").value<QJSValue>();
+            const QQmlListReference stops(gradient.toQObject(), "stops");
+            QVERIFY(stops.isValid() && stops.count() >= 2);
+            const QColor brush(dark ? "#FFFFFF" : "#525860");
+            for (qsizetype i = 0; i < stops.count(); ++i) {
+                const auto color = stops.at(i)->property("color").value<QColor>();
+                const auto blend = [](double base, double line) { return .975 * base + .025 * line; };
+                const auto blended = QColor::fromRgbF(blend(color.redF(), brush.redF()),
+                                                       blend(color.greenF(), brush.greenF()),
+                                                       blend(color.blueF(), brush.blueF()));
+                const auto ratio = std::min(contrast(foreground, color), contrast(foreground, blended));
+                QVERIFY2(ratio >= 4.5, qPrintable(QString("%1 contrast %2").arg(text).arg(ratio)));
+            }
+        };
+        auto* theme = ui_->item("themeToggle");
+        QVERIFY(theme);
+        ui_->endpoint.setCueRouteReady(true);
+        for (const bool dark : {true, false}) {
+            if (!dark) QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(theme));
+            QTRY_COMPARE(theme->property("text").toString(), dark ? QString("LIGHT") : QString("DARK"));
+            checkText("2 / A", true, dark);
+            checkText("3 / B", true, dark);
+            for (const auto* text : {"MASTER LEVEL", "CUE LEVEL", "4 CHANNEL", "CUE ROUTED"})
+                checkText(QString::fromUtf8(text), false, dark);
+        }
         QVERIFY(ui_->endpoint.calls.isEmpty());
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
