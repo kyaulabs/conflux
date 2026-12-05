@@ -1316,6 +1316,11 @@ public:
         const bool rateValid = position && clock.rateNum &&
             std::uint64_t(clock.rateDenom) == std::uint64_t(clock.rateNum) * RenderCore::sampleRate;
         const bool canReplay = rateValid && frames && frames <= publicationFrames;
+        // The graph may briefly call its former followers on their own clocks
+        // during a driver handoff. Until the new graph clock arrives, return
+        // empty buffers without consuming source or duplicating the recording.
+        const bool unclockedHandoff = durationValid && !clock.nsec && !clock.position &&
+            self.playbackInitialized_.load(std::memory_order_acquire);
         if (durationValid && callbackExpired(position->clock, clock)) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began).count();
             self.timing_.observe(static_cast<std::uint64_t>(elapsed), 0, &clock);
@@ -1325,7 +1330,7 @@ public:
         // same output. Keep its staged PCM and leave transport at its next frame.
         const bool repeated = canReplay && clock.nsec && self.lastPublication_ &&
             sameGraphBlock(self.lastPublication_->clock, clock);
-        if (!repeated) self.lastPublication_.reset();
+        if (!repeated && !unclockedHandoff) self.lastPublication_.reset();
 
         self.tap_.beginBlock();
         if (position && clock.rateNum)
@@ -1355,7 +1360,8 @@ public:
         }
         // Missing buffers in a superseded callback cannot establish a route fault.
         // Return every buffer acquired here without consuming transport or retained PCM.
-        const bool expiredDuringAcquire = durationValid && callbackExpired(position->clock, clock);
+        const bool expiredDuringAcquire = durationValid &&
+            (unclockedHandoff || callbackExpired(position->clock, clock));
         const bool masterValid = !expiredDuringAcquire && valid[0] && valid[1];
         const bool cueValid = !expiredDuringAcquire && valid[2] && valid[3];
         if (masterValid) self.masterBuffersReady_.store(true, std::memory_order_release);
