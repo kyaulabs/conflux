@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Exercise the optional runtime's model and request contracts without its dependencies."""
 
+from contextlib import ExitStack
 from hashlib import sha256
 from inspect import signature
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 from runpy import run_path
 import subprocess
@@ -94,6 +96,33 @@ class ProtocolTest(unittest.TestCase):
             with self.subTest(invalid=invalid[:64]):
                 with self.assertRaises(ValueError):
                     read_request(BytesIO(invalid))
+
+    def test_cancel_pipe_binds_messages_to_the_exact_inference_request(self):
+        cancellable_infer = MODULE["cancellable_infer"]
+        inputs, port = {"audio": object()}, object()
+        with ExitStack() as cleanup:
+            reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            cleanup.callback(os.close, reader)
+            cleanup.callback(os.close, writer)
+            os.write(writer, (1).to_bytes(8, "little"))
+            completed = Mock()
+            completed.wait_for.side_effect = [False, True]
+            self.assertEqual(cancellable_infer(completed, reader, 2, inputs, {"audio": port}),
+                             {port: completed.get_tensor.return_value.data})
+            completed.cancel.assert_not_called()
+
+            os.write(writer, (3).to_bytes(8, "little"))
+            cancelled = Mock()
+            cancelled.wait_for.return_value = False
+            cancelled.wait.side_effect = RuntimeError("Infer Request was canceled\n")
+            self.assertIsNone(cancellable_infer(cancelled, reader, 3, inputs, {"audio": port}))
+            cancelled.cancel.assert_called_once_with()
+            cancelled.get_tensor.assert_not_called()
+
+            os.write(writer, (4).to_bytes(8, "little"))
+            cancelled.wait.side_effect = RuntimeError("unexpected model error")
+            with self.assertRaisesRegex(RuntimeError, "unexpected model error"):
+                cancellable_infer(cancelled, reader, 4, inputs, {"audio": port})
 
     def test_runtime_cache_identity_changes_with_dependencies(self):
         revision = MODULE["runtime_revision"]

@@ -27,7 +27,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.stems.export import _PinnedFile
 from tools.stems.worker import (CHANNELS, HOP, OVERLAP, RATE, STEMS, WINDOW,
-                                NativeRuntime, StemWorker, _CACHE_PCM_BYTES, _SEEK_CACHE_WINDOWS)
+                                NativeRuntime, StemWorker, _CACHE_PCM_BYTES, _InferenceCancelled, _SEEK_CACHE_WINDOWS)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "benchmarks"))
 from stem_worker import Load
 
@@ -1416,12 +1416,65 @@ class WorkerTest(unittest.TestCase):
         with worker._condition:
             self.assertLessEqual(len(worker._weighted_windows), capacity)
 
+    def test_distant_seek_retires_only_the_obsolete_request(self):
+        class CancellableRuntime(FakeRuntime):
+            def __init__(self):
+                super().__init__()
+                self.cancelled = threading.Event()
+                self.acknowledge = threading.Event()
+                self.cancelled_ids = []
+
+            def cancel_inference(self, request_id):
+                self.cancelled_ids.append(request_id)
+                self.cancelled.set()
+
+            def infer(self, samples, request_id):
+                if request_id == 1:
+                    if not self.acknowledge.wait(4) or not self.cancelled.is_set():
+                        raise RuntimeError("test did not acknowledge obsolete request cancellation")
+                    raise _InferenceCancelled
+                return super().infer(samples, request_id)
+
+        raw = self.root / "distant-seek.f32"
+        audio = self.audio.astype("<f4")
+        with raw.open("wb") as stream:
+            for _ in range((_SEEK_CACHE_WINDOWS + 4) // 2):
+                audio.tofile(stream)
+        target = (_SEEK_CACHE_WINDOWS + 2) * HOP + 17
+        for final_target in (target, 0):
+            with self.subTest(final_target=final_target):
+                reference, _ = self.worker(max_ready=1)
+                expected = self.event(reference, "chunk", reference.load_f32(raw, final_target))
+                reference.close()
+                worker, fake = self.worker(CancellableRuntime(), max_ready=1)
+                original = worker.load_f32(raw)
+                pending = self.event(worker, "started", original)
+                try:
+                    latest = worker.seek(target)
+                    self.assertTrue(fake.cancelled.wait(3))
+                    if final_target != target:
+                        # Revisit the old window before the obsolete request retires.
+                        latest = worker.seek(final_target)
+                finally:
+                    fake.acknowledge.set()
+                actual = self.event(worker, "chunk", latest)
+                self.assertEqual(actual["frame_start"], final_target)
+                self.assertNotEqual(actual["request_id"], pending["request_id"])
+                np.testing.assert_array_equal(actual["samples"], expected["samples"])
+                self.assertEqual(fake.cancelled_ids, [pending["request_id"]])
+                self.assertEqual(worker.statistics()["discarded_count"], 1)
+                self.assertEqual(fake.starts, 1)
+                worker.close()
+                self.assertTrue(fake.closed)
+                self.assertFalse(fake.aborted)
+
     def test_seek_retains_active_target_while_filling_missing_preroll(self):
         raw = self.root / "seek-active-target-uncached-preroll.f32"
         self.audio.astype("<f4").tofile(raw)
         reference, _ = self.worker()
         expected = np.concatenate([c["samples"] for c in self.collect(reference, reference.load_f32(raw))], axis=1)
         worker, fake = self.worker(FakeRuntime(blocked=True), max_ready=1)
+        fake.cancel_inference = Mock(side_effect=AssertionError("matching work must not be cancelled"))
         opened = worker.load_f32(raw, start_frame=len(self.audio))
         self.assertEqual(self.collect(worker, opened), [])
 

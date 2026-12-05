@@ -469,7 +469,8 @@ def serve_f32(source_f32, directory, runtime, model, *, backend="vulkan", thread
         try:
             wire = _Wire(input_fd, output_fd, stack)
             native_factory = lambda *args: NativeRuntime(*args, spool_directory=directory / "native",
-                                                         max_stderr_bytes=limits.max_diagnostic_bytes)
+                                                         max_stderr_bytes=limits.max_diagnostic_bytes,
+                                                         cooperative_cancel=True)
             options = {"_replay_directory": directory} if replay else {}
             worker = (_worker_factory or StemWorker)(runtime_pin.path, model_pin.path, backend=backend,
                 threads=threads, max_ready=1, request_timeout=limits.request_timeout,
