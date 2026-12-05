@@ -185,10 +185,19 @@ public:
     bool observingValidation() const { return observedArmed_.load(std::memory_order_acquire); }
     std::uint64_t received(std::size_t channel) const { return received_[channel].load(); }
     std::uint64_t processed(std::size_t channel) const { return processed_[channel].load(std::memory_order_acquire); }
+    std::uint64_t receiverClockChanges() const { return receiverClockChanges_.load(); }
+    QJsonObject firstReceiverClockChange() const
+    {
+        if (!clockChangeReady_.load(std::memory_order_acquire)) return {};
+        return {{"start", clockJson(firstClockChange_[0])}, {"end", clockJson(firstClockChange_[1])}};
+    }
     QJsonObject firstMismatch() const
     {
         if (!mismatchReady_.load(std::memory_order_acquire)) return {};
-        QJsonObject detail{{"graph_position", qint64(mismatch_.position)}, {"graph_nsec", qint64(mismatch_.nsec)},
+        QJsonObject detail{{"graph_position", qint64(mismatch_.start.position)}, {"graph_nsec", qint64(mismatch_.start.nsec)},
+            {"receiver_clock_at_entry", clockJson(mismatch_.start)}, {"receiver_clock_at_mismatch", clockJson(mismatch_.observed)},
+            {"receiver_clock_at_return", clockJson(mismatch_.end)}, {"receiver_clock_changed", mismatch_.start != mismatch_.end ||
+                mismatch_.start != mismatch_.observed},
             {"checked_before_callback", qint64(mismatch_.checked)}, {"channel", int(mismatch_.channel)},
             {"first_bad_frame", int(mismatch_.frame)}, {"callback_frames", int(mismatch_.frames)},
             {"buffer_present", mismatch_.bufferPresent}, {"readable_input", mismatch_.readable},
@@ -214,26 +223,42 @@ private:
         if (started_) { pw_thread_loop_unlock(loop_); pw_thread_loop_stop(loop_); }
         pw_thread_loop_destroy(loop_); loop_ = nullptr; started_ = false;
     }
-    void saveMismatch(std::uint64_t graphFrame, std::uint64_t graphNsec,
-                      std::size_t channel, std::uint32_t frame, std::uint32_t frames,
-                      bool bufferPresent, const spa_data* plane, const float* samples, float sample) noexcept
+    struct ReceiverClock {
+        std::uint32_t id = 0;
+        std::uint64_t position = 0, nsec = 0;
+        bool operator==(const ReceiverClock&) const noexcept = default;
+    };
+    static ReceiverClock readClock(const spa_io_clock& clock) noexcept
     {
-        if (mismatchReady_.load(std::memory_order_relaxed)) return;
+        return {std::atomic_ref<const std::uint32_t>(clock.id).load(std::memory_order_relaxed),
+                std::atomic_ref<const std::uint64_t>(clock.position).load(std::memory_order_relaxed),
+                std::atomic_ref<const std::uint64_t>(clock.nsec).load(std::memory_order_relaxed)};
+    }
+    static QJsonObject clockJson(const ReceiverClock& clock)
+    {
+        return {{"driver_id", qint64(clock.id)}, {"graph_position", qint64(clock.position)}, {"graph_nsec", qint64(clock.nsec)}};
+    }
+    void stageMismatch(bool& pending, ReceiverClock start, const spa_io_clock& clock,
+                       std::size_t channel, std::uint32_t frame, std::uint32_t frames,
+                       bool bufferPresent, const spa_data* plane, const float* samples, float sample) noexcept
+    {
+        if (pending || mismatchReady_.load(std::memory_order_relaxed)) return;
         const auto* chunk = plane ? plane->chunk : nullptr;
-        mismatch_ = {graphFrame, graphNsec,
+        mismatch_ = {start, readClock(clock), {},
             received_[channel].load(std::memory_order_relaxed), std::uint32_t(channel), frame, frames,
             plane ? plane->maxsize : 0, chunk ? chunk->size : 0, chunk ? chunk->offset : 0,
             chunk ? chunk->stride : 0, chunk ? chunk->flags : 0, bufferPresent, samples != nullptr,
             sample, samples ? samples[frames - 1] : 0.F};
-        mismatchReady_.store(true, std::memory_order_release);
+        pending = true;
     }
     static void process(void* data, spa_io_position* position) noexcept
     {
         auto& self = *static_cast<Sink*>(data);
         if (!position || !position->clock.duration || position->clock.duration > 65536) return;
         const auto frames = std::uint32_t(position->clock.duration);
-        const auto graphFrame = position->clock.position;
-        const auto graphNsec = position->clock.nsec;
+        const auto entryClock = readClock(position->clock);
+        const auto graphFrame = entryClock.position;
+        bool mismatchPending = false;
         const bool armed = self.armed_.load(std::memory_order_acquire);
         const bool channelsReversed = self.channelsReversed_.load(std::memory_order_relaxed);
         const bool bounded = self.validationFrames_ != std::numeric_limits<std::uint64_t>::max();
@@ -268,7 +293,8 @@ private:
                 // Missing or invalid input fails the PCM check without reading
                 // stale bytes or counting unread samples as silence.
                 wrong = checked;
-                self.saveMismatch(graphFrame, graphNsec, channel, 0, frames, buffer != nullptr, plane, nullptr, 0.F);
+                self.stageMismatch(mismatchPending, entryClock, position->clock,
+                                   channel, 0, frames, buffer != nullptr, plane, nullptr, 0.F);
             } else {
                 for (std::uint32_t frame = 0; frame < checked; ++frame) {
                     // Count and report the same value read from the shared PipeWire buffer.
@@ -277,7 +303,8 @@ private:
                     const auto wanted = expected[channelsReversed ? 1 - channel : channel];
                     const bool bad = !std::isfinite(sample) || std::abs(sample - wanted) > self.tolerance_;
                     wrong += bad;
-                    if (bad) self.saveMismatch(graphFrame, graphNsec, channel, frame, frames, true, plane, samples, sample);
+                    if (bad) self.stageMismatch(mismatchPending, entryClock, position->clock,
+                                                channel, frame, frames, true, plane, samples, sample);
                 }
             }
             if (buffer) (void)pw_filter_queue_buffer(port, buffer);
@@ -286,6 +313,23 @@ private:
                 self.zeros_.fetch_add(zeros, std::memory_order_relaxed);
                 self.remaining_[channel] -= checked;
                 received[channel] = checked;
+            }
+        }
+        const bool measuredBoundedBlock = bounded && (received[0] || received[1]);
+        if (measuredBoundedBlock || mismatchPending) {
+            // A delayed receiver may read a later payload under its entry
+            // timestamp, even while the mapped extent is still readable.
+            const auto returnClock = readClock(position->clock);
+            if (mismatchPending) {
+                self.mismatch_.end = returnClock;
+                self.mismatchReady_.store(true, std::memory_order_release);
+            }
+            if (measuredBoundedBlock && returnClock != entryClock) {
+                if (!self.clockChangeReady_.load(std::memory_order_relaxed)) {
+                    self.firstClockChange_ = {entryClock, returnClock};
+                    self.clockChangeReady_.store(true, std::memory_order_release);
+                }
+                self.receiverClockChanges_.fetch_add(1, std::memory_order_relaxed);
             }
         }
         // Counts acknowledge both channels' completed sample/error checks.
@@ -311,8 +355,12 @@ private:
     bool wasArmed_ = false;
     std::array<void*, 2> ports_{};
     std::array<std::atomic<std::uint64_t>, 2> received_{}, processed_{};
+    std::array<ReceiverClock, 2> firstClockChange_{};
+    std::atomic<bool> clockChangeReady_{false};
+    std::atomic<std::uint64_t> receiverClockChanges_{0};
     struct Mismatch {
-        std::uint64_t position = 0, nsec = 0, checked = 0;
+        ReceiverClock start, observed, end;
+        std::uint64_t checked = 0;
         std::uint32_t channel = 0, frame = 0, frames = 0;
         std::uint32_t maxsize = 0, size = 0, offset = 0;
         std::int32_t stride = 0, flags = 0;
@@ -1236,6 +1284,7 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
             const auto wrongBefore = cue.wrong(), zerosBefore = cue.zeros();
             const std::array breaksBefore{cue.clockBreaks(0), cue.clockBreaks(1)};
             const std::array missingBefore{cue.missingGraphFrames(0), cue.missingGraphFrames(1)};
+            const auto clockChangesBefore = cue.receiverClockChanges();
             const auto processedLeft = cue.processed(0), processedRight = cue.processed(1);
             cue.validate(true);
             await([&] { return cue.received(0) >= left + cueProbeFrames && cue.received(1) >= right + cueProbeFrames; }, "Fresh equalized cue samples did not arrive");
@@ -1258,6 +1307,8 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
                 {"processed_left_before", qint64(processedLeft)}, {"processed_right_before", qint64(processedRight)},
                 {"processed_left_after", qint64(cue.processed(0))}, {"processed_right_after", qint64(cue.processed(1))},
                 {"first_mismatch", cue.firstMismatch()},
+                {"receiver_clock_changes", qint64(cue.receiverClockChanges() - clockChangesBefore)},
+                {"first_receiver_clock_change", cue.firstReceiverClockChange()},
                 {"wrong_samples", qint64(cue.wrong())}, {"zero_samples", qint64(cue.zeros())},
                 {"validation_frames_per_channel", qint64(cueProbeFrames)},
                 {"clock_continuous", continuous},
