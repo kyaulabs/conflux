@@ -18,7 +18,7 @@ Rectangle {
         GradientStop { position: 0.85; color: Brand.ConfluxTheme.dark ? "#1D2025" : "#CDCFCD" }
         GradientStop { position: 1; color: Brand.ConfluxTheme.dark ? "#30343B" : "#E5E5E1" }
     }
-    readonly property color etched: Brand.ConfluxTheme.dark ? "#949AA3" : "#555B63"
+    readonly property color etched: Brand.ConfluxTheme.dark ? Brand.ConfluxTheme.muted : "#4D535B"
     readonly property real smallKnob: height < 760 ? 27 : 34
     function refreshLevelKnobs() {
         masterLevelKnob.refreshAcknowledgement(Number(controller.masterGain))
@@ -93,7 +93,7 @@ Rectangle {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     Layout.minimumWidth: 40
-                    color: Brand.ConfluxTheme.dark ? "#1A1D22" : "#DEDFDB"
+                    color: Brand.ConfluxTheme.dark ? Brand.ConfluxTheme.surface : Brand.ConfluxTheme.raised
                     border.color: Brand.ConfluxTheme.dark ? "#3A3F47" : "#A7ACA9"
                     radius: 3
 
@@ -436,6 +436,7 @@ Rectangle {
                     Layout.fillWidth: true
                     knobDiameter: 46
                     caption: "MASTER LEVEL"
+                    captionColor: root.etched
                     dialObjectName: "masterGain"
                     activeControl: root.controller.outputReady
                     acknowledgedValue: root.controller.masterGain
@@ -474,6 +475,7 @@ Rectangle {
                     Layout.fillWidth: true
                     knobDiameter: 34
                     caption: "CUE LEVEL"
+                    captionColor: root.etched
                     dialObjectName: "cueGain"
                     activeControl: root.controller.outputReady
                     acknowledgedValue: root.controller.cueGain
@@ -498,7 +500,9 @@ Rectangle {
                     wrapMode: Text.WordWrap
                     font.family: Brand.ConfluxTheme.displayFont
                     font.pixelSize: Brand.ConfluxTheme.textPixels(11)
-                    color: root.controller.audioRouting.cueReady ? Brand.ConfluxTheme.success : root.etched
+                    color: !root.controller.audioRouting.cueReady ? root.etched
+                         : Brand.ConfluxTheme.dark ? Brand.ConfluxTheme.success
+                         : Qt.darker(Brand.ConfluxTheme.success, 1.4)
                 }
                 Item { Layout.fillHeight: true }
                 Text {

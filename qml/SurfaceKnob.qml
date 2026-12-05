@@ -6,6 +6,7 @@ import "../brand/integration/qtquick" as Brand
 Item {
     id: root
     property string caption: ""
+    property color captionColor: Brand.ConfluxTheme.muted
     property string accessibleName: caption
     property string helpText: ""
     property string dialObjectName: ""
@@ -160,7 +161,7 @@ Item {
         anchors.topMargin: 3
         anchors.horizontalCenter: parent.horizontalCenter
         text: root.caption
-        color: Brand.ConfluxTheme.muted
+        color: root.captionColor
         font.family: Brand.ConfluxTheme.displayFont
         font.pixelSize: Brand.ConfluxTheme.textPixels(11)
         font.weight: Font.DemiBold
