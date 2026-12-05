@@ -264,8 +264,9 @@ def live_timing_passes(observations, *, openvino_cpu=False):
 
 
 HOUR_CACHED_SOURCE = (1031940, 1123201)
-# The 40-window source still requires fresh work after retaining the latest 16 hops.
-HOUR_FRESH_SOURCES = ((4127760, 4492801), (5933655, 6458401), (10319400, 11232001))
+HOUR_DISK_REPLAY_SOURCE = (16511040, 17971201)
+HOUR_DISK_REPLAY_SCREEN_SEEK = 235 * 48000
+HOUR_FRESH_SOURCES = ((4127760, 4492801), (5933655, 6458401), (10319400, 11232001), HOUR_DISK_REPLAY_SOURCE)
 HOUR_SCREEN_SECONDS = 540
 STEM_HOP_FRAMES = 257985
 RETAINED_OPENING_FRAMES = 262144  # PreparedPlayback::liveReserveFrames at 48 kHz.
@@ -393,6 +394,13 @@ def validate_hour_result(native, observations, background=False, *, screen=False
           and all(10000 <= b["elapsed_ms"] - a["elapsed_ms"] < 12000 for a, b in zip(samples, samples[1:])),
           "bounded ten-second snapshots incomplete")
     controls, peers, intervals = native["controls"], native["peer_controls"], native["intervals"]
+    if screen and geometry == HOUR_DISK_REPLAY_SOURCE:
+        seeks = [row for row in controls if row.get("kind") == "incomplete_generation_seek"]
+        replays = [row for row in controls if row.get("kind") == "replay_recovery"]
+        check(len(seeks) == 1 and seeks[0].get("target_frame") == HOUR_DISK_REPLAY_SCREEN_SEEK
+              and seeks[0].get("incomplete_when_last_drained") is True and replays
+              and seeks[0]["output_end"] <= replays[0]["output_begin"],
+              "64-window screen requires its opening seek before replay")
     check(len(controls) <= 512 and len(peers) == (1 if screen else 8) and 0 < len(intervals) <= 2048, "control/interval capacity")
     anchor, cursor = begin, native["measurement_begin_peer_frame"]
     check(0 <= cursor < 420 * 48000, "peer already due before measurement")

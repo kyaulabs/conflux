@@ -872,8 +872,13 @@ class HourPlaybackTest(unittest.TestCase):
                 16: ((4127760, 4492801), 94, range(1, 16)),
                 23: ((5933655, 6458401), 130, range(12, 23)),
                 40: ((10319400, 11232001), 236, range(1, 24)),
+                64: ((16511040, 17971201), 376, range(1, 35)),
             }[replay_windows]
-            for generation, seconds in enumerate(range(replay_period, seconds_requested, replay_period), 5):
+            first_replay = 147 if screen and replay_windows == 64 else replay_period
+            if screen and replay_windows == 64:
+                a_controls[0].update(kind="incomplete_generation_seek", target_frame=235 * rate,
+                                     incomplete_when_last_drained=True)
+            for generation, seconds in enumerate(range(first_replay, seconds_requested, replay_period), 5):
                 issue = begin + seconds * rate
                 a_controls.append({"kind": "replay_recovery", "previous_generation": generation, "target_frame": 0,
                                    "output_begin": issue, "output_end": issue + rate,
@@ -1059,6 +1064,28 @@ class HourPlaybackTest(unittest.TestCase):
             soak.validate_hour_result(legacy, legacy_observations, screen=True)
         observations["inferred_service_hops"]["nearest_rank_p99_ms"] = 4095
         with self.assertRaisesRegex(RuntimeError, "p99"):
+            soak.validate_hour_result(native, observations, screen=True)
+
+    def test_disk_replay_screen_requires_the_opening_seek_and_fresh_windows(self):
+        native, observations = self.fixture(fresh=True, screen=True, replay_windows=64)
+        receipt = soak.validate_hour_result(native, observations, screen=True)
+        self.assertEqual(receipt["fresh_nonopening_windows_by_complete_replay"], [34])
+        self.assertFalse(soak.live_qualified({"passed": True, "cleanup_proven": True,
+                                             "native": native, "hour_gates": receipt}, True))
+        seek = native["controls"][0]
+        seek["target_frame"] = 280800
+        with self.assertRaisesRegex(RuntimeError, "requires its opening seek"):
+            soak.validate_hour_result(native, observations, screen=True)
+        seek["target_frame"] = 235 * 48000
+        hops = [row for row in observations["chunk_phases"]["hops"] if row["generation"] == 6]
+        self.assertEqual(len(hops), 34)
+        for hop in hops[:3]:
+            hop["inference_reused"] = True
+        observations["inferred_service_hops"]["count"] -= 3
+        for name, phase in observations["chunk_phases"]["fields"].items():
+            if name != "overlap_ms":
+                phase["count"] -= 3
+        with self.assertRaisesRegex(RuntimeError, "lacks sustained fresh inference"):
             soak.validate_hour_result(native, observations, screen=True)
 
     def test_expanded_replay_requires_eleven_fresh_windows_in_every_complete_pass(self):
