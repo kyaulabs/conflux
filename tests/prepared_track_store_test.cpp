@@ -302,6 +302,70 @@ private:
 class PreparedTrackStoreTest : public QObject {
     Q_OBJECT
 private slots:
+    void retargetedSourceAliasRejectsPreparedAcceptance_data()
+    {
+        QTest::addColumn<QString>("mode");
+        for (const auto* mode : {"pcm-cold", "pcm-warm", "bank-cold", "bank-warm", "bank-lookup"})
+            QTest::newRow(mode) << QString::fromLatin1(mode);
+    }
+
+    void retargetedSourceAliasRejectsPreparedAcceptance()
+    {
+        QFETCH(QString, mode);
+        checked([&] {
+            QTemporaryDir directory;
+            QVERIFY(directory.isValid());
+            const auto root = directory.filePath("cache");
+            const auto original = directory.filePath("original.wav"), other = directory.filePath("other.wav");
+            const auto alias = directory.filePath("alias.wav"), nextAlias = directory.filePath("next.wav");
+            auto samples = stemSamples();
+            wave(original, samples, 44100);
+            samples[0] = .125F;
+            wave(other, samples, 44100);
+            QVERIFY(readBytes(original) != readBytes(other));
+            const auto sourceId = QString::fromLatin1(
+                QCryptographicHash::hash(readBytes(original), QCryptographicHash::Sha256).toHex());
+            QCOMPARE(symlink(QFile::encodeName(original).constData(), QFile::encodeName(alias).constData()), 0);
+            QCOMPARE(symlink(QFile::encodeName(other).constData(), QFile::encodeName(nextAlias).constData()), 0);
+            QVERIFY(QDir().mkpath(root));
+            PreparedTrackStore store(root);
+            const auto engine = stemEngine(directory.path());
+            QString existing;
+            if (mode == "pcm-warm") existing = store.prepare(alias).artifactKey;
+            if (mode == "bank-warm" || mode == "bank-lookup")
+                existing = store.prepareStemBank(alias, engine).artifactKey;
+            const auto manifest = QDir(root).filePath(existing + "/manifest.json");
+            const auto previous = existing.isEmpty() ? QByteArray{} : readBytes(manifest);
+
+            QLockFile lock(QDir(root).filePath(".lock"));
+            QVERIFY(lock.tryLock(0));
+            SourceReadWatch read(original);
+            auto pending = std::async(std::launch::async, [&] {
+                return rejects<std::runtime_error>([&] {
+                    if (mode.startsWith("pcm")) (void)store.prepare(alias);
+                    else if (mode == "bank-lookup") (void)store.findPreparedStemBank(alias, engine);
+                    else (void)store.prepareStemBank(alias, engine, {}, sourceId);
+                }, "source path changed");
+            });
+            const auto observedOpenSource = read.wait();
+            const auto swapped = observedOpenSource &&
+                rename(QFile::encodeName(nextAlias).constData(), QFile::encodeName(alias).constData()) == 0;
+            lock.unlock();
+            const auto rejected = pending.get();
+            QVERIFY(observedOpenSource);
+            QVERIFY(swapped);
+            QVERIFY2(rejected, "Preparation accepted content from the old target at the changed source path");
+            const auto entries = QDir(root).entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden);
+            QCOMPARE(entries, existing.isEmpty() ? QStringList{} : QStringList{existing});
+            if (!existing.isEmpty()) QCOMPARE(readBytes(manifest), previous);
+            // The new target still works via the ordinary symlink path.
+            const auto actual = store.prepare(alias);
+            QCOMPARE(actual.sourceSha256, QString::fromLatin1(
+                QCryptographicHash::hash(readBytes(other), QCryptographicHash::Sha256).toHex()));
+            QVERIFY(!actual.cacheHit);
+        });
+    }
+
     void legacyNormalPipelineRebuildsAndRetainsExistingOwner()
     {
         checked([&] {
@@ -355,6 +419,39 @@ private slots:
         });
     }
 
+    void staleWorkerBankMissSkipsDescriptionAndRetainsOriginalBank()
+    {
+        checked([&] {
+            QTemporaryDir directory;
+            QVERIFY(directory.isValid());
+            const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
+            wave(source, stemSamples(), 44100);
+            const auto engine = stemEngine(directory.path(), "thread-environment");
+            const auto marker = engine.exporterPath.left(engine.exporterPath.size() - 3);
+            const auto worker = readBytes(engine.workerPath);
+            PreparedTrackStore store(root);
+            const auto seeded = store.prepareStemBank(source, engine);
+            const auto manifestPath = bankPath(root, seeded, "manifest.json");
+            const auto manifest = readBytes(manifestPath);
+            QVERIFY(QFile::remove(marker + ".describe-env"));
+            writeBytes(engine.workerPath, worker + "new worker identity\n");
+
+            QVERIFY(!store.findPreparedStemBank(source, engine));
+            QVERIFY2(!QFileInfo::exists(marker + ".describe-env"),
+                     "A bank from a different pinned worker launched the exporter description");
+            QCOMPARE(readBytes(manifestPath), manifest);
+            QCOMPARE(readBytes(marker + ".calls"), QByteArray("x"));
+
+            writeBytes(engine.workerPath, worker);
+            const auto hit = store.findPreparedStemBank(source, engine);
+            QVERIFY(hit.has_value() && hit->cacheHit);
+            QCOMPARE(hit->artifactKey, seeded.artifactKey);
+            QVERIFY(bankSamplesMatch(*hit));
+            QVERIFY(QFileInfo::exists(marker + ".describe-env"));
+            QCOMPARE(readBytes(marker + ".calls"), QByteArray("x"));
+        });
+    }
+
     void stemLookupMissDoesNotPrepareOrCreateRoot_data()
     {
         QTest::addColumn<bool>("captured");
@@ -375,7 +472,7 @@ private slots:
             const auto key = captured ? QString(64, QChar(u'a')) : QString{};
             QVERIFY(!PreparedTrackStore(root).findPreparedStemBank(source, engine, {}, key).has_value());
             QVERIFY(!QFileInfo::exists(root));
-            if (captured) QVERIFY(!QFileInfo::exists(marker + ".prefix"));
+            QVERIFY(!QFileInfo::exists(marker + ".prefix"));
             QVERIFY(!QFileInfo::exists(marker + ".calls"));
             QVERIFY(!QFileInfo::exists(marker + ".started"));
 
@@ -396,7 +493,7 @@ private slots:
             QCOMPARE(QDir(root).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot), names);
             QCOMPARE(readBytes(entryPath(root, normal, "manifest.json")), manifest);
             QCOMPARE(readBytes(entryPath(root, normal, "audio.f32")), pcm);
-            if (captured) QVERIFY(!QFileInfo::exists(marker + ".prefix"));
+            QVERIFY(!QFileInfo::exists(marker + ".prefix"));
             QVERIFY(!QFileInfo::exists(marker + ".calls"));
             QVERIFY(!QFileInfo::exists(marker + ".started"));
         });
@@ -499,6 +596,7 @@ private slots:
             const auto marker = engine.exporterPath.left(engine.exporterPath.size() - 3);
             const auto calls = readBytes(marker + ".calls");
             QVERIFY(QFile::remove(marker + ".started"));
+            QVERIFY(QFile::remove(marker + ".prefix"));
             const auto names = QDir(root).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
             PreparedTrackStore::Limits exact;
             exact.maxEntries = 1;
@@ -533,14 +631,24 @@ private slots:
             }
             QCOMPARE(readBytes(marker + ".calls"), calls);
             QVERIFY(!QFileInfo::exists(marker + ".started"));
+            QVERIFY(!QFileInfo::exists(marker + ".prefix"));
             QCOMPARE(QDir(root).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot), names);
 
-            // A later, valid content change selects a different absent key;
-            // it neither adopts nor repairs the prior bank.
+            auto discovered = PreparedTrackStore(root, exact).findPreparedStemBank(alias, engine);
+            QVERIFY(discovered.has_value());
+            QVERIFY(discovered->cacheHit);
+            QCOMPARE(discovered->artifactKey, seeded.artifactKey);
+            QVERIFY(bankSamplesMatch(*discovered));
+            QVERIFY(QFile::remove(marker + ".prefix"));
+
+            // A later, valid content change selects an absent bank even with
+            // another source's bank present. There is no exporter to consult.
             auto changed = stemSamples();
             changed[0] = .125F;
             wave(alias, changed, 44100);
             QVERIFY(!PreparedTrackStore(root).findPreparedStemBank(alias, engine, {}, seeded.artifactKey).has_value());
+            QVERIFY(!PreparedTrackStore(root).findPreparedStemBank(alias, engine).has_value());
+            QVERIFY(!QFileInfo::exists(marker + ".prefix"));
             QCOMPARE(readBytes(marker + ".calls"), calls);
             QVERIFY(!QFileInfo::exists(marker + ".started"));
             QVERIFY(bankSamplesMatch(seeded));
@@ -552,7 +660,7 @@ private slots:
     {
         QTest::addColumn<QString>("fault");
         QTest::addColumn<bool>("captured");
-        for (const auto* fault : {"manifest", "digest", "incomplete", "symlink", "fifo",
+        for (const auto* fault : {"manifest", "description", "digest", "incomplete", "symlink", "fifo",
                                  "prepared", "manifest-budget", "cache-budget", "entry-budget", "orphan-stage"}) {
             QTest::newRow(fault) << QString::fromLatin1(fault) << false;
             QTest::newRow((QByteArray(fault) + "-captured").constData()) << QString::fromLatin1(fault) << true;
@@ -581,7 +689,18 @@ private slots:
             const auto bassPath = bankPath(root, seeded, "bass.f32");
             const auto stage = QDir(root).filePath(".stage-0123456789abcdef");
             if (fault == "manifest") writeBytes(manifestPath, "{}");
-            else if (fault == "digest") {
+            else if (fault == "description") {
+                auto manifest = QJsonDocument::fromJson(readBytes(manifestPath)).object();
+                auto pipeline = manifest["pipeline"].toObject();
+                auto exported = manifest["export"].toObject();
+                auto description = pipeline["describe"].toObject();
+                description["numpy_version"] = "altered description";
+                pipeline["describe"] = description;
+                exported["describe"] = description;
+                manifest["pipeline"] = pipeline;
+                manifest["export"] = exported;
+                writeBytes(manifestPath, QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+            } else if (fault == "digest") {
                 auto bytes = readBytes(bassPath);
                 bytes[0] = char(static_cast<unsigned char>(bytes[0]) ^ 1U);
                 writeBytes(bassPath, bytes);
@@ -631,7 +750,8 @@ private slots:
                     return rejects<std::runtime_error>(lookup, "unsafe cache entry");
                 if (fault == "orphan-stage") return rejects<std::runtime_error>(lookup, "staging");
                 return rejects<std::invalid_argument>(lookup,
-                    fault == "manifest" ? "identity" : fault == "digest" ? "digest" : "incomplete");
+                    (fault == "manifest" || fault == "description") ? "identity" :
+                    fault == "digest" ? "digest" : "incomplete");
             };
             if (fault == "fifo") QVERIFY(boundedChild(rejected));
             else QVERIFY(rejected());
@@ -754,13 +874,21 @@ private slots:
             const auto marker = engine.exporterPath.left(engine.exporterPath.size() - 3);
             PreparedTrackStore store(root);
             QVERIFY(!store.findPreparedStemBank(source, engine));
-            QCOMPARE(QJsonDocument::fromJson(readBytes(marker + ".describe-env")).object(), expectedDescription);
+            QVERIFY(!QFileInfo::exists(marker + ".describe-env"));
             QVERIFY(!QFileInfo::exists(marker + ".export-env"));
 
             auto prepared = store.prepareStemBank(source, engine);
             QVERIFY(bankSamplesMatch(prepared));
             QCOMPARE(QJsonDocument::fromJson(readBytes(marker + ".describe-env")).object(), expectedDescription);
             QCOMPARE(QJsonDocument::fromJson(readBytes(marker + ".export-env")).object(), expectedExport);
+            QVERIFY(QFile::remove(marker + ".describe-env"));
+            QVERIFY(QFile::remove(marker + ".export-env"));
+
+            auto found = store.findPreparedStemBank(source, engine);
+            QVERIFY(found.has_value());
+            QVERIFY(found->cacheHit);
+            QCOMPARE(QJsonDocument::fromJson(readBytes(marker + ".describe-env")).object(), expectedDescription);
+            QVERIFY(!QFileInfo::exists(marker + ".export-env"));
             const auto manifest = QJsonDocument::fromJson(readBytes(bankPath(root, prepared, "manifest.json"))).object();
             QCOMPARE(manifest.value("export").toObject().value("runtime").toObject().value("ready").toObject().value("threads"), QJsonValue(3));
             const auto parent = QProcessEnvironment::systemEnvironment();
@@ -808,6 +936,99 @@ private slots:
             QVERIFY(normal.artifactKey != first.artifactKey);
             QVERIFY(PreparedTrackStore(root).prepare(source).cacheHit);
             QCOMPARE(entries(root).size(), qsizetype(2));
+        });
+    }
+
+    void bundledRuntimeChangesCreateDistinctPreparedBanks()
+    {
+        checked([&] {
+            QTemporaryDir directory;
+            QVERIFY(directory.isValid());
+            const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
+            const auto revision = directory.filePath("runtime-revision");
+            wave(source, stemSamples(), 44100);
+            const auto engine = stemEngine(directory.path(), "bundled-cpu");
+            PreparedTrackStore store(root);
+            writeBytes(revision, QByteArray(40, 'a'));
+            auto first = store.prepareStemBank(source, engine);
+            QVERIFY(!first.cacheHit);
+            QVERIFY(store.prepareStemBank(source, engine).cacheHit);
+
+            writeBytes(revision, QByteArray(40, 'b'));
+            QVERIFY(!store.findPreparedStemBank(source, engine));
+            auto second = store.prepareStemBank(source, engine);
+            QVERIFY(!second.cacheHit);
+            QVERIFY(second.artifactKey != first.artifactKey);
+            QVERIFY(store.prepareStemBank(source, engine).cacheHit);
+            QVERIFY(store.findPreparedStemBank(source, engine, {}, first.artifactKey));
+
+            writeBytes(revision, QByteArray(40, 'c'));
+            writeBytes(directory.filePath("inconsistent-runtime"), "present");
+            QVERIFY(rejects<std::invalid_argument>([&] { store.prepareStemBank(source, engine); },
+                                                   "runtime ready contract"));
+            QCOMPARE(entries(root).size(), qsizetype(2));
+        });
+    }
+
+    void vocalActivityUsesVerifiedSourceIntervals()
+    {
+        checked([&] {
+            using conflux::library::VocalActivity;
+            QTemporaryDir directory;
+            QVERIFY(directory.isValid());
+            const auto root = directory.filePath("cache");
+            const auto engine = stemEngine(directory.path(), "vocal-activity");
+            constexpr std::array levels{.0005F, .0005F, .23F, .0005F, .0135F, .0135F,
+                .0135F, .2F, .2F, .2F, .0001F, .0001F};
+            constexpr std::array expected{VocalActivity::Inactive, VocalActivity::Inactive,
+                VocalActivity::Inactive, VocalActivity::Unknown, VocalActivity::Unknown,
+                VocalActivity::Unknown, VocalActivity::Unknown, VocalActivity::Active,
+                VocalActivity::Active, VocalActivity::Active, VocalActivity::Inactive,
+                VocalActivity::Inactive};
+            constexpr int inputWindowFrames = 8820; // A fifth of a second at 44.1 kHz.
+            for (const auto gainDb : {-12, 0, 12}) {
+                const auto gain = float(std::pow(10., gainDb / 20.));
+                const auto source = directory.filePath(QString("vocal-activity-%1.wav").arg(gainDb));
+                std::vector<float> stereo;
+                const auto appendInterval = [&](float vocals, float backing, int frames) {
+                    // Taper edges so resampling abrupt steps does not add a short
+                    // transient to the neighboring near-silent fixture interval.
+                    for (int frame = 0; frame < frames; ++frame) {
+                        const auto envelope = std::min({frame, frames - frame - 1, 256}) / 256.F;
+                        stereo.push_back(vocals * gain * envelope);
+                        stereo.push_back(backing * gain * envelope);
+                    }
+                };
+                // The exporter fixture assigns left to vocals and divides right's
+                // power among all three instrumental stems.
+                for (std::size_t i = 0; i < levels.size(); ++i)
+                    appendInterval(levels[i], i < 10 ? .125F : 0.F, inputWindowFrames);
+                appendInterval(.25F, .25F, 1000); // Incomplete final interval.
+                wave(source, stereo, 44100);
+                const auto bank = PreparedTrackStore(root).prepareStemBank(source, engine);
+                QVERIFY(!bank.cacheHit);
+                const auto cached = PreparedTrackStore(root).findPreparedStemBank(source, engine, {}, bank.artifactKey);
+                QVERIFY(cached.has_value() && cached->cacheHit);
+                for (const auto* candidate : {&bank, &*cached}) {
+                    QVERIFY(candidate->stems[3].frames() > 9600 * expected.size());
+                    for (std::size_t i = 0; i < expected.size(); ++i) {
+                        const auto atStart = candidate->vocalActivity.at(i * 9600);
+                        if (atStart != expected[i])
+                            qWarning("Vocal activity fixture gain=%d dB window=%zu cached=%d", gainDb, i, candidate->cacheHit);
+                        QCOMPARE(atStart, expected[i]);
+                        QCOMPARE(candidate->vocalActivity.at((i + 1) * 9600 - 1), expected[i]);
+                    }
+                    QCOMPARE(candidate->vocalActivity.at(9600 * expected.size()), VocalActivity::Unknown);
+                    QCOMPARE(candidate->vocalActivity.at(candidate->stems[3].frames()), VocalActivity::Unknown);
+                }
+                const auto leaf = bankPath(root, bank, "bass.f32");
+                auto contents = readBytes(leaf);
+                contents[0] = char(contents[0] ^ 1);
+                writeBytes(leaf, contents);
+                QVERIFY(rejects<std::invalid_argument>([&] {
+                    (void)PreparedTrackStore(root).findPreparedStemBank(source, engine, {}, bank.artifactKey);
+                }, "digest"));
+            }
         });
     }
 

@@ -18,8 +18,9 @@ Rectangle {
         GradientStop { position: 0.85; color: Brand.ConfluxTheme.dark ? "#1D2025" : "#CDCFCD" }
         GradientStop { position: 1; color: Brand.ConfluxTheme.dark ? "#30343B" : "#E5E5E1" }
     }
-    readonly property color etched: Brand.ConfluxTheme.dark ? "#949AA3" : "#555B63"
+    readonly property color etched: Brand.ConfluxTheme.dark ? Brand.ConfluxTheme.muted : "#4D535B"
     readonly property real smallKnob: height < 760 ? 27 : 34
+    readonly property var routing: controller.audioRouting
     function refreshLevelKnobs() {
         masterLevelKnob.refreshAcknowledgement(Number(controller.masterGain))
         cueLevelKnob.refreshAcknowledgement(Number(controller.cueGain))
@@ -93,7 +94,7 @@ Rectangle {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     Layout.minimumWidth: 40
-                    color: Brand.ConfluxTheme.dark ? "#1A1D22" : "#DEDFDB"
+                    color: Brand.ConfluxTheme.dark ? Brand.ConfluxTheme.surface : Brand.ConfluxTheme.raised
                     border.color: Brand.ConfluxTheme.dark ? "#3A3F47" : "#A7ACA9"
                     radius: 3
 
@@ -104,18 +105,23 @@ Rectangle {
 
                         Column {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 34
+                            Layout.preferredHeight: Math.max(34, implicitHeight)
                             Text {
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                text: "CH " + strip.modelData.channel + " / " + strip.modelData.name
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                                text: strip.modelData.channel + " / " + strip.modelData.name
+                                Accessible.name: "Channel " + strip.modelData.channel + ", deck " + strip.modelData.name
+                                elide: Text.ElideRight
                                 font.family: Brand.ConfluxTheme.displayFont
                                 font.pixelSize: Brand.ConfluxTheme.textPixels(14)
                                 font.weight: Font.DemiBold
                                 color: strip.deckColor
                             }
                             Text {
-                                anchors.horizontalCenter: parent.horizontalCenter
-                                text: strip.audioDeck < 0 ? "RESERVED" : "DECK " + strip.modelData.name
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                                text: strip.audioDeck < 0 ? "Unused" : "DECK " + strip.modelData.name
+                                elide: Text.ElideRight
                                 font.family: Brand.ConfluxTheme.displayFont
                                 font.pixelSize: Brand.ConfluxTheme.textPixels(9)
                                 color: root.etched
@@ -155,6 +161,7 @@ Rectangle {
                                     if (activeControl)
                                         root.controller.setEqGainDb(strip.audioDeck, eqBand, newValue <= .5 ? (newValue - .5) * 52 : (newValue - .5) * 12)
                                 }
+                                keyboardStep: delta => root.controller.stepEqGain(strip.audioDeck, eqBand, delta)
                                 Connections {
                                     target: strip.audioDeck >= 0 && eqKnob.eqBand >= 0 ? root.controller : null
                                     function onStateChanged() { eqKnob.refreshAcknowledgement(eqKnob.normalizedDb(eqKnob.acceptedDb)) }
@@ -162,19 +169,71 @@ Rectangle {
                             }
                         }
 
-                        Button {
+                        CheckBox {
                             id: headphoneCue
                             objectName: strip.audioDeck >= 0 ? "deck" + strip.audioDeck + "CueSelect" : "reserved" + strip.modelData.name + "CueSelect"
                             Layout.fillWidth: true
                             Layout.preferredHeight: 25
                             text: "CUE"
-                            checkable: true
+                            indicator: null
                             checked: strip.audioDeck >= 0 && Boolean(strip.deck.cueSelected)
+                            // Only a controller snapshot changes the checked state.
+                            nextCheckState: function() { return checkState }
                             enabled: strip.available
                             focusPolicy: Qt.StrongFocus
-                            onClicked: root.controller.setCueSelected(strip.audioDeck, !Boolean(strip.deck.cueSelected))
+                            function requestSelection() {
+                                if (enabled)
+                                    root.controller.toggleCueSelected(strip.audioDeck)
+                            }
+                            property int heldCueKey: 0
+                            property bool nativePressOwned: false
+                            onPressed: nativePressOwned = heldCueKey === 0
+                            onCanceled: nativePressOwned = false
+                            onClicked: {
+                                // A native press that overlapped a key stays unowned through release.
+                                const ownsGesture = nativePressOwned
+                                nativePressOwned = false
+                                if (ownsGesture)
+                                    requestSelection()
+                            }
+                            function isCueActivationKey(key) {
+                                return key === Qt.Key_Return || key === Qt.Key_Enter || key === Qt.Key_Space
+                            }
+                            // A key activates cue only when that same key is released.
+                            Keys.priority: Keys.BeforeItem
+                            Keys.onPressed: event => {
+                                if (!isCueActivationKey(event.key))
+                                    return
+                                event.accepted = true
+                                if (!event.isAutoRepeat && !pressed && heldCueKey === 0)
+                                    heldCueKey = event.key
+                            }
+                            Keys.onReleased: event => {
+                                if (!isCueActivationKey(event.key))
+                                    return
+                                event.accepted = true
+                                if (!event.isAutoRepeat && heldCueKey === event.key) {
+                                    heldCueKey = 0
+                                    requestSelection()
+                                }
+                            }
+                            onActiveFocusChanged: { if (!activeFocus) heldCueKey = 0 }
+                            onEnabledChanged: {
+                                if (!enabled) {
+                                    heldCueKey = 0
+                                    nativePressOwned = false
+                                }
+                            }
+                            Accessible.checkable: true
                             Accessible.name: "Deck " + strip.modelData.name + " headphone cue"
-                            Accessible.description: "Select the pre-fader deck for the separate headphone output."
+                            Accessible.description: strip.audioDeck < 0 ? qsTr("Additional decks are not implemented.")
+                                : qsTr("Select this deck for pre-fader headphones.") + " " + root.routing.cueDescription
+                            // Route the built-in actions through the acknowledged selection.
+                            function accessiblePressAction() {
+                                if (!pressed && heldCueKey === 0)
+                                    requestSelection()
+                            }
+                            function accessibleToggleAction() { accessiblePressAction() }
                             contentItem: Text {
                                 text: headphoneCue.text
                                 horizontalAlignment: Text.AlignHCenter
@@ -191,9 +250,7 @@ Rectangle {
                                 border.color: headphoneCue.activeFocus ? Brand.ConfluxTheme.primary : Brand.ConfluxTheme.controlBorder
                             }
                             ToolTip.visible: hovered || activeFocus
-                            ToolTip.text: strip.audioDeck < 0 ? "Additional decks are not implemented."
-                                         : root.controller.audioRouting.cueReady ? "Pre-fader headphone cue for Deck " + strip.modelData.name
-                                         : "Select separate headphone outputs in AUDIO / REC. Cue stays silent until routed."
+                            ToolTip.text: headphoneCue.Accessible.description
                         }
 
                         Text {
@@ -232,6 +289,22 @@ Rectangle {
                                 Accessible.name: "Deck " + strip.modelData.name + " gain"
                                 Accessible.description: strip.audioDeck < 0 ? "Additional decks are not implemented."
                                                            : "Linear channel level, zero to one hundred percent."
+                                function accessibleIncreaseAction() { requestStep(stepSize) }
+                                function accessibleDecreaseAction() { requestStep(-stepSize) }
+                                function requestStep(delta) {
+                                    if (enabled)
+                                        root.controller.setDeckGain(strip.audioDeck, delta, true)
+                                }
+                                Keys.onPressed: event => {
+                                    if (event.key !== Qt.Key_Up && event.key !== Qt.Key_Down)
+                                        return
+                                    requestStep(event.key === Qt.Key_Up ? stepSize : -stepSize)
+                                    event.accepted = true
+                                }
+                                Keys.onReleased: event => {
+                                    if (event.key === Qt.Key_Up || event.key === Qt.Key_Down)
+                                        event.accepted = true
+                                }
                                 property bool initialized: false
                                 property bool restoringAcknowledgement: false
                                 property real acknowledgedValue: 0
@@ -378,12 +451,14 @@ Rectangle {
                     Layout.fillWidth: true
                     knobDiameter: 46
                     caption: "MASTER LEVEL"
+                    captionColor: root.etched
                     dialObjectName: "masterGain"
                     activeControl: root.controller.outputReady
                     acknowledgedValue: root.controller.masterGain
                     indicatorColor: Brand.ConfluxTheme.primary
                     helpText: "Linear master level, zero to one hundred percent."
                     onMoved: function(newValue) { root.controller.setMasterGain(newValue) }
+                    keyboardStep: delta => root.controller.setMasterGain(delta, true)
                 }
                 Text {
                     Layout.fillWidth: true
@@ -415,12 +490,14 @@ Rectangle {
                     Layout.fillWidth: true
                     knobDiameter: 34
                     caption: "CUE LEVEL"
+                    captionColor: root.etched
                     dialObjectName: "cueGain"
                     activeControl: root.controller.outputReady
                     acknowledgedValue: root.controller.cueGain
                     indicatorColor: Brand.ConfluxTheme.primary
                     helpText: "Separate headphone level " + Math.round(root.controller.cueGain * 100) + "%. No cue audio is sent to the master output."
                     onMoved: function(newValue) { root.controller.setCueGain(newValue) }
+                    keyboardStep: delta => root.controller.setCueGain(delta, true)
                 }
                 StereoMeter {
                     objectName: "cueMeter"
@@ -428,17 +505,22 @@ Rectangle {
                     Layout.preferredWidth: 36
                     Layout.preferredHeight: 70
                     meter: root.controller.meters.cue
-                    active: root.controller.audioRouting.cueReady
+                    active: root.routing.cueReady
                     caption: "Post-gain headphone cue peak and RMS"
                 }
                 Text {
                     Layout.fillWidth: true
-                    text: root.controller.audioRouting.cueReady ? "CUE ROUTED" : "CUE UNROUTED"
+                    objectName: "cueRouteFeedback"
+                    text: root.routing.cueLabel
+                    Accessible.name: text
+                    Accessible.description: root.routing.cueDescription
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.WordWrap
                     font.family: Brand.ConfluxTheme.displayFont
                     font.pixelSize: Brand.ConfluxTheme.textPixels(11)
-                    color: root.controller.audioRouting.cueReady ? Brand.ConfluxTheme.success : root.etched
+                    color: !root.routing.cueReady ? root.etched
+                         : Brand.ConfluxTheme.dark ? Brand.ConfluxTheme.success
+                         : Qt.darker(Brand.ConfluxTheme.success, 1.4)
                 }
                 Item { Layout.fillHeight: true }
                 Text {
@@ -471,6 +553,23 @@ Rectangle {
             focusPolicy: Qt.StrongFocus
             Accessible.name: "Crossfader A to B"
             Accessible.description: "Left plays Deck A only; right plays Deck B only. Center keeps both channel levels unchanged. Headphone cue is independent."
+            function accessibleIncreaseAction() { requestStep(stepSize) }
+            function accessibleDecreaseAction() { requestStep(-stepSize) }
+            function requestStep(delta) {
+                if (enabled)
+                    root.controller.stepCrossfader(delta)
+            }
+            Keys.onPressed: event => {
+                if (event.key !== Qt.Key_Left && event.key !== Qt.Key_Right)
+                    return
+                const increase = (event.key === Qt.Key_Right) !== mirrored
+                requestStep(increase ? stepSize : -stepSize)
+                event.accepted = true
+            }
+            Keys.onReleased: event => {
+                if (event.key === Qt.Key_Left || event.key === Qt.Key_Right)
+                    event.accepted = true
+            }
             property bool initialized: false
             property bool restoringAcknowledgement: false
             property real acknowledgedValue: 0.5
@@ -573,8 +672,9 @@ Rectangle {
 
         Text {
             Layout.fillWidth: true
-            Layout.preferredHeight: 24
+            Layout.preferredHeight: Math.max(24, implicitHeight)
             text: "A / B LEVEL · EQ · HEADPHONE CUE · METERS\nTRIM · FILTER · FX INACTIVE"
+            wrapMode: Text.WordWrap
             horizontalAlignment: Text.AlignHCenter
             color: root.etched
             font.family: Brand.ConfluxTheme.displayFont

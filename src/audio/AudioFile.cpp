@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -83,6 +84,52 @@ void checkStop(std::stop_token stop)
         throw std::runtime_error("Audio preparation cancelled");
 }
 
+// Some MP3s contain a small zero-filled gap outside the declared ID3 tag.
+// libsndfile's filename fallback accepts these, but sf_open_fd has no suffix.
+// Keep the pinned source FD and let the same decoder validate the MPEG stream;
+// never scan through nonzero junk or skip a damaged frame within the stream.
+std::optional<off_t> paddedId3MpegOffset(int descriptor, off_t size, std::stop_token stop)
+{
+    constexpr std::size_t maximumPadding = 4096;
+    if (size < 10) return std::nullopt;
+    std::array<unsigned char, 10> tag{};
+    checkStop(stop);
+    if (pread(descriptor, tag.data(), tag.size(), 0) != static_cast<ssize_t>(tag.size()) ||
+        tag[0] != 'I' || tag[1] != 'D' || tag[2] != '3' || tag[3] < 2 || tag[3] > 4 ||
+        tag[4] == 255 || (tag[5] & (tag[3] == 2 ? 0x3f : tag[3] == 3 ? 0x1f : 0x0f)) ||
+        std::ranges::any_of(std::span(tag).subspan(6), [](auto value) { return value & 0x80; }))
+        return std::nullopt;
+    std::uint64_t extent = 0;
+    for (std::size_t index = 6; index < tag.size(); ++index)
+        extent = (extent << 7) | tag[index];
+    extent += tag.size();
+    if (tag[3] == 4 && (tag[5] & 0x10)) {
+        std::array<unsigned char, 10> footer{};
+        if (extent + footer.size() > static_cast<std::uint64_t>(size) ||
+            pread(descriptor, footer.data(), footer.size(), static_cast<off_t>(extent)) !=
+                static_cast<ssize_t>(footer.size()) || footer[0] != '3' || footer[1] != 'D' ||
+            footer[2] != 'I' || !std::equal(tag.begin() + 3, tag.end(), footer.begin() + 3))
+            return std::nullopt;
+        extent += footer.size();
+    }
+    if (extent + 4 > static_cast<std::uint64_t>(size))
+        return std::nullopt;
+    std::array<unsigned char, maximumPadding + 4> bytes{};
+    const auto wanted = std::min<std::uint64_t>(bytes.size(), static_cast<std::uint64_t>(size) - extent);
+    checkStop(stop);
+    const auto count = pread(descriptor, bytes.data(), wanted, static_cast<off_t>(extent));
+    if (count < 4)
+        return std::nullopt;
+    const auto end = bytes.begin() + count;
+    const auto first = std::find_if(bytes.begin(), end, [](auto value) { return value != 0; });
+    const auto padding = static_cast<std::size_t>(first - bytes.begin());
+    if (!padding || padding > maximumPadding || end - first < 4 || first[0] != 0xff ||
+        (first[1] & 0xe0) != 0xe0 || (first[1] & 0x18) == 0x08 || !(first[1] & 0x06) ||
+        (first[2] & 0xf0) == 0xf0 || (first[2] & 0x0c) == 0x0c)
+        return std::nullopt;
+    return static_cast<off_t>(extent + padding);
+}
+
 // Both in-memory probe input and disk-backed deck input use this conversion.
 // Every codec/converter/sink call runs on the preparing owner, never in render.
 template<class Sink>
@@ -108,6 +155,15 @@ std::uint64_t convertFile(int sourceDescriptor, std::size_t maximumBytes,
     // conversion has exclusive worker ownership and explicitly rewinds above.
     std::unique_ptr<SNDFILE, decltype(&sf_close)> file(
         sf_open_fd(decoderDescriptor.get(), SFM_READ, &info, SF_FALSE), sf_close);
+    if (!file && !rawMetadata && sf_error(nullptr) == SF_ERR_UNRECOGNISED_FORMAT) {
+        if (const auto offset = paddedId3MpegOffset(decoderDescriptor.get(), status.st_size, stop)) {
+            checkStop(stop);
+            if (lseek(decoderDescriptor.get(), *offset, SEEK_SET) != *offset)
+                throw std::runtime_error("Cannot position the tagged MPEG source descriptor");
+            info = {};
+            file.reset(sf_open_fd(decoderDescriptor.get(), SFM_READ, &info, SF_FALSE));
+        }
+    }
     if (!file)
         throw std::runtime_error(std::string("Cannot open audio file: ") + sf_strerror(nullptr));
     if (rawMetadata && (info.frames != rawMetadata->frames || info.samplerate != rawMetadata->samplerate ||
@@ -194,7 +250,8 @@ int anonymousPcm(std::size_t maximumBytes, std::stop_token stop,
     return result.release();
 }
 
-void writePcm(int fd, std::span<const float> block, std::stop_token stop, bool littleEndian = false)
+void writePcm(int fd, std::span<const float> block, std::stop_token stop, bool littleEndian = false,
+              const std::function<void(std::span<const char>)>& observe = {})
 {
     static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
     [[maybe_unused]] std::array<char, 4096 * RenderCore::channels * sizeof(float)> encoded;
@@ -214,6 +271,7 @@ void writePcm(int fd, std::span<const float> block, std::stop_token stop, bool l
         (void)littleEndian;
     }
     auto remaining = block.size_bytes();
+    if (observe) observe({bytes, remaining});
     while (remaining) {
         checkStop(stop);
         const auto count = write(fd, bytes, remaining);
@@ -299,6 +357,84 @@ PreparedAudio& PreparedAudio::operator=(PreparedAudio&& other) noexcept
     return *this;
 }
 
+namespace {
+// ITU-R BS.1770-5 Annex 1, Tables 1 and 2, at 48 kHz. Each of the
+// prepared stereo channels has unit weight and its own filter state.
+struct LoudnessFilter {
+    double delay1 = 0, delay2 = 0;
+
+    double filter(double input, const std::array<double, 3>& b, const std::array<double, 2>& a) noexcept
+    {
+        const auto output = b[0] * input + delay1;
+        delay1 = b[1] * input - a[0] * output + delay2;
+        delay2 = b[2] * input - a[1] * output;
+        return output;
+    }
+};
+
+class StereoLoudness {
+public:
+    explicit StereoLoudness(std::uint64_t frames)
+    {
+        static_assert(RenderCore::sampleRate == 48'000 && RenderCore::channels == 2);
+        if (frames >= SignalLevels::loudnessBlockFrames)
+            gatedPowers_.reserve(1 + (frames - SignalLevels::loudnessBlockFrames) / hopFrames);
+    }
+
+    void add(double sample, std::size_t channel)
+    {
+        const auto weighted = highPass_[channel].filter(
+            shelf_[channel].filter(sample, {1.53512485958697, -2.69169618940638, 1.19839281085285},
+                                   {-1.69065929318241, 0.73248077421585}),
+            {1., -2., 1.}, {-1.99004745483398, 0.99007225036621});
+        hopSquares_[hops_ % hopSquares_.size()] += weighted * weighted;
+        if (channel != 1 || ++framesInHop_ != hopFrames) return;
+        framesInHop_ = 0;
+        if (++hops_ >= hopSquares_.size()) {
+            const double power = (hopSquares_[0] + hopSquares_[1] + hopSquares_[2] + hopSquares_[3]) /
+                SignalLevels::loudnessBlockFrames;
+            if (power > absoluteGatePower_) gatedPowers_.push_back(power);
+        }
+        hopSquares_[hops_ % hopSquares_.size()] = 0;
+        // Negligible filter residue at a hop boundary cannot reach the
+        // absolute gate. Clear it to avoid denormal arithmetic in long rests.
+        for (auto* filters : {&shelf_, &highPass_}) {
+            for (auto& state : *filters) {
+                constexpr auto floor = std::numeric_limits<float>::min();
+                if (std::abs(state.delay1) < floor && std::abs(state.delay2) < floor) state = {};
+            }
+        }
+    }
+
+    std::optional<double> integratedLufs() const noexcept
+    {
+        if (gatedPowers_.empty()) return {};
+        double sum = 0;
+        for (const auto power : gatedPowers_) sum += power;
+        // Ten LU below the absolutely gated mean is one tenth of its power.
+        const auto threshold = std::max(absoluteGatePower_, sum / gatedPowers_.size() * .1);
+        double sumAbove = 0;
+        std::size_t count = 0;
+        for (const auto power : gatedPowers_) {
+            if (power <= threshold) continue;
+            sumAbove += power;
+            ++count;
+        }
+        if (!count) return {};
+        return offsetLufs + 10 * std::log10(sumAbove / count);
+    }
+
+private:
+    static constexpr std::uint64_t hopFrames = SignalLevels::loudnessBlockFrames / 4;
+    static constexpr double offsetLufs = -.691;
+    const double absoluteGatePower_ = std::pow(10., (SignalLevels::loudnessFloorLufs - offsetLufs) / 10.);
+    std::array<LoudnessFilter, 2> shelf_{}, highPass_{};
+    std::array<double, 4> hopSquares_{};
+    std::vector<double> gatedPowers_;
+    std::uint64_t framesInHop_ = 0, hops_ = 0;
+};
+} // namespace
+
 SignalLevels measurePreparedLevels(const PreparedAudio& audio, std::stop_token stop)
 {
     checkStop(stop);
@@ -316,6 +452,7 @@ SignalLevels measurePreparedLevels(const PreparedAudio& audio, std::stop_token s
 
     std::array<float, 4096 * RenderCore::channels> block{};
     double sumSquares = 0, correction = 0, peak = 0;
+    StereoLoudness loudness(frames);
     for (std::uint64_t position = 0; position < frames;) {
         checkStop(stop);
         const auto count = std::min<std::uint64_t>(4096, frames - position);
@@ -338,6 +475,7 @@ SignalLevels measurePreparedLevels(const PreparedAudio& audio, std::stop_token s
             peak = std::max(peak, std::abs(value));
             // Compensated double accumulation preserves small contributions
             // without squaring finite float headroom in float precision.
+            loudness.add(value, sample % RenderCore::channels);
             const double term = value * value - correction;
             const double next = sumSquares + term;
             correction = (next - sumSquares) - term;
@@ -352,7 +490,8 @@ SignalLevels measurePreparedLevels(const PreparedAudio& audio, std::stop_token s
         before.st_ctim.tv_nsec != after.st_ctim.tv_nsec)
         throw std::runtime_error("Prepared PCM changed while measuring levels");
     // A final rounding bit must not produce RMS greater than the sample peak.
-    const SignalLevels result{std::min(peak, std::sqrt(sumSquares / (double(frames) * RenderCore::channels))), peak};
+    const SignalLevels result{std::min(peak, std::sqrt(sumSquares / (double(frames) * RenderCore::channels))),
+                              peak, loudness.integratedLufs()};
     checkStop(stop);
     return result;
 }
@@ -394,10 +533,26 @@ PreparedStemInput prepareStemInput(int sourceDescriptor, std::size_t maximumByte
                                    const std::filesystem::path& spoolDirectory)
 {
     PreparedStemInput result(anonymousPcm(maximumBytes, stop, spoolDirectory));
-    result.frames_ = convertFile(sourceDescriptor, maximumBytes, stop, [&](std::span<const float> block) {
-        writePcm(result.descriptor_, block, stop, true);
-    }, PreparedStemInput::sampleRate);
+    result.frames_ = writeStemInput(sourceDescriptor, result.descriptor_, maximumBytes, stop);
     return result;
+}
+
+std::uint64_t writeStemInput(int sourceDescriptor, int outputDescriptor,
+    std::size_t maximumBytes, std::stop_token stop,
+    const std::function<void(std::span<const char>)>& observe)
+{
+    checkStop(stop);
+    if (maximumBytes > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()))
+        throw std::invalid_argument("Prepared PCM budget exceeds the addressable file size");
+    struct stat status{};
+    const auto flags = fcntl(outputDescriptor, F_GETFL);
+    if (flags < 0 || (flags & O_ACCMODE) == O_RDONLY || (flags & O_APPEND) ||
+        fstat(outputDescriptor, &status) != 0 || !S_ISREG(status.st_mode) ||
+        status.st_size != 0 || lseek(outputDescriptor, 0, SEEK_CUR) != 0)
+        throw std::invalid_argument("Stem output must be an empty writable regular file at offset zero");
+    return convertFile(sourceDescriptor, maximumBytes, stop, [&](std::span<const float> block) {
+        writePcm(outputDescriptor, block, stop, true, observe);
+    }, PreparedStemInput::sampleRate);
 }
 
 PreparedAudio prepareStemOutput(int rawDescriptor, std::uint64_t frames, std::size_t maximumBytes,

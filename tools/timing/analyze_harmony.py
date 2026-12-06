@@ -20,7 +20,7 @@ import sys
 RATE, CHANNELS, MAX_FRAMES = 48000, 2, 33554432
 WINDOW, FFT, HOP = 192000, 32768, 16384
 MAX_OUTPUT = 128*1024
-RECIPE = "local-chroma-krumhansl-v1"
+RECIPE = "local-chroma-krumhansl-v4"
 # C-relative semitone order. These are raw profile weights, not probabilities.
 MAJOR = (6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88)
 MINOR = (6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17)
@@ -41,6 +41,153 @@ def read_exact(stream,count):
     return raw
 
 
+def periodic_pitch(power, frequencies, *, anchor_pitch=None):
+    """Recognize one harmonic series without treating its overtones as notes."""
+    import numpy as np
+
+    peaks = np.flatnonzero((power[1:-1] > power[:-2]) & (power[1:-1] >= power[2:])) + 1
+    if len(peaks) < 3:
+        return None
+    strengths = power[peaks]
+    total = strengths.sum()
+    significant = strengths >= .03 * total
+    if significant.sum() < 3:
+        return None
+    left, middle, right = np.log(np.maximum(
+        power[np.column_stack((peaks-1, peaks, peaks+1))], 1e-300)).T
+    curvature = left - 2 * middle + right
+    offset = np.divide(.5 * (left - right), curvature,
+                       out=np.zeros_like(curvature), where=curvature < 0)
+    centers = frequencies[peaks] + (frequencies[1] - frequencies[0]) * offset
+    lowest = centers[np.flatnonzero(significant)[0]]
+    tolerance = np.maximum(.6, centers * .0035)
+    # A bass fundamental may sit below the chroma band, leaving its
+    # second or third partial as the lowest significant peak in the band.
+    for order in (1, 2, 3):
+        fundamental = lowest / order
+        if fundamental < 25 or (order == 3 and fundamental >= 55):
+            continue
+        harmonic = np.rint(centers / fundamental)
+        explained = (harmonic >= 1) & (np.abs(centers - harmonic * fundamental) <= tolerance)
+        if (explained & significant).sum() < 3:
+            continue
+        tonic = round(69 + 12 * math.log2(fundamental / 440)) % 12
+        covered = strengths[explained].sum()
+        if covered >= .97 * total:
+            return tonic
+        # An already established pitch can tolerate diffuse energy, provided
+        # it still explains every significant peak and most peak power.
+        if tonic == anchor_pitch and covered >= .5 * total and explained[significant].all():
+            return tonic
+    return None
+
+
+def single_pitch_evidence(blocks, frequencies):
+    pitches = {tonic for _, tonic, _ in blocks}
+    if len(pitches) == 1:
+        return None not in pitches
+    if len(pitches) != 2 or None not in pitches:
+        return False
+
+    unresolved = [(start, spectrum) for start, tonic, spectrum in blocks if tonic is None]
+    first, last = unresolved[0][0], unresolved[-1][0]
+    # A short transient can disturb several overlapping FFT windows. Require
+    # a shared source range and a clean, non-overlapping anchor on each side.
+    if last - first >= FFT or first - blocks[0][0] < FFT or blocks[-1][0] - last < FFT:
+        return False
+    anchor = blocks[0][1]
+    return all(periodic_pitch(spectrum, frequencies, anchor_pitch=anchor) == anchor
+               for _, spectrum in unresolved)
+
+
+def harmonic_peaks(samples):
+    """Resolve the prepared interval's spectral peaks."""
+    import numpy as np
+
+    length = len(samples)
+    # Use the complete available interval, including a final partial window.
+    # Close voices may resolve across it when they overlap in the shorter
+    # chroma transforms. Include bass fundamentals below the 55 Hz floor.
+    signal = samples.astype(np.float64)
+    signal -= signal.mean(axis=0)
+    bins = np.fft.rfftfreq(length, 1 / RATE)
+    band = (bins >= 25) & (bins <= 3520)
+    power = (np.abs(np.fft.rfft(signal * np.hanning(length)[:, None], axis=0)) ** 2).sum(axis=1)[band]
+    peaks = np.flatnonzero((power[1:-1] > power[:-2]) & (power[1:-1] >= power[2:])) + 1
+    if not len(peaks):
+        return np.empty(0), np.empty(0)
+    weight = power[peaks]
+    left, middle, right = np.log(np.maximum(power[peaks[:, None] + [-1, 0, 1]], 1e-300)).T
+    curvature = left - 2 * middle + right
+    offset = np.divide(.5 * (left - right), curvature,
+                       out=np.zeros_like(curvature), where=curvature < 0)
+    center = bins[band][peaks] + RATE / length * offset
+    return center, weight
+
+
+def detuned_unison(center, weight):
+    """Distinguish a split oscillator peak from separate notes."""
+    import numpy as np
+
+    prominent = weight >= .0025 * weight.sum()
+    if not prominent.any():
+        return False
+    first = center[prominent][0]
+    order = np.maximum(1, np.rint(center / first)).astype(int)
+    midi = np.rint(69 + 12 * np.log2(first / 440))
+    nominal = 440 * np.exp2((midi - 69) / 12)
+    # Require two distinct tunings within a single note. Each must recur
+    # across at least three of the first five observed harmonic orders.
+    recurring = []
+    for pitch in sorted((center / order)[prominent & (order <= 4)]):
+        if abs(1200 * np.log2(pitch / nominal)) > 36:
+            continue
+        expected = order * pitch
+        coincident = np.abs(center - expected) <= np.maximum(.23, expected * .00115)
+        if len(set(order[prominent & coincident & (order <= 5)])) < 3:
+            continue
+        if all(abs(1200 * np.log2(pitch / other)) >= 4 for other in recurring):
+            recurring.append(pitch)
+    if len(recurring) < 2:
+        return False
+    expected = order[:, None] * np.array(recurring)
+    supported = (np.abs(center[:, None] - expected) <= np.maximum(.32, expected * .00175)).any(axis=1)
+    return bool(weight[supported].sum() >= .98 * weight.sum())
+
+
+def harmonic_dyad(center, weight):
+    """Recognize two sustained notes when their overtones explain the spectrum."""
+    import numpy as np
+
+    total = weight.sum()
+    prominent = weight >= .0075 * total
+    if prominent.sum() < 3:
+        return None
+    first = center[prominent][0]
+    intervals = (12 * np.log2(center / first)) % 12
+
+    def series(frequency):
+        expected = np.maximum(1, np.rint(center / frequency)) * frequency
+        return np.abs(center - expected) <= np.maximum(.35, expected * .00175)
+
+    root = series(first)
+    possible_dyad = None
+    for index in np.flatnonzero(prominent & ~root):
+        pitch = intervals[index]
+        if min(pitch, 12 - pitch) <= .26:
+            continue
+        other = series(center[index])
+        covered = root | other
+        if not covered[prominent].all() or weight[covered].sum() < .98 * total:
+            continue
+        if abs(pitch - 7) <= .26 or abs(pitch - 5) <= .26:
+            return "root-and-fifth-evidence"
+        if (np.count_nonzero(root & ~other & prominent) >= 2
+                and np.count_nonzero(other & ~root & prominent) >= 2):
+            possible_dyad = "two-pitch-evidence"
+    return possible_dyad
+
+
 def window_result(raw,first,end):
     import numpy as np
     samples=np.frombuffer(raw,dtype='<f4').reshape(-1,CHANNELS)
@@ -53,18 +200,33 @@ def window_result(raw,first,end):
     hann=np.hanning(FFT)
     frequencies=np.fft.rfftfreq(FFT,1/RATE)
     selected=(frequencies>=55)&(frequencies<=3520)
-    pitch=np.rint(69+12*np.log2(frequencies[selected]/440)).astype(np.int64)%12
+    band_frequencies=frequencies[selected]
+    pitch=np.rint(69+12*np.log2(band_frequencies/440)).astype(np.int64)%12
     starts=list(range(0,len(samples)-FFT+1,HOP))
     if starts[-1]!=len(samples)-FFT:starts.append(len(samples)-FFT)
-    chroma=np.zeros(12,dtype=np.float64)
+    evidence=[]
     for start in starts:
         block=samples[start:start+FFT].astype(np.float64)
         block-=block.mean(axis=0)
         left=np.abs(np.fft.rfft(block[:,0]*hann))**2
         right=np.abs(np.fft.rfft(block[:,1]*hann))**2
-        values=np.bincount(pitch,weights=((left+right)*.5)[selected],minlength=12)
+        power=((left+right)*.5)[selected]
+        values=np.bincount(pitch,weights=power,minlength=12)
         total=float(values.sum())
-        if total>0:chroma+=values/total
+        if total>0:
+            tonic=periodic_pitch(power,band_frequencies)
+            evidence.append((values/total,total,start,tonic,power if tonic is None else None))
+    chroma=np.zeros(12,dtype=np.float64)
+    active=[]
+    if evidence:
+        # Preserve equal weighting for the audible blocks. A near-silent
+        # region 60 dB below this window's strongest band power must not
+        # be promoted to the same weight by unit normalization.
+        floor=max(block[1] for block in evidence)*1e-6
+        for contribution,power,start,tonic,spectrum in evidence:
+            if power>=floor:
+                chroma+=contribution
+                active.append((start,tonic,spectrum))
     total=float(chroma.sum())
     if not math.isfinite(total) or total<=0:
         result['reason']='silence';return result
@@ -89,7 +251,16 @@ def window_result(raw,first,end):
     if int(np.count_nonzero(chroma>=chroma.max()*.1))<3:
         result.update(status='Ambiguous',reason='insufficient-key-context')
     elif candidates[0]['correlation']>=.6 and candidates[0]['correlation']-candidates[1]['correlation']>=.1:
-        result.update(status='Estimated',reason='profile-match')
+        if single_pitch_evidence(active, band_frequencies):
+            result.update(status='Ambiguous', reason='single-pitch-evidence')
+        else:
+            centers, weights = harmonic_peaks(samples)
+            if detuned_unison(centers, weights):
+                result.update(status='Ambiguous', reason='single-pitch-evidence')
+            elif reason := harmonic_dyad(centers, weights):
+                result.update(status='Ambiguous', reason=reason)
+            else:
+                result.update(status='Estimated', reason='profile-match')
     else:result.update(status='Ambiguous',reason='competing-keys')
     return result
 
