@@ -1244,7 +1244,7 @@ class WorkerTest(unittest.TestCase):
         from tools.stems.worker import _REPLAY_ALIGNMENT, _REPLAY_STRIDE
         entry = disk.find(wanted)
         expected_overlap = disk.read(entry)[2]
-        slot_offset = disk._slot(wanted) * _REPLAY_STRIDE
+        slot_offset = entry.slot * _REPLAY_STRIDE
         body_offset = slot_offset + disk._block_length(expected_overlap.nbytes)
         with memoryview(disk.buffer) as workspace:
             workspace[:_REPLAY_ALIGNMENT] = b"\xa5" * _REPLAY_ALIGNMENT
@@ -1269,6 +1269,38 @@ class WorkerTest(unittest.TestCase):
         worker.close()
         self.assertIsNone(disk.fd)
         self.assertEqual(list(self.root.glob("*replay*")), [raw])
+
+    def test_opening_rewind_preserves_future_hop_only_on_disk(self):
+        from tools.stems.worker import _FINALIZED_HOPS, _REPLAY_SLOTS
+
+        target = _REPLAY_SLOTS + 1
+        offset = 17
+        raw = self.root / "forward-disk-replay.f32"
+        frames = (target + _FINALIZED_HOPS + 4) * HOP
+        np.resize(self.audio, (frames, CHANNELS)).astype("<f4").tofile(raw)
+        worker, _ = self.worker(max_ready=1, _finalized_replay=True, _replay_directory=self.root)
+        self.event(worker, "chunk", worker.load_f32(raw))
+        late = self.collect(worker, worker.seek(target * HOP + offset))
+        expected = late[0]["samples"]
+        del late
+        finalized = worker._finalized_hops
+        disk = finalized.disk
+        if disk.fd is None:
+            self.skipTest("Test filesystem lacks anonymous direct I/O")
+        self.assertIsNone(finalized.get(target * HOP, finalized.source))
+        self.assertIsNotNone(disk.find(target * HOP))
+
+        rewind = worker.seek(0)
+        for index in range(target + 1):
+            chunk = self.event(worker, "chunk", rewind)
+            self.assertEqual(chunk["frame_start"], index * HOP)
+        self.assertTrue(chunk.get("inference_reused", False))
+        np.testing.assert_array_equal(chunk["samples"][:, offset:], expected)
+        with worker._condition:
+            self.assertLessEqual(len(disk.entries), _REPLAY_SLOTS)
+            self.assertLessEqual(worker._replay_cache_bytes_locked(), _CACHE_PCM_BYTES)
+        worker.close()
+        self.assertIsNone(disk.fd)
 
     def test_seek_reuses_disk_preroll_while_successor_is_pending(self):
         raw = self.root / "disk-preroll.f32"
