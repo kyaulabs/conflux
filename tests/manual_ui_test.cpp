@@ -1411,6 +1411,75 @@ private slots:
         QVERIFY(ui_->endpoint.calls.isEmpty());
     }
 
+    void spaceAndPointerKeepFirstPressOwnership_data()
+    {
+        QTest::addColumn<bool>("headphoneCue");
+        QTest::addColumn<bool>("spacePressedFirst");
+        QTest::addColumn<bool>("firstPressReleasedFirst");
+        QTest::newRow("browse-space-owner-releases-last") << false << true << false;
+        QTest::newRow("browse-space-owner-releases-first") << false << true << true;
+        QTest::newRow("browse-mouse-owner-releases-last") << false << false << false;
+        QTest::newRow("browse-mouse-owner-releases-first") << false << false << true;
+        QTest::newRow("cue-space-owner-releases-last") << true << true << false;
+        QTest::newRow("cue-space-owner-releases-first") << true << true << true;
+        QTest::newRow("cue-mouse-owner-releases-last") << true << false << false;
+        QTest::newRow("cue-mouse-owner-releases-first") << true << false << true;
+    }
+
+    void spaceAndPointerKeepFirstPressOwnership()
+    {
+        QFETCH(bool, headphoneCue);
+        QFETCH(bool, spacePressedFirst);
+        QFETCH(bool, firstPressReleasedFirst);
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.deferCueAcknowledgement();
+        auto* button = ui_->item(headphoneCue ? "deck0CueSelect" : "deck1Browse");
+        auto* library = ui_->object("libraryDrawer");
+        QTRY_VERIFY(button && button->isEnabled() && library);
+        button->forceActiveFocus();
+        QTRY_VERIFY(button->hasActiveFocus());
+        const auto point = ui_->center(button);
+        const auto press = [&](bool space) {
+            if (space)
+                QTest::keyPress(ui_->window, Qt::Key_Space);
+            else
+                QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        };
+        const auto release = [&](bool space) {
+            if (space)
+                QTest::keyRelease(ui_->window, Qt::Key_Space);
+            else
+                QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        };
+        const auto before = ui_->endpoint.calls.size();
+        QSignalSpy clicks(headphoneCue ? button : button->parentItem(), SIGNAL(clicked()));
+        QVERIFY(headphoneCue || clicks.isValid());
+        const auto actions = [&] {
+            return headphoneCue ? int(ui_->endpoint.calls.size() - before) : int(clicks.size());
+        };
+        press(spacePressedFirst);
+        press(!spacePressedFirst);
+        const auto beforeRelease = actions();
+        const bool spaceReleasedFirst = spacePressedFirst == firstPressReleasedFirst;
+        release(spaceReleasedFirst);
+        const auto afterFirstRelease = actions();
+        release(!spaceReleasedFirst);
+        QCOMPARE(beforeRelease, 0);
+        QCOMPARE(afterFirstRelease, firstPressReleasedFirst ? 1 : 0);
+        QCOMPARE(actions(), 1);
+        if (headphoneCue) {
+            verifyCueCall(before, "cueToggle", 0);
+            QTest::keyClick(ui_->window, Qt::Key_Space);
+            QCOMPARE(actions(), 2);
+            verifyCueCall(before + 1, "cueToggle", 0);
+        } else {
+            QTRY_VERIFY(library->property("opened").toBool());
+            QCOMPARE(ui_->endpoint.calls.size(), before);
+        }
+    }
+
     void keyboardShortcutsAndModalFocusReturnWithoutAudioCommands()
     {
         ui_->endpoint.loadState(0); ui_->endpoint.loadState(1);
