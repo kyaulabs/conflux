@@ -868,6 +868,13 @@ class StemWorker:
             self._closed = True
             self._command = None
             self._chunks.clear()
+            pending = self._pending_inference
+            cancel = getattr(self._native, "cancel_inference", None)
+            if cancel is not None and pending is not None and not pending.future.done():
+                # This request can no longer publish. Give the native worker
+                # time to cancel and exit before the existing forced stop.
+                with suppress(OSError):
+                    cancel(pending.event["request_id"])
             self._condition.notify_all()
         self._thread.join(timeout)
         if self._thread.is_alive():
