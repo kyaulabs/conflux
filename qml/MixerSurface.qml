@@ -20,6 +20,7 @@ Rectangle {
     }
     readonly property color etched: Brand.ConfluxTheme.dark ? Brand.ConfluxTheme.muted : "#4D535B"
     readonly property real smallKnob: height < 760 ? 27 : 34
+    readonly property var routing: controller.audioRouting
     function refreshLevelKnobs() {
         masterLevelKnob.refreshAcknowledgement(Number(controller.masterGain))
         cueLevelKnob.refreshAcknowledgement(Number(controller.cueGain))
@@ -225,7 +226,8 @@ Rectangle {
                             }
                             Accessible.checkable: true
                             Accessible.name: "Deck " + strip.modelData.name + " headphone cue"
-                            Accessible.description: "Select the pre-fader deck for the separate headphone output."
+                            Accessible.description: strip.audioDeck < 0 ? qsTr("Additional decks are not implemented.")
+                                : qsTr("Select this deck for pre-fader headphones.") + " " + root.routing.cueDescription
                             // Route the built-in actions through the acknowledged selection.
                             function accessiblePressAction() {
                                 if (!pressed && heldCueKey === 0)
@@ -248,9 +250,7 @@ Rectangle {
                                 border.color: headphoneCue.activeFocus ? Brand.ConfluxTheme.primary : Brand.ConfluxTheme.controlBorder
                             }
                             ToolTip.visible: hovered || activeFocus
-                            ToolTip.text: strip.audioDeck < 0 ? "Additional decks are not implemented."
-                                         : root.controller.audioRouting.cueReady ? "Pre-fader headphone cue for Deck " + strip.modelData.name
-                                         : "Select separate headphone outputs in AUDIO / REC. Cue stays silent until routed."
+                            ToolTip.text: headphoneCue.Accessible.description
                         }
 
                         Text {
@@ -505,17 +505,20 @@ Rectangle {
                     Layout.preferredWidth: 36
                     Layout.preferredHeight: 70
                     meter: root.controller.meters.cue
-                    active: root.controller.audioRouting.cueReady
+                    active: root.routing.cueReady
                     caption: "Post-gain headphone cue peak and RMS"
                 }
                 Text {
                     Layout.fillWidth: true
-                    text: root.controller.audioRouting.cueReady ? "CUE ROUTED" : "CUE UNROUTED"
+                    objectName: "cueRouteFeedback"
+                    text: root.routing.cueLabel
+                    Accessible.name: text
+                    Accessible.description: root.routing.cueDescription
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.WordWrap
                     font.family: Brand.ConfluxTheme.displayFont
                     font.pixelSize: Brand.ConfluxTheme.textPixels(11)
-                    color: !root.controller.audioRouting.cueReady ? root.etched
+                    color: !root.routing.cueReady ? root.etched
                          : Brand.ConfluxTheme.dark ? Brand.ConfluxTheme.success
                          : Qt.darker(Brand.ConfluxTheme.success, 1.4)
                 }
