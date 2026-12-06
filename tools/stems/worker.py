@@ -1226,7 +1226,9 @@ class StemWorker:
         target = command.start // HOP
         cached_prefix = True
         with self._condition:
-            if self._finalized_hops is not None and self._finalized_hops.contains(target * HOP, source):
+            finalized = self._finalized_hops
+            if finalized is not None and (finalized.contains(target * HOP, source) or
+                    self._staged_finalized_locked(finalized, target * HOP, source) is not None):
                 return True, False
             for index in range(_first_contributing_window(command.start), target + 1):
                 start = index * HOP
@@ -1249,7 +1251,8 @@ class StemWorker:
         if entry is not None and entry[0] is source:
             return entry[1]
         if self._finalized_hops is not None:
-            complete = self._finalized_hops.get(start, source)
+            finalized = self._finalized_hops
+            complete = self._staged_finalized_locked(finalized, start, source) or finalized.get(start, source)
             if complete is not None:
                 return complete[2]
         return None
@@ -1404,9 +1407,17 @@ class StemWorker:
         timings = dict(request_ms=elapsed, metrics=metrics, source_read_ms=source_read_ms)
         return request_id, weighted, overlap_started, timings
 
+    def _staged_finalized_locked(self, finalized, start, source):
+        if self._deferred_replay is None or finalized.source is not source:
+            return None
+        cache, owner, (_, frame, request_id, samples, tail) = self._deferred_replay
+        if cache is finalized and owner is source and frame == start:
+            return request_id, samples, tail
+        return None
+
     def _read_finalized(self, finalized, start, source, *, overlap_only=False):
         with self._condition:
-            complete = finalized.get(start, source)
+            complete = self._staged_finalized_locked(finalized, start, source) or finalized.get(start, source)
             if complete is not None or finalized.source is not source or finalized.disk is None:
                 return complete
             entry = finalized.disk.find(start)
@@ -1434,18 +1445,10 @@ class StemWorker:
             elif entry is None:
                 finalized.disk.unavailable = True
 
-    def _flush_replay_needed_by_seek(self, command):
-        if self._deferred_replay is None:
-            return None
-        _, source, (_, start, _, _, _) = self._deferred_replay
-        if command.start >= source.frames or _window_contributes_to_seek(start // HOP, command.start):
-            started = time.monotonic()
-            self._flush_replay()
-            return started
-        return None
-
     def _produce(self, command, source, retained_service_started=None):
         if command.start >= source.frames:
+            self._flush_replay()
+            self._check(command)
             self._emit("complete", command.generation, source_id=source.identity,
                        frame_start=command.start)
             return
@@ -1453,7 +1456,7 @@ class StemWorker:
         first_window = _first_contributing_window(command.start)
         finalized = self._finalized_hops if source.source_format == "f32le" else None
         # The first published hop owns its cache lookup and any required
-        # overlap window. Include a required replay write or adopted work.
+        # overlap window. Count adopted work from when this seek waits for it.
         first_service_started = (time.monotonic() if retained_service_started is None
                                  else retained_service_started)
         first_complete = self._read_finalized(finalized, target_window * HOP, source) if finalized is not None else None
@@ -1493,7 +1496,8 @@ class StemWorker:
                 continue
             completed_hop = None
             if complete is not None and _signature(source.path) == source.signature:
-                self._flush_replay()
+                # Complete replay hops can publish directly, including the
+                # PCM staged for the next optional archive write.
                 request_id, hop, previous = complete
                 overlap_started = time.monotonic()
                 timings = {"inference_reused": True}
@@ -1619,10 +1623,7 @@ class StemWorker:
                         # still running. Keep its result for a same-source seek.
                         self._wait_inference(recipient if obsolete else None)
                         continue
-                    # A seek that can use the staged hop must see it in the
-                    # replay cache. An unrelated cold seek can write it after
-                    # its first demanded inference has been dispatched.
-                    retained_service_started = self._flush_replay_needed_by_seek(command)
+                    retained_service_started = None
                     if self._pending_inference is not None:
                         cached_prefix, retain = self._seek_prefix_status(command)
                         if not cached_prefix:
@@ -1634,7 +1635,7 @@ class StemWorker:
                                 # successful reply for a contributing missing window.
                                 self._cancel_distant_inference(command, pending)
                                 reply = self._wait_inference(command, adopt=retain, keep_pending=retain)
-                                if retain and reply is not None and retained_service_started is None:
+                                if retain and reply is not None:
                                     retained_service_started = service_started
                             except _Superseded:
                                 raise
