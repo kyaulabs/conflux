@@ -6796,6 +6796,60 @@ private slots:
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
+    void announcesSelectedCueRouteChangesWithoutMovingFocus()
+    {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+        static QList<QPair<QString, QString>> messages;
+        messages.clear();
+        const auto original = QAccessible::installUpdateHandler([](QAccessibleEvent* event) {
+            if (event->type() != QAccessible::Announcement)
+                return;
+            const auto* announcement = static_cast<QAccessibleAnnouncementEvent*>(event);
+            if (announcement->politeness() == QAccessible::AnnouncementPoliteness::Polite)
+                messages.append({event->object()->objectName(), announcement->message()});
+        });
+        const auto reset = qScopeGuard([original] { QAccessible::installUpdateHandler(original); });
+
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        const QString missing = "Headphone output disconnected. Reconnect it and reselect the outputs. Cue is silent.";
+        const QString ready = "Separate headphone output is ready.";
+        ui_->endpoint.setCueRouteFeedback("CUE MISSING", missing, false);
+        ui_->endpoint.setCueRouteFeedback("CUE ROUTED", ready, true);
+        QVERIFY(messages.isEmpty());
+
+        // Deck B is the only deck selected for cue. The operator is on a
+        // different control when the independent headphone device disappears.
+        ui_->endpoint.snapshotDeck(1, {{"cueSelected", true}});
+        auto* crossfader = ui_->item("crossfader");
+        QVERIFY(crossfader);
+        crossfader->forceActiveFocus();
+        QTRY_COMPARE(ui_->window->activeFocusItem(), crossfader);
+        ui_->endpoint.setCueRouteFeedback("CUE MISSING", missing, false);
+        QTRY_COMPARE(messages.size(), 1);
+        QCOMPARE(messages.last().first, QString("audioSettingsOpen"));
+        QCOMPARE(messages.last().second, missing);
+        QCOMPARE(ui_->window->activeFocusItem(), crossfader);
+        ui_->endpoint.setCueRouteFeedback("CUE MISSING", missing, false);
+        QCOMPARE(messages.size(), 1);
+
+        QVERIFY(ui_->openAudioSettings());
+        auto* focus = ui_->window->activeFocusItem();
+        ui_->endpoint.setCueRouteFeedback("CUE ROUTED", ready, true);
+        QTRY_COMPARE(messages.size(), 2);
+        QCOMPARE(messages.last().first, QString("routingStatus"));
+        QCOMPARE(messages.last().second, ready);
+        QCOMPARE(ui_->window->activeFocusItem(), focus);
+        QVERIFY(ui_->item("deck1CueSelect")->property("checked").toBool());
+        QCOMPARE(ui_->endpoint.calls.size(), 1); // Opening Audio / Rec refreshes discovery.
+        QCOMPARE(ui_->endpoint.calls.last().toMap()["action"].toString(), QString("refreshRouting"));
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+#else
+        QSKIP("Qt does not expose accessibility announcements.");
+#endif
+    }
+
     void firstCuePortSelectionSurvivesDrawerOpening()
     {
         ui_->endpoint.loadState(0);
