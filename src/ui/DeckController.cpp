@@ -489,9 +489,12 @@ QVariantMap DeckController::audioRouting() const
             {"nodeName", QString::fromStdString(port.nodeName)}, {"portName", QString::fromStdString(port.portName)},
             {"channel", QString::fromStdString(port.channel)}});
     }
-    QVariantList defaultMasterPorts;
+    QVariantList defaultMasterPorts, activeMasterPorts;
     if (const auto& pair = routingSnapshot_.defaultMaster)
         defaultMasterPorts = {portKey(pair->left), portKey(pair->right)};
+    const bool masterReady = ready_ && routingSnapshot_.masterReady;
+    if (masterReady && routingSnapshot_.master)
+        activeMasterPorts = {portKey(routingSnapshot_.master->left), portKey(routingSnapshot_.master->right)};
     const bool cueReady = ready_ && state_.cueReady && routingSnapshot_.cueReady;
     const auto cueStatus = routingSnapshot_.cueStatus;
     using audio::CueRouteStatus;
@@ -513,8 +516,8 @@ QVariantMap DeckController::audioRouting() const
         cueLabel = tr("CUE WAITING");
         cueDescription = tr("Waiting for headphone output. Cue is silent.");
     }
-    return {{"ports", ports}, {"defaultMasterPorts", defaultMasterPorts},
-        {"masterReady", ready_ && routingSnapshot_.masterReady},
+    return {{"ports", ports}, {"defaultMasterPorts", defaultMasterPorts}, {"activeMasterPorts", activeMasterPorts},
+        {"masterReady", masterReady},
         {"cueReady", cueReady}, {"cueLabel", cueLabel}, {"cueDescription", cueDescription},
         {"masterLeft", routingConfig_.master ? portKey(routingConfig_.master->left) : QString{}},
         {"masterRight", routingConfig_.master ? portKey(routingConfig_.master->right) : QString{}},
@@ -2834,7 +2837,7 @@ void DeckController::refreshAudioRouting()
 }
 
 void DeckController::configureAudioRouting(const QString& masterLeft, const QString& masterRight,
-                                         const QString& cueLeft, const QString& cueRight)
+                                         const QString& cueLeft, const QString& cueRight, bool preserveMaster)
 {
     if (closing_) return;
     if (busy_) {
@@ -2874,9 +2877,15 @@ void DeckController::configureAudioRouting(const QString& masterLeft, const QStr
     const bool unchanged = session_ && ready_ && routingSnapshot_.masterReady &&
         routingSnapshot_.cueStatus == expectedCueStatus && routingSnapshot_.cueReady == bool(resolved.cue) &&
         samePair(resolved.master, routingSnapshot_.master) && samePair(resolved.cue, routingSnapshot_.cue);
+    const bool unloaded = !clips_[0] && !clips_[1];
+    const bool keepsMaster = unchanged ||
+        (!unloaded && session_ && ready_ && session_->reconfigureCue(config));
+    if (preserveMaster && !keepsMaster) {
+        fail(tr("Stop recording before changing the master outputs."));
+        return;
+    }
     routingConfig_ = std::move(config);
-    if (unchanged || (!clips_[0] && !clips_[1]) ||
-        (session_ && ready_ && session_->reconfigureCue(routingConfig_))) {
+    if (keepsMaster || unloaded) {
         if (session_) routingSnapshot_ = session_->routingSnapshot();
         error_.clear();
         notifyStateChanged();

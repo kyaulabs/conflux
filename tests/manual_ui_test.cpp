@@ -119,7 +119,8 @@ public:
         routing_ = {{"ports", ports}, {"masterReady", false}, {"cueReady", false},
                     {"masterLeft", ""}, {"masterRight", ""}, {"cueLeft", ""}, {"cueRight", ""},
                     {"defaultSink", "Laptop Speakers"},
-                    {"defaultMasterPorts", QVariantList{"port1", "port2"}}, {"masterError", ""}, {"cueError", ""},
+                    {"defaultMasterPorts", QVariantList{"port1", "port2"}}, {"activeMasterPorts", QVariantList{}},
+                    {"masterError", ""}, {"cueError", ""},
                     {"cueLabel", "CUE UNROUTED"}, {"cueDescription", "Choose separate headphone outputs in Audio / Rec. Cue is silent."}};
         recording_ = {{"status", "Idle"}, {"path", ""}, {"error", ""}, {"active", false},
                       {"acceptedFrames", 0}, {"writtenFrames", 0}, {"overflowFrames", 0}};
@@ -224,6 +225,12 @@ public:
         auto state = decks_[0].toMap();
         state["meter"] = deck;
         decks_[0] = state;
+        emit stateChanged();
+    }
+    void setActiveMasterPorts(const QVariantList& ports)
+    {
+        routing_["masterReady"] = ports.size() == 2;
+        routing_["activeMasterPorts"] = ports;
         emit stateChanged();
     }
     void setPlaybackPorts(const QVariantList& ports)
@@ -513,10 +520,10 @@ public:
     Q_INVOKABLE void refreshAudioRouting()
     { calls.append(QVariantMap{{"action", "refreshRouting"}}); }
     Q_INVOKABLE void configureAudioRouting(const QString& masterLeft, const QString& masterRight,
-                                          const QString& cueLeft, const QString& cueRight)
+                                          const QString& cueLeft, const QString& cueRight, bool preserveMaster = false)
     {
         calls.append(QVariantMap{{"action", "routing"}, {"masterLeft", masterLeft}, {"masterRight", masterRight},
-                                 {"cueLeft", cueLeft}, {"cueRight", cueRight}});
+                                 {"cueLeft", cueLeft}, {"cueRight", cueRight}, {"preserveMaster", preserveMaster}});
         routing_["masterLeft"] = masterLeft;
         routing_["masterRight"] = masterRight;
         routing_["cueLeft"] = cueLeft;
@@ -6951,6 +6958,46 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
         QCOMPARE(routingError->property("textFormat").toInt(), int(Qt::PlainText));
         QCOMPARE(ui_->endpoint.calls.size(), 1); // Error snapshots never submit another routing command.
         QVERIFY(ui_->closeAudioSettings());
+    }
+
+    void audioSettingsCanChangeOnlyCueWhileRecording()
+    {
+        ui_->endpoint.setActiveMasterPorts({"port1", "port2"});
+        ui_->endpoint.setRecording("Recording", true);
+        QVERIFY(ui_->openAudioSettings());
+        auto* apply = ui_->item("audioRoutingApply");
+        auto* validation = ui_->item("routingValidation");
+        QVERIFY(apply && validation);
+        ui_->endpoint.calls.clear();
+
+        choosePort("cueLeftPort", 3);
+        choosePort("cueRightPort", 4);
+        QVERIFY(apply->isEnabled());
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(apply));
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        const auto call = ui_->endpoint.calls.last().toMap();
+        QCOMPARE(call["action"].toString(), QString("routing"));
+        QCOMPARE(call["cueLeft"].toString(), QString("port3"));
+        QCOMPARE(call["cueRight"].toString(), QString("port4"));
+        QVERIFY(call["preserveMaster"].toBool());
+        QVERIFY(ui_->endpoint.recording()["active"].toBool());
+        choosePort("masterLeftPort", 1);
+        choosePort("masterRightPort", 2);
+        QVERIFY(apply->isEnabled());
+        ui_->endpoint.setActiveMasterPorts({});
+        QVERIFY(!apply->isEnabled());
+        ui_->endpoint.setActiveMasterPorts({"port1", "port2"});
+        QVERIFY(apply->isEnabled());
+
+        choosePort("cueLeftPort", 0);
+        choosePort("cueRightPort", 0);
+        choosePort("masterLeftPort", 3);
+        choosePort("masterRightPort", 4);
+        QVERIFY(!apply->isEnabled());
+        QCOMPARE(validation->property("text").toString(), QString("Stop recording before changing the master outputs."));
+        QCOMPARE(ui_->endpoint.calls.size(), 1);
+        ui_->endpoint.setRecording("Complete", false);
+        QVERIFY(apply->isEnabled());
     }
 
     void audioSettingsRejectsChannelsFromDifferentSinks()

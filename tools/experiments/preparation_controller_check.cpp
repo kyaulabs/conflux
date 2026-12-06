@@ -659,6 +659,22 @@ void runStemController(const std::filesystem::path& output, const QString& fixtu
             controller.recording()["path"].toString() == recordingPath &&
             controller.recording()["acceptedFrames"].toULongLong() > recordedBeforeRoute,
             "Rejected routing retains advancing sources, selected stems, output pair, PCM charge and original writer");
+    controller.configureAudioRouting(masterPorts[0], masterPorts[1], cuePorts[0], cuePorts[1], true);
+    wait([&] { return controller.audioRouting()["cueReady"].toBool(); },
+         "Cue-only Apply during recording did not activate both cue ports");
+    controller.configureAudioRouting(masterPorts[1], masterPorts[0], {}, {}, true);
+    const auto guardedOutputFrame = controller.audioState().outputFrame;
+    wait([&] { return controller.audioState().outputFrame >= guardedOutputFrame + 1024; },
+         "Guarded master change did not leave playback running");
+    const auto guardedRouting = controller.audioRouting();
+    require(controller.error() == "Stop recording before changing the master outputs." &&
+            controller.completedSessions() == sessions && guardedRouting["cueReady"].toBool() &&
+            guardedRouting["activeMasterPorts"].toList() == QVariantList{masterPorts[0], masterPorts[1]} &&
+            controller.audioState().sourceGeneration == rejectedRoute.sourceGeneration &&
+            controller.recording()["path"].toString() == recordingPath &&
+            controller.recording()["active"].toBool() &&
+            controller.recording()["acceptedFrames"].toULongLong() > recordedBeforeRoute && sinkMatches(),
+            "Guarded Apply can restore stereo cue but rejects a master change without disturbing playback or its WAV");
     const auto beforeRoute = controller.audioState();
     const auto prefixFrames = controller.recording()["acceptedFrames"].toULongLong();
     sink.validate(false); // Explicit routing rebuild may omit wall time and ramp.

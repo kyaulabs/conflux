@@ -134,7 +134,8 @@ public:
     Q_INVOKABLE void refreshAudioRouting();
     // Empty master keys select the current default; empty cue keys disable cue.
     Q_INVOKABLE void configureAudioRouting(const QString& masterLeft, const QString& masterRight,
-                                          const QString& cueLeft, const QString& cueRight);
+                                          const QString& cueLeft, const QString& cueRight,
+                                          bool preserveMaster = false);
     Q_INVOKABLE void startRecording(const QUrl& url);
     Q_INVOKABLE void stopRecording();
     Q_INVOKABLE bool hotCue(int deck, int slot);

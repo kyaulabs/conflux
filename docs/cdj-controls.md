@@ -80,8 +80,9 @@ Default master resolves the default sink's FL/FR ports at session start. Cue
 never uses a default fallback. Port selections use runtime IDs and serials;
 after removal or identity change, refresh and select the ports again. Cue loss
 mutes cue while a valid master continues. Master loss stops output and allows
-rediscovery/reselection. Applying outputs briefly interrupts playback and
-restores the stopped transport state. Stop recording before applying outputs.
+rediscovery/reselection. A master output change briefly interrupts playback
+and restores transport. Stop recording before changing the master outputs.
+Headphone cue changes can be applied during recording.
 
 Recording captures only the post-master bus as stereo 48 kHz float WAV,
 preserving values above ±1. The target is created exclusively and existing
@@ -91,8 +92,8 @@ showing Complete or Failed. Overflow or disk errors stop recording with a
 visible error while playback can continue. Source replacement keeps the same
 filter, output clock and writer. Only the target fades and swaps; peer audio,
 including held preview, and recording continue through the shared callbacks.
-Physical continuity remains unverified. Applying output settings still rebuilds
-the session and requires recording to stop. Closing joins pending
+Physical continuity remains unverified. Changing master outputs from the drawer
+rebuilds the session and requires recording to stop. Closing joins pending
 open/finalization work after audio stops.
 
 The live adapter uses 240-frame (5 ms) ramps for gains, headphone selection
