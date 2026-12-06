@@ -6459,6 +6459,79 @@ private slots:
         }
     }
 
+    void headphoneCueKeepsEnterPressOwnership_data()
+    {
+        QTest::addColumn<QString>("secondary");
+        QTest::addColumn<bool>("enterReleasedFirst");
+        QTest::newRow("mouse-releases-first") << QString("mouse") << false;
+        QTest::newRow("mouse-releases-last") << QString("mouse") << true;
+        QTest::newRow("touch-releases-first") << QString("touch") << false;
+        QTest::newRow("touch-releases-last") << QString("touch") << true;
+        QTest::newRow("space-releases-first") << QString("space") << false;
+        QTest::newRow("space-releases-last") << QString("space") << true;
+        QTest::newRow("accessible-press") << QAccessibleActionInterface::pressAction() << false;
+        QTest::newRow("accessible-toggle") << QAccessibleActionInterface::toggleAction() << false;
+    }
+
+    void headphoneCueKeepsEnterPressOwnership()
+    {
+        QFETCH(QString, secondary);
+        QFETCH(bool, enterReleasedFirst);
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.deferCueAcknowledgement();
+        auto* cue = ui_->item("deck0CueSelect");
+        QVERIFY(cue && cue->isEnabled());
+        cue->forceActiveFocus();
+        QTRY_VERIFY(cue->hasActiveFocus());
+        const auto point = ui_->center(cue);
+        auto touch = QTest::touchEvent(ui_->window, touchDevice_.get(), false);
+        auto releaseSecondary = [&] {
+            if (secondary == "mouse") {
+                QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+            } else if (secondary == "touch") {
+                touch.release(0, point, ui_->window).commit();
+                touchActive_ = false;
+            } else if (secondary == "space") {
+                QTest::keyRelease(ui_->window, Qt::Key_Space);
+            }
+        };
+
+        const auto before = ui_->endpoint.calls.size();
+        QTest::keyPress(ui_->window, Qt::Key_Return);
+        if (secondary == "mouse") {
+            QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        } else if (secondary == "touch") {
+            touchActive_ = true;
+            touch.press(0, point, ui_->window).commit();
+        } else if (secondary == "space") {
+            QTest::keyPress(ui_->window, Qt::Key_Space);
+        } else {
+            auto* accessible = QAccessible::queryAccessibleInterface(cue);
+            QVERIFY(accessible && accessible->actionInterface());
+            accessible->actionInterface()->doAction(secondary);
+        }
+        QCOMPARE(ui_->endpoint.calls.size(), before);
+        if (!enterReleasedFirst) {
+            releaseSecondary();
+            QCOMPARE(ui_->endpoint.calls.size(), before);
+        }
+        QTest::keyRelease(ui_->window, Qt::Key_Return);
+        QCOMPARE(ui_->endpoint.calls.size(), before + 1);
+        if (enterReleasedFirst)
+            releaseSecondary();
+        QCOMPARE(ui_->endpoint.calls.size(), before + 1);
+        verifyCueCall(before, "cueToggle", 0);
+        QVERIFY(!cue->property("checked").toBool());
+        QVERIFY(!ui_->endpoint.decks()[1].toMap()["cueSelected"].toBool());
+        ui_->endpoint.snapshotDeck(0, {{"cueSelected", true}});
+        QTRY_VERIFY(cue->property("checked").toBool());
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        QCOMPARE(ui_->endpoint.calls.size(), before + 2);
+        verifyCueCall(before + 1, "cueToggle", 0);
+    }
+
     void headphoneCueDoublePressBeforeAcknowledgement()
     {
         ui_->endpoint.loadState(0);
