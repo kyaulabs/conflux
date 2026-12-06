@@ -731,6 +731,7 @@ class StemWorker:
         self._closed = False
         self._events = deque(maxlen=256)
         self._chunks = deque()
+        self._queue_room_at = 0.0
         self._ready_high_water = 0
         self._telemetry_high_water = 0
         self._telemetry_dropped = 0
@@ -849,12 +850,15 @@ class StemWorker:
                         or self._events[0]["timestamp"] <= self._chunks[0]["timestamp"]):
                     return self._events.popleft()
                 if self._chunks:
+                    consumed_at = time.monotonic()
+                    if len(self._chunks) == self.max_ready:
+                        self._queue_room_at = consumed_at
                     event = self._chunks.popleft()
                     self._condition.notify_all()
                     if event["frame_start"] != self._next_consume:
                         raise RuntimeError("noncontiguous stem consumer result")
                     self._next_consume += event["frames"]
-                    event["queue_delay_ms"] = (time.monotonic() - event["ready_at"]) * 1000
+                    event["queue_delay_ms"] = (consumed_at - event["ready_at"]) * 1000
                     return event
                 remaining = deadline - time.monotonic()
                 if self._closed or remaining <= 0:
@@ -1421,6 +1425,7 @@ class StemWorker:
         if first_complete is not None:
             first_window = target_window
         previous = None
+        archive_started = None
         for index in range(first_window, (source.frames + HOP - 1) // HOP):
             self._check(command)
             preroll = index < target_window
@@ -1432,7 +1437,15 @@ class StemWorker:
                     self._condition.wait()
                 cached = self._weighted_window_locked(start)
                 overlap_only = self._weighted_overlap_locked(start, source) if preroll else None
-            service_started = first_service_started if index == target_window else time.monotonic()
+                if index == target_window:
+                    service_started = first_service_started
+                elif archive_started is not None:
+                    # The preceding synchronous write can delay this hop once
+                    # there is room for it in the consumer queue.
+                    service_started = max(archive_started, self._queue_room_at)
+                else:
+                    service_started = time.monotonic()
+            archive_started = None
             complete = None
             if index == target_window:
                 complete = first_complete
@@ -1536,6 +1549,7 @@ class StemWorker:
                 event["ready_queue_depth"] = len(self._chunks)
                 self._condition.notify_all()
             if archive_slot is not None:
+                archive_started = time.monotonic()
                 entry = finalized.disk.write(archive_slot, start, request_id, completed_hop, overlap_tail)
                 with self._condition:
                     if entry is not None and not self._closed and finalized.source is source:
