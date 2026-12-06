@@ -1263,13 +1263,14 @@ ApplicationWindow {
                 if (options[i].key === key) return i
             return -1
         }
-        onOpened: {
-            masterLeft = deckController.audioRouting.masterLeft
-            masterRight = deckController.audioRouting.masterRight
-            cueLeft = deckController.audioRouting.cueLeft
-            cueRight = deckController.audioRouting.cueRight
-            deckController.refreshAudioRouting()
+        onAboutToShow: {
+            const routing = deckController.audioRouting
+            masterLeft = routing.masterLeft
+            masterRight = routing.masterRight
+            cueLeft = routing.cueLeft
+            cueRight = routing.cueRight
         }
+        onOpened: deckController.refreshAudioRouting()
         background: Rectangle {
             color: Brand.ConfluxTheme.surface
             border.color: Brand.ConfluxTheme.divider

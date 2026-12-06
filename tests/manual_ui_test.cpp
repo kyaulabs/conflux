@@ -6744,6 +6744,43 @@ private slots:
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
+    void firstCuePortSelectionSurvivesDrawerOpening()
+    {
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.configureAudioRouting({}, {}, "port3", "port4");
+        ui_->endpoint.calls.clear();
+        auto* drawer = ui_->object("audioSettingsDrawer");
+        QVERIFY(drawer);
+
+        // Give the test a deterministic interval in which the controls exist
+        // and the opening animation has yet to emit opened.
+        QQmlComponent animation(&ui_->engine);
+        animation.setData(R"qml(import QtQuick
+Transition { NumberAnimation { property: "position"; duration: 350 } }
+)qml", QUrl());
+        auto* enter = animation.create();
+        QVERIFY2(enter, qPrintable(animation.errorString()));
+        enter->setParent(drawer);
+        QVERIFY(drawer->setProperty("enter", QVariant::fromValue(enter)));
+        QVERIFY(QMetaObject::invokeMethod(drawer, "open"));
+        QVERIFY(drawer->property("visible").toBool());
+        QVERIFY(!drawer->property("opened").toBool());
+        auto* left = ui_->item("cueLeftPort");
+        QVERIFY(left);
+
+        // An input can reach the picker's activated handler while the drawer
+        // is opening. That first draft edit must survive the transition.
+        QVERIFY(QMetaObject::invokeMethod(left, "activated", Q_ARG(int, 0)));
+        QCOMPARE(drawer->property("cueLeft").toString(), QString());
+        QTRY_VERIFY(drawer->property("opened").toBool());
+        QCOMPARE(drawer->property("cueLeft").toString(), QString());
+        QCOMPARE(drawer->property("cueRight").toString(), QString("port4"));
+        QVERIFY(!ui_->item("audioRoutingApply")->isEnabled());
+        QCOMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls[0].toMap()["action"].toString(), QString("refreshRouting"));
+    }
+
     void audioSettingsRejectIncompleteOrDuplicatePairsAndRouteKeys()
     {
         ui_->endpoint.loadState(0);
