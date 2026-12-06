@@ -1534,6 +1534,68 @@ class WorkerTest(unittest.TestCase):
         with worker._condition:
             self.assertLessEqual(len(worker._weighted_windows), capacity)
 
+    def test_cached_seek_cancels_distant_inference_at_first_cache_miss(self):
+        class BlockedDistantRuntime(FakeRuntime):
+            def __init__(self):
+                super().__init__()
+                self.cancelled_ids = []
+                self.cancelled = threading.Event()
+                self.release_distant = threading.Event()
+
+            def cancel_inference(self, request_id):
+                self.cancelled_ids.append(request_id)
+                self.cancelled.set()
+                self.release_distant.set()
+
+            def infer(self, samples, request_id):
+                if request_id == 2:
+                    if not self.release_distant.wait(4):
+                        raise TimeoutError("test did not release the distant request")
+                    if request_id in self.cancelled_ids:
+                        raise _InferenceCancelled
+                return super().infer(samples, request_id)
+
+        raw = self.root / "cached-prefix-distant-inference.f32"
+        distant = (_SEEK_CACHE_WINDOWS + 3) * HOP
+        with raw.open("wb") as stream:
+            for _ in range((_SEEK_CACHE_WINDOWS + 6) // 2):
+                self.audio.astype("<f4").tofile(stream)
+
+        reference, _ = self.worker(max_ready=1)
+        generation = reference.load_f32(raw)
+        expected = [self.event(reference, "chunk", generation) for _ in range(2)]
+        reference.close()
+
+        worker, fake = self.worker(BlockedDistantRuntime(), max_ready=1)
+        # Fill exactly one opening slot before seeking away. Polling would
+        # free the slot and allow a pending successor in the original load.
+        worker.load_f32(raw)
+        with worker._condition:
+            self.assertTrue(worker._condition.wait_for(
+                lambda: worker.statistics()["ready_count"] == 1, timeout=3))
+        far = worker.seek(distant + OVERLAP)
+        blocked = self.event(worker, "started", far)
+        self.assertEqual((blocked["request_id"], blocked["window_start_frame"]), (2, distant))
+        try:
+            nearby = worker.seek(0)
+            prefix = self.event(worker, "chunk", nearby)
+            self.assertTrue(prefix["inference_reused"])
+            np.testing.assert_array_equal(prefix["samples"], expected[0]["samples"])
+            self.assertTrue(fake.cancelled.wait(2), "obsolete work blocked the first cache miss")
+            started = self.event(worker, "started", nearby)
+            self.assertEqual(started["window_start_frame"], HOP)
+            fresh = self.event(worker, "chunk", nearby)
+            self.assertEqual(fresh["frame_start"], HOP)
+            self.assertEqual(fresh["request_id"], started["request_id"])
+            np.testing.assert_array_equal(fresh["samples"], expected[1]["samples"])
+            self.assertEqual(fake.cancelled_ids, [blocked["request_id"]])
+            self.assertEqual(worker.statistics()["discarded_count"], 1)
+        finally:
+            fake.release_distant.set()
+            worker.close()
+        self.assertTrue(fake.closed)
+        self.assertFalse(fake.aborted)
+
     def test_distant_seek_retires_only_the_obsolete_request(self):
         class CancellableRuntime(FakeRuntime):
             def __init__(self):
