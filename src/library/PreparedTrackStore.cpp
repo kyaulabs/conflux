@@ -237,6 +237,7 @@ QJsonObject readManifest(int directory, const PreparedTrackStore::Limits& limits
 }
 
 static bool mayContainStemBank(const QString& cacheRoot, const QByteArray& sourceId,
+                              const QJsonObject& fixedPipeline,
                               const PreparedTrackStore::Limits& limits, std::stop_token stop)
 {
     Descriptor root(open(QFile::encodeName(cacheRoot).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
@@ -256,14 +257,18 @@ static bool mayContainStemBank(const QString& cacheRoot, const QByteArray& sourc
         try {
             const auto manifest = readManifest(entry.get(), limits, stop);
             const auto storedSource = manifest.value("source_sha256").toString().toLatin1();
-            const auto pipeline = manifest.value("pipeline").toObject();
+            auto pipeline = manifest.value("pipeline").toObject();
             // Exclude an entry only when its directory name binds both its
             // claimed source and pipeline. A bad manifest cannot hide a hit.
             if (!hexDigest(storedSource) || pipeline.isEmpty() ||
                 manifest.value("artifact_key").toString().toLatin1() != key ||
-                preparedArtifactKey(storedSource, pipeline) != key ||
-                (storedSource == sourceId && pipeline.value("kind").toString() == "stem_bank"))
+                preparedArtifactKey(storedSource, pipeline) != key)
                 return true;
+            if (storedSource != sourceId) continue;
+            // Only the description needs the exporter. A mismatch in any
+            // already known field makes this directory a different key.
+            pipeline.remove("describe");
+            if (pipeline == fixedPipeline) return true;
         } catch (const std::exception&) {
             checkStop(stop);
             return true; // Preserve the full lookup's validation of a potentially matching entry.
@@ -734,7 +739,9 @@ std::optional<PreparedStemTrack> PreparedTrackStore::findPreparedStemBank(
     if (key.isEmpty()) {
         // No cached bank can match the snapshot, so the exporter has no
         // artifact to describe. Keep the source and engine checks on misses.
-        if (!mayContainStemBank(cacheRoot_, sourceId, limits_, stop)) {
+        auto fixedPipeline = stemPipeline(engine, files, {});
+        fixedPipeline.remove("describe");
+        if (!mayContainStemBank(cacheRoot_, sourceId, fixedPipeline, limits_, stop)) {
             verifyUsed();
             return std::nullopt;
         }

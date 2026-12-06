@@ -419,6 +419,39 @@ private slots:
         });
     }
 
+    void staleWorkerBankMissSkipsDescriptionAndRetainsOriginalBank()
+    {
+        checked([&] {
+            QTemporaryDir directory;
+            QVERIFY(directory.isValid());
+            const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
+            wave(source, stemSamples(), 44100);
+            const auto engine = stemEngine(directory.path(), "thread-environment");
+            const auto marker = engine.exporterPath.left(engine.exporterPath.size() - 3);
+            const auto worker = readBytes(engine.workerPath);
+            PreparedTrackStore store(root);
+            const auto seeded = store.prepareStemBank(source, engine);
+            const auto manifestPath = bankPath(root, seeded, "manifest.json");
+            const auto manifest = readBytes(manifestPath);
+            QVERIFY(QFile::remove(marker + ".describe-env"));
+            writeBytes(engine.workerPath, worker + "new worker identity\n");
+
+            QVERIFY(!store.findPreparedStemBank(source, engine));
+            QVERIFY2(!QFileInfo::exists(marker + ".describe-env"),
+                     "A bank from a different pinned worker launched the exporter description");
+            QCOMPARE(readBytes(manifestPath), manifest);
+            QCOMPARE(readBytes(marker + ".calls"), QByteArray("x"));
+
+            writeBytes(engine.workerPath, worker);
+            const auto hit = store.findPreparedStemBank(source, engine);
+            QVERIFY(hit.has_value() && hit->cacheHit);
+            QCOMPARE(hit->artifactKey, seeded.artifactKey);
+            QVERIFY(bankSamplesMatch(*hit));
+            QVERIFY(QFileInfo::exists(marker + ".describe-env"));
+            QCOMPARE(readBytes(marker + ".calls"), QByteArray("x"));
+        });
+    }
+
     void stemLookupMissDoesNotPrepareOrCreateRoot_data()
     {
         QTest::addColumn<bool>("captured");
