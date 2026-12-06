@@ -492,11 +492,15 @@ class _ReplaySlot:
     start: int
     request_id: int
     frames: int
-    digest: bytes
+    overlap_digest: bytes
+    samples_digest: bytes
 
 
 class _ReplayFile:
     """Optional anonymous direct-I/O storage for whole, exact stem hops.
+
+    Each slot starts with its separately verified overlap so seek preroll
+    can read just that prefix. Slot geometry and allocation stay fixed.
 
     The worker condition protects slot metadata. The producer alone opens,
     reads, writes, and closes the file outside that condition.
@@ -552,8 +556,9 @@ class _ReplayFile:
     def _block_length(length):
         return (length + _REPLAY_ALIGNMENT - 1) // _REPLAY_ALIGNMENT * _REPLAY_ALIGNMENT
 
-    def read(self, entry):
-        total = (entry.frames + OVERLAP) * _REPLAY_FRAME_BYTES
+    def read(self, entry, *, overlap_only=False):
+        overlap_bytes = OVERLAP * _REPLAY_FRAME_BYTES
+        total = overlap_bytes if overlap_only else (OVERLAP + entry.frames) * _REPLAY_FRAME_BYTES
         payload = bytearray(total)
         base = self._slot(entry.start) * _REPLAY_STRIDE
         try:
@@ -566,14 +571,19 @@ class _ReplayFile:
                     payload[offset:offset + length] = workspace[:length]
         except OSError:
             return None
-        if hashlib.sha256(payload).digest() != entry.digest:
+        content = memoryview(payload)
+        overlap = content[:overlap_bytes]
+        if hashlib.sha256(overlap).digest() != entry.overlap_digest:
             return None
-        values = np.frombuffer(payload, dtype="<f4")
-        boundary = entry.frames * len(STEMS) * CHANNELS
-        body = values[:boundary].reshape(len(STEMS), entry.frames, CHANNELS)
-        tail = values[boundary:].reshape(len(STEMS), OVERLAP, CHANNELS)
-        body.setflags(write=False)
+        tail = np.frombuffer(overlap, dtype="<f4").reshape(len(STEMS), OVERLAP, CHANNELS)
         tail.setflags(write=False)
+        if overlap_only:
+            return entry.request_id, None, tail
+        samples = content[overlap_bytes:]
+        if hashlib.sha256(samples).digest() != entry.samples_digest:
+            return None
+        body = np.frombuffer(samples, dtype="<f4").reshape(len(STEMS), entry.frames, CHANNELS)
+        body.setflags(write=False)
         return entry.request_id, body, tail
 
     def write(self, start, request_id, samples, tail):
@@ -582,27 +592,29 @@ class _ReplayFile:
                 self._open()
             except (AttributeError, OSError):
                 return None
-        with memoryview(samples).cast("B") as body, memoryview(tail).cast("B") as overlap:
-            total = len(body) + len(overlap)
+        with memoryview(tail).cast("B") as overlap, memoryview(samples).cast("B") as body:
+            total = len(overlap) + len(body)
             base = self._slot(start) * _REPLAY_STRIDE
-            digest = hashlib.sha256()
+            overlap_digest, samples_digest = hashlib.sha256(), hashlib.sha256()
             try:
                 with memoryview(self.buffer) as workspace:
                     for offset in range(0, total, _REPLAY_TRANSFER_BYTES):
                         length = min(total - offset, _REPLAY_TRANSFER_BYTES)
-                        prefix = max(0, min(len(body) - offset, length))
-                        workspace[:prefix] = body[offset:offset + prefix]
+                        prefix = max(0, min(len(overlap) - offset, length))
+                        if prefix:
+                            workspace[:prefix] = overlap[offset:offset + prefix]
+                            overlap_digest.update(workspace[:prefix])
                         if prefix < length:
-                            tail_start = offset + prefix - len(body)
-                            workspace[prefix:length] = overlap[tail_start:tail_start + length - prefix]
-                        digest.update(workspace[:length])
+                            body_start = offset + prefix - len(overlap)
+                            workspace[prefix:length] = body[body_start:body_start + length - prefix]
+                            samples_digest.update(workspace[prefix:length])
                         padded = self._block_length(length)
                         workspace[length:padded] = bytes(padded - length)
                         if os.pwritev(self.fd, [workspace[:padded]], base + offset) != padded:
                             return None
             except OSError:
                 return None
-        return _ReplaySlot(start, request_id, samples.shape[1], digest.digest())
+        return _ReplaySlot(start, request_id, samples.shape[1], overlap_digest.digest(), samples_digest.digest())
 
     def close(self):
         if self.fd is not None:
@@ -1365,7 +1377,7 @@ class StemWorker:
         timings = dict(request_ms=elapsed, metrics=metrics, source_read_ms=source_read_ms)
         return request_id, weighted, overlap_started, timings
 
-    def _read_finalized(self, finalized, start, source):
+    def _read_finalized(self, finalized, start, source, *, overlap_only=False):
         with self._condition:
             complete = finalized.get(start, source)
             if complete is not None or finalized.source is not source or finalized.disk is None:
@@ -1373,7 +1385,7 @@ class StemWorker:
             entry = finalized.disk.find(start)
         if entry is None:
             return None
-        complete = finalized.disk.read(entry)
+        complete = finalized.disk.read(entry, overlap_only=overlap_only)
         if complete is None:
             with self._condition:
                 finalized.disk.forget(entry)
@@ -1412,7 +1424,7 @@ class StemWorker:
                 complete = first_complete
                 first_complete = None
             elif finalized is not None and (not preroll or overlap_only is None):
-                complete = self._read_finalized(finalized, start, source)
+                complete = self._read_finalized(finalized, start, source, overlap_only=preroll)
                 if preroll and complete is not None:
                     overlap_only, complete = complete[2], None
             self._check(command)

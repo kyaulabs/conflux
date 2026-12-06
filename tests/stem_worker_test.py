@@ -1239,12 +1239,24 @@ class WorkerTest(unittest.TestCase):
         np.testing.assert_array_equal(second["samples"], reference[1])
         self.collect(worker, replay)
 
-        # Invalidate one archived hop. Its exact predecessor overlap remains usable.
+        # Corrupt the body only. The independently verified overlap still
+        # contributes to a later preroll, while full-hop replay rejects it.
         from tools.stems.worker import _REPLAY_ALIGNMENT, _REPLAY_STRIDE
+        entry = disk.find(wanted)
+        expected_overlap = disk.read(entry)[2]
         slot_offset = disk._slot(wanted) * _REPLAY_STRIDE
+        body_offset = slot_offset + disk._block_length(expected_overlap.nbytes)
         with memoryview(disk.buffer) as workspace:
             workspace[:_REPLAY_ALIGNMENT] = b"\xa5" * _REPLAY_ALIGNMENT
+            self.assertEqual(os.pwritev(disk.fd, [workspace[:_REPLAY_ALIGNMENT]], body_offset), _REPLAY_ALIGNMENT)
+        self.assertIsNone(disk.read(entry))
+        _, samples, overlap = disk.read(entry, overlap_only=True)
+        self.assertIsNone(samples)
+        np.testing.assert_array_equal(overlap, expected_overlap)
+        with memoryview(disk.buffer) as workspace:
+            workspace[:_REPLAY_ALIGNMENT] = b"\x5a" * _REPLAY_ALIGNMENT
             self.assertEqual(os.pwritev(disk.fd, [workspace[:_REPLAY_ALIGNMENT]], slot_offset), _REPLAY_ALIGNMENT)
+        self.assertIsNone(disk.read(entry, overlap_only=True))
         replay = worker.seek(frame)
         repaired = self.event(worker, "chunk", replay)
         next_chunk = self.event(worker, "chunk", replay)
@@ -1296,9 +1308,19 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(pending["window_start_frame"], target + HOP)
         self.assertTrue(backend.wait_call(pending["request_id"]))
         calls = backend.calls
+        preadv = os.preadv
+        replay_reads = []
+
+        def record_replay_read(fd, buffers, offset):
+            if fd == disk.fd:
+                replay_reads.append(sum(len(buffer) for buffer in buffers))
+            return preadv(fd, buffers, offset)
+
         try:
-            recovery = worker.seek(frame)
-            replay = self.event(worker, "chunk", recovery, timeout=1)
+            with patch("tools.stems.worker.os.preadv", new=record_replay_read):
+                recovery = worker.seek(frame)
+                replay = self.event(worker, "chunk", recovery, timeout=1)
+            self.assertEqual(sum(replay_reads), disk._block_length(OVERLAP * len(STEMS) * CHANNELS * 4))
             self.assertEqual(worker.statistics()["inflight"]["request_id"], pending["request_id"])
             self.assertEqual(backend.calls, calls)
             self.assertEqual(replay["request_id"], steady["request_id"])
