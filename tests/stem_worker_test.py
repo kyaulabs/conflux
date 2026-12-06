@@ -1270,6 +1270,32 @@ class WorkerTest(unittest.TestCase):
         self.assertIsNone(disk.fd)
         self.assertEqual(list(self.root.glob("*replay*")), [raw])
 
+    def test_repeated_early_seek_reuses_its_own_disk_range(self):
+        raw = self.root / "earlier-disk-replay.f32"
+        frames = 75 * HOP
+        np.resize(self.audio, (frames, CHANNELS)).astype("<f4").tofile(raw)
+        worker, _ = self.worker(max_ready=1, _finalized_replay=True, _replay_directory=self.root)
+        self.event(worker, "chunk", worker.load_f32(raw))
+        late = worker.seek(45 * HOP + 17)
+        self.event(worker, "complete", late, timeout=8)
+        if worker._finalized_hops.disk.fd is None:
+            self.skipTest("Test filesystem lacks anonymous direct I/O")
+
+        def replay_early(require_reuse):
+            start = 3 * HOP + 17
+            generation = worker.seek(start)
+            hashes = []
+            for window in range(3, 24):
+                chunk = self.event(worker, "chunk", generation)
+                self.assertEqual(chunk["frame_start"], max(start, window * HOP))
+                if require_reuse:
+                    self.assertTrue(chunk.get("inference_reused", False), f"recomputed early hop {window}")
+                hashes.append(hashlib.sha256(chunk["samples"].tobytes()).digest())
+            return hashes
+
+        first = replay_early(require_reuse=False)
+        self.assertEqual(replay_early(require_reuse=True), first)
+
     def test_opening_rewind_preserves_future_hop_only_on_disk(self):
         from tools.stems.worker import _FINALIZED_HOPS, _REPLAY_SLOTS
 

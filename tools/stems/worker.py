@@ -523,17 +523,20 @@ class _ReplayFile:
         if self.entries.get(entry.start) is entry:
             del self.entries[entry.start]
 
-    def begin_write(self, start, resident):
+    def begin_write(self, start, resident, *, preserve_forward):
         if self.unavailable or start in self.entries:
             return None
+        preferred = start // HOP % _REPLAY_SLOTS
         if len(self.entries) < _REPLAY_SLOTS:
             occupied = {entry.slot for entry in self.entries.values()}
+            if preferred not in occupied:
+                return preferred
             return next(slot for slot in range(_REPLAY_SLOTS) if slot not in occupied)
-        # A rewind can fill a long gap before it reaches completed audio.
-        # Reuse the oldest past or memory-backed slot before overwriting any
-        # future hop that exists only on disk.
+        # The usual rolling slot follows an arbitrary seek. A restart from
+        # the opening can instead protect future hops that exist only on disk.
         for frame, entry in self.entries.items():
-            if frame < start or frame in resident:
+            can_replace = (frame < start or frame in resident) if preserve_forward else entry.slot == preferred
+            if can_replace:
                 del self.entries[frame]
                 return entry.slot
         return None
@@ -1516,7 +1519,8 @@ class StemWorker:
                             self._weighted_overlaps.pop(start, None)
                             self._trim_replay_cache_locked()
                         if finalized.disk is not None:
-                            archive_slot = finalized.disk.begin_write(start, finalized.hops)
+                            archive_slot = finalized.disk.begin_write(
+                                start, finalized.hops, preserve_forward=command.start == 0)
                     else:
                         self._remember_window_locked(start, source, request_id, weighted)
                     self._retire_inference_locked(request_id)
