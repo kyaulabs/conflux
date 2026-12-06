@@ -1371,13 +1371,16 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
               "Master stopped during cue endpoint suspension");
         const auto routing = controller.audioRouting();
         require(controller.outputReady() && !routing["cueReady"].toBool() &&
-                routing["cueError"].toString().isEmpty() && stereoSinkPorts(controller, cue) == cuePorts &&
+                routing["cueLabel"].toString() == "CUE WAITING" && routing["cueError"].toString().isEmpty() &&
+                stereoSinkPorts(controller, cue) == cuePorts &&
                 cue.processed(0) == heldCueFrames[0] && cue.processed(1) == heldCueFrames[1] &&
                 controller.recording()["acceptedFrames"].toULongLong() >= recordedBeforeSuspend + 4096,
                 "Suspended cue clears readiness and preserves endpoint identity, master and recording");
         cue.setActive(true);
         await([&] {
-            return controller.audioState().cueReady && controller.audioRouting()["cueReady"].toBool() &&
+            const auto route = controller.audioRouting();
+            return controller.audioState().cueReady && route["cueReady"].toBool() &&
+                route["cueLabel"].toString() == "CUE ROUTED" &&
                 cue.processed(0) > heldCueFrames[0] && cue.processed(1) > heldCueFrames[1];
         }, "Resuming the same cue endpoint did not restore readiness without routing changes");
         require(controller.completedSessions() == sessions + 1 && controller.recording()["path"].toString() == boostPath,
@@ -1430,7 +1433,12 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
                 queuedAudioState.outputFrame == beforeCueRemoval.outputFrame &&
                 route["masterReady"].toBool() && !route["cueReady"].toBool(),
                 "Refreshing the removed headphone route clears cue readiness before the queued audio state drains");
+        const auto cueFaultLabel = route["cueLabel"].toString();
+        require(cueFaultLabel == "CUE MISSING" || cueFaultLabel == "CUE MUTED",
+                "A removed cue route exposes the endpoint or link fault before the audio snapshot drains");
         detail["cue_unrouted_before_audio_state_drain"] = true;
+        detail["cue_route_feedback"] = QJsonObject{{"suspended", "CUE WAITING"},
+            {"resumed", "CUE ROUTED"}, {"removed", cueFaultLabel}};
         require(save(detailPath, detail), "Bounded EQ controller/sample evidence is retained");
         controller.shutdown(); observations["eq_controller"] = detail;
     } catch (const std::exception& error) {

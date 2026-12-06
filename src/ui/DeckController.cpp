@@ -492,9 +492,30 @@ QVariantMap DeckController::audioRouting() const
     QVariantList defaultMasterPorts;
     if (const auto& pair = routingSnapshot_.defaultMaster)
         defaultMasterPorts = {portKey(pair->left), portKey(pair->right)};
+    const bool cueReady = ready_ && state_.cueReady && routingSnapshot_.cueReady;
+    const auto cueStatus = routingSnapshot_.cueStatus;
+    using audio::CueRouteStatus;
+    QString cueLabel, cueDescription;
+    if (cueReady) {
+        cueLabel = tr("CUE ROUTED");
+        cueDescription = tr("Separate headphone output is ready.");
+    } else if (!routingConfig_.cue) {
+        cueLabel = tr("CUE UNROUTED");
+        cueDescription = tr("Choose separate headphone outputs in Audio / Rec. Cue is silent.");
+    } else if (cueStatus == CueRouteStatus::MissingEndpoint) {
+        cueLabel = tr("CUE MISSING");
+        cueDescription = tr("Headphone output disconnected. Reconnect it and reselect the outputs. Cue is silent.");
+    } else if (cueStatus == CueRouteStatus::InvalidSelection || cueStatus == CueRouteStatus::LinkError ||
+               cueStatus == CueRouteStatus::UnexpectedLink) {
+        cueLabel = tr("CUE MUTED");
+        cueDescription = tr("Headphone routing failed. Check Audio / Rec. Cue is silent.");
+    } else {
+        cueLabel = tr("CUE WAITING");
+        cueDescription = tr("Waiting for headphone output. Cue is silent.");
+    }
     return {{"ports", ports}, {"defaultMasterPorts", defaultMasterPorts},
         {"masterReady", ready_ && routingSnapshot_.masterReady},
-        {"cueReady", ready_ && state_.cueReady && routingSnapshot_.cueReady},
+        {"cueReady", cueReady}, {"cueLabel", cueLabel}, {"cueDescription", cueDescription},
         {"masterLeft", routingConfig_.master ? portKey(routingConfig_.master->left) : QString{}},
         {"masterRight", routingConfig_.master ? portKey(routingConfig_.master->right) : QString{}},
         {"cueLeft", routingConfig_.cue ? portKey(routingConfig_.cue->left) : QString{}},

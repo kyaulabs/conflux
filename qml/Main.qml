@@ -1413,8 +1413,9 @@ ApplicationWindow {
                     }
                     Label {
                         objectName: "routingStatus"
-                        text: "Master " + (deckController.audioRouting.masterReady ? "ready" : "unavailable")
-                              + " · Cue " + (deckController.audioRouting.cueReady ? "ready" : "unrouted")
+                        text: (deckController.audioRouting.masterReady ? qsTr("Master ready") : qsTr("Master unavailable"))
+                              + " · " + deckController.audioRouting.cueLabel
+                        Accessible.description: deckController.audioRouting.cueDescription
                         color: Brand.ConfluxTheme.text
                         Layout.fillWidth: true
                     }

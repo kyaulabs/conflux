@@ -119,7 +119,8 @@ public:
         routing_ = {{"ports", ports}, {"masterReady", false}, {"cueReady", false},
                     {"masterLeft", ""}, {"masterRight", ""}, {"cueLeft", ""}, {"cueRight", ""},
                     {"defaultSink", "Laptop Speakers"},
-                    {"defaultMasterPorts", QVariantList{"port1", "port2"}}, {"masterError", ""}, {"cueError", ""}};
+                    {"defaultMasterPorts", QVariantList{"port1", "port2"}}, {"masterError", ""}, {"cueError", ""},
+                    {"cueLabel", "CUE UNROUTED"}, {"cueDescription", "Choose separate headphone outputs in Audio / Rec. Cue is silent."}};
         recording_ = {{"status", "Idle"}, {"path", ""}, {"error", ""}, {"active", false},
                       {"acceptedFrames", 0}, {"writtenFrames", 0}, {"overflowFrames", 0}};
         preparation_ = {{"status", "Idle"}, {"deck", -1}, {"name", ""},
@@ -182,7 +183,20 @@ public:
     }
     void setBusy(bool value) { busy_ = value; emit stateChanged(); }
     void setReady(bool value) { ready_ = value; emit stateChanged(); }
-    void setCueRouteReady(bool value) { routing_["cueReady"] = value; emit stateChanged(); }
+    void setCueRouteFeedback(const QString& label, const QString& description, bool ready)
+    {
+        routing_["cueReady"] = ready;
+        routing_["cueLabel"] = label;
+        routing_["cueDescription"] = description;
+        emit stateChanged();
+    }
+    void setCueRouteReady(bool value)
+    {
+        if (value)
+            setCueRouteFeedback("CUE ROUTED", "Separate headphone output is ready.", true);
+        else
+            setCueRouteFeedback("CUE UNROUTED", "Choose separate headphone outputs in Audio / Rec. Cue is silent.", false);
+    }
     void setError(const QString& value) { error_ = value; emit stateChanged(); }
     void setCueAccepted(bool value) { acceptCue_ = value; }
     void setJogAccepted(bool value) { acceptJog_ = value; }
@@ -6690,6 +6704,44 @@ private slots:
         QCOMPARE(updatedRight->childItems()[1]->height(), 0.0);
         QVERIFY(!updatedLeft->childItems()[2]->isVisible() && !updatedRight->childItems()[2]->isVisible());
         QCOMPARE(ui_->endpoint.calls.size(), 0);
+    }
+
+    void mixerAndAudioSettingsReportCueRouteChanges()
+    {
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.snapshotDeck(0, {{"cueSelected", true}});
+        auto* cueA = ui_->item("deck0CueSelect");
+        auto* cueB = ui_->item("deck1CueSelect");
+        QVERIFY(cueA && cueB);
+        const auto* a11yA = QAccessible::queryAccessibleInterface(cueA);
+        const auto* a11yB = QAccessible::queryAccessibleInterface(cueB);
+        QVERIFY(a11yA && a11yB);
+
+        QVERIFY(ui_->openAudioSettings());
+        auto* settings = ui_->item("routingStatus");
+        QVERIFY(settings);
+        ui_->endpoint.calls.clear();
+        const auto verify = [&](const QString& label, const QString& detail, bool ready) {
+            ui_->endpoint.setCueRouteFeedback(label, detail, ready);
+            QTRY_VERIFY(settings->property("text").toString().contains(label));
+            const auto* indicator = ui_->item("cueRouteFeedback");
+            QVERIFY(indicator);
+            QCOMPARE(indicator->property("text").toString(), label);
+            QVERIFY(a11yA->text(QAccessible::Description).contains(detail));
+            QVERIFY(a11yB->text(QAccessible::Description).contains(detail));
+            QVERIFY(a11yA->state().checked);
+            QVERIFY(!a11yB->state().checked);
+        };
+        verify("CUE WAITING", "Waiting for headphone output. Cue is silent.", false);
+        verify("CUE ROUTED", "Separate headphone output is ready.", true);
+        verify("CUE MISSING", "Headphone output disconnected. Reconnect it and reselect the outputs. Cue is silent.", false);
+        verify("CUE MUTED", "Headphone routing failed. Check Audio / Rec. Cue is silent.", false);
+        verify("CUE ROUTED", "Separate headphone output is ready.", true);
+        verify("CUE UNROUTED", "Choose separate headphone outputs in Audio / Rec. Cue is silent.", false);
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
     void audioSettingsRejectIncompleteOrDuplicatePairsAndRouteKeys()
