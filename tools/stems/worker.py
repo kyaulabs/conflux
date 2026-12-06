@@ -1375,7 +1375,6 @@ class StemWorker:
     def _weighted_for_window(self, command, source, start, target_window, preroll, cached):
         if (cached is not None and cached[0] is source
                 and _signature(source.path) == source.signature):
-            self._flush_replay()
             _, request_id, weighted = cached
             return request_id, weighted, time.monotonic(), {"inference_reused": True}
         pending = self._pending_inference
@@ -1554,7 +1553,6 @@ class StemWorker:
                      "overlap_ms": (ready - overlap_started) * 1000,
                      "hop_service_ms": (ready - service_started) * 1000,
                      "control_latency_ms": (ready - command.issued) * 1000}
-            archive_slot = None
             with self._condition:
                 if self._closed or self._command != command:
                     raise _Superseded
@@ -1576,9 +1574,6 @@ class StemWorker:
                             self._weighted_windows.pop(start, None)
                             self._weighted_overlaps.pop(start, None)
                             self._trim_replay_cache_locked()
-                        if finalized.disk is not None:
-                            archive_slot = finalized.disk.begin_write(
-                                start, finalized.hops, preserve_forward=command.start == 0)
                     else:
                         self._remember_window_locked(start, source, request_id, weighted)
                     self._retire_inference_locked(request_id)
@@ -1587,10 +1582,18 @@ class StemWorker:
                 self._ready_high_water = max(self._ready_high_water, len(self._chunks))
                 event["ready_queue_depth"] = len(self._chunks)
                 self._condition.notify_all()
-            if archive_slot is not None:
-                assert self._deferred_replay is None
-                self._deferred_replay = (
-                    finalized, source, (archive_slot, start, request_id, completed_hop, overlap_tail))
+            if completed_hop is not None and finalized.disk is not None:
+                # A cached successor can complete a seek's playback reserve.
+                # Publish it before draining the preceding archive write.
+                self._flush_replay()
+                with self._condition:
+                    if self._closed or finalized.source is not source:
+                        raise _Superseded
+                    archive_slot = finalized.disk.begin_write(
+                        start, finalized.hops, preserve_forward=command.start == 0)
+                    if archive_slot is not None:
+                        self._deferred_replay = (
+                            finalized, source, (archive_slot, start, request_id, completed_hop, overlap_tail))
         self._flush_replay()
         self._check(command)
         self._emit("complete", command.generation, source_id=source.identity,

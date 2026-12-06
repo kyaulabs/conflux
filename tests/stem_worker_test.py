@@ -1342,6 +1342,59 @@ class WorkerTest(unittest.TestCase):
                 self.assertEqual(entry.request_id, ready["request_id"])
                 self.assertIsNone(worker._finalized_hops.disk.fd)
 
+    def test_seek_publishes_cached_successor_before_previous_archive_write(self):
+        from tools.stems.worker import _ReplayFile
+
+        raw = self.root / "seek-cached-successor.f32"
+        np.resize(self.audio, (3 * HOP, CHANNELS)).astype("<f4").tofile(raw)
+        reference, _ = self.worker()
+        expected = self.collect(reference, reference.load_f32(raw))
+        reference.close()
+
+        worker, backend = self.worker(max_ready=1, _finalized_replay=True,
+                                      _replay_directory=self.root)
+        offset = OVERLAP + 17
+        initial = worker.load_f32(raw, start_frame=2 * HOP + offset)
+        clipped, = self.collect(worker, initial)
+        self.assertEqual(backend.calls, 1)
+
+        allow_archive = threading.Event()
+        archived = []
+        write = _ReplayFile.write
+
+        def delayed_archive(disk, slot, start, request, *payload):
+            if start == HOP and not allow_archive.wait(5):
+                raise TimeoutError("test did not release the previous replay archive")
+            entry = write(disk, slot, start, request, *payload)
+            if entry is not None:
+                archived.append(entry.start)
+            return entry
+
+        with patch.object(_ReplayFile, "write", new=delayed_archive):
+            beginning = worker.seek(0)
+            self.event(worker, "chunk", beginning)
+            with worker._condition:
+                self.assertTrue(worker._condition.wait_for(lambda: bool(worker._chunks), timeout=4))
+                self.assertEqual(worker._chunks[0]["frame_start"], HOP)
+                seek = worker.seek(HOP + offset)
+            try:
+                first = self.event(worker, "chunk", seek, timeout=1)
+                successor = self.event(worker, "chunk", seek, timeout=1)
+                self.assertEqual(first["frame_start"], HOP + offset)
+                self.assertEqual(successor["frame_start"], 2 * HOP)
+                self.assertEqual(successor["request_id"], clipped["request_id"])
+                self.assertTrue(first["inference_reused"])
+                self.assertTrue(successor["inference_reused"])
+                np.testing.assert_array_equal(first["samples"], expected[1]["samples"][:, offset:])
+                np.testing.assert_array_equal(successor["samples"], expected[2]["samples"])
+            finally:
+                allow_archive.set()
+            self.event(worker, "complete", seek)
+            worker.close()
+        self.assertEqual(backend.calls, 3)
+        self.assertEqual(archived, [HOP, 2 * HOP])
+        self.assertIsNone(worker._finalized_hops.disk.fd)
+
     def test_replay_file_recovers_evicted_audio(self):
         raw = self.root / "file-replay.f32"
         np.resize(self.audio, (28 * HOP - 7, CHANNELS)).astype("<f4").tofile(raw)
