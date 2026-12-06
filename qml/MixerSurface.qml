@@ -184,8 +184,17 @@ Rectangle {
                                 if (enabled)
                                     root.controller.toggleCueSelected(strip.audioDeck)
                             }
-                            onClicked: requestSelection()
                             property int heldCueKey: 0
+                            property bool nativePressOwned: false
+                            onPressed: nativePressOwned = heldCueKey === 0
+                            onCanceled: nativePressOwned = false
+                            onClicked: {
+                                // A native press that overlapped Enter stays unowned through release.
+                                const ownsGesture = nativePressOwned
+                                nativePressOwned = false
+                                if (ownsGesture)
+                                    requestSelection()
+                            }
                             function isCueEnterKey(key) {
                                 return key === Qt.Key_Return || key === Qt.Key_Enter
                             }
@@ -208,15 +217,22 @@ Rectangle {
                                     requestSelection()
                                 }
                             }
-                            onPressed: heldCueKey = 0
                             onActiveFocusChanged: { if (!activeFocus) heldCueKey = 0 }
-                            onEnabledChanged: { if (!enabled) heldCueKey = 0 }
+                            onEnabledChanged: {
+                                if (!enabled) {
+                                    heldCueKey = 0
+                                    nativePressOwned = false
+                                }
+                            }
                             Accessible.checkable: true
                             Accessible.name: "Deck " + strip.modelData.name + " headphone cue"
                             Accessible.description: "Select the pre-fader deck for the separate headphone output."
                             // Route the built-in actions through the acknowledged selection.
-                            function accessiblePressAction() { requestSelection() }
-                            function accessibleToggleAction() { requestSelection() }
+                            function accessiblePressAction() {
+                                if (!pressed && heldCueKey === 0)
+                                    requestSelection()
+                            }
+                            function accessibleToggleAction() { accessiblePressAction() }
                             contentItem: Text {
                                 text: headphoneCue.text
                                 horizontalAlignment: Text.AlignHCenter
