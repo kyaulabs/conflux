@@ -3046,6 +3046,58 @@ private slots:
         QTRY_VERIFY(!cancel->isEnabled());
     }
 
+    void announcesPreparationOutcomesWithoutMovingFocus()
+    {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+        static QList<QPair<QString, QString>> messages;
+        messages.clear();
+        const auto original = QAccessible::installUpdateHandler([](QAccessibleEvent* event) {
+            if (event->type() != QAccessible::Announcement)
+                return;
+            const auto* announcement = static_cast<QAccessibleAnnouncementEvent*>(event);
+            if (announcement->politeness() == QAccessible::AnnouncementPoliteness::Polite)
+                messages.append({event->object()->objectName(), announcement->message()});
+        });
+        const auto reset = qScopeGuard([original] { QAccessible::installUpdateHandler(original); });
+
+        QVERIFY(ui_->openLibrary(0));
+        auto* focus = ui_->window->activeFocusItem();
+        ui_->endpoint.setPreparation("Preparing", 0, true, false, "Track.wav");
+        ui_->endpoint.setPreparation("Installing", 0, false, true, "Track.wav");
+        QVERIFY(messages.isEmpty());
+        ui_->endpoint.setPreparation("Complete", 0, false, true, "Track.wav");
+        QCOMPARE(messages.size(), 1);
+        QCOMPARE(messages.last().first, QString("preparationStatus"));
+        QCOMPARE(messages.last().second, QString("Deck A preparation complete."));
+        QCOMPARE(ui_->window->activeFocusItem(), focus);
+        ui_->endpoint.setPreparation("Complete", 0, false, true, "Track.wav");
+        ui_->endpoint.setReady(true);
+        QCOMPARE(messages.size(), 1);
+
+        QTest::keyClick(ui_->window, Qt::Key_Escape);
+        QTRY_VERIFY(!ui_->object("libraryDrawer")->property("visible").toBool());
+        ui_->endpoint.setPreparation("Preparing", 1, true);
+        ui_->endpoint.setPreparation("Cancelling", 1);
+        QCOMPARE(messages.size(), 1);
+        ui_->endpoint.setPreparation("Cancelled", 1);
+        QCOMPARE(messages.size(), 2);
+        QCOMPARE(messages.last().first, QString("libraryOpen"));
+        QCOMPARE(messages.last().second, QString("Deck B preparation cancelled."));
+        ui_->endpoint.setPreparation("Reading cues", -1, true);
+        ui_->endpoint.setPreparation("Failed");
+        QCOMPARE(messages.size(), 3);
+        QCOMPARE(messages.last().second, QString("Library import failed."));
+        ui_->endpoint.setPreparation("Preparing", 0, true, false, "Track.wav");
+        ui_->endpoint.setPreparation("Complete", 0, false, true, "Track.wav");
+        QCOMPARE(messages.size(), 4);
+        QCOMPARE(messages.last().second, QString("Deck A preparation complete."));
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QVERIFY(ui_->warnings.isEmpty());
+#else
+        QSKIP("Qt does not expose accessibility announcements.");
+#endif
+    }
+
     void preparationTooltipShowsLiteralCueFilename()
     {
         const QString literal = "<img src='file:private'> Album & set "

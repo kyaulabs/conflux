@@ -158,6 +158,7 @@ ApplicationWindow {
                 Accessible.name: "Manual control on both decks"
             }
             Button {
+                id: libraryButton
                 text: "LIBRARY"
                 objectName: "libraryOpen"
                 font.family: Brand.ConfluxTheme.displayFont
@@ -171,6 +172,30 @@ ApplicationWindow {
                     border.color: parent.activeFocus ? Brand.ConfluxTheme.primary : Brand.ConfluxTheme.controlBorder
                 }
                 Accessible.name: "Open local file library (Control O)"
+                readonly property string preparationState: library.preparation.status || ""
+                onPreparationStateChanged: {
+                    const announcer = library.opened ? preparationStatus : libraryButton
+                    if (!announcer || typeof announcer.Accessible.announce !== "function")
+                        return
+                    const deck = library.preparation.deck
+                    const target = deck === 0 ? qsTr("Deck A preparation")
+                                 : deck === 1 ? qsTr("Deck B preparation") : qsTr("Library import")
+                    let message
+                    switch (preparationState) {
+                    case "Complete":
+                        message = qsTr("%1 complete.").arg(target)
+                        break
+                    case "Failed":
+                        message = qsTr("%1 failed.").arg(target)
+                        break
+                    case "Cancelled":
+                        message = qsTr("%1 cancelled.").arg(target)
+                        break
+                    default:
+                        return
+                    }
+                    announcer.Accessible.announce(message, Accessible.Polite)
+                }
             }
             Button {
                 id: audioSettingsButton
