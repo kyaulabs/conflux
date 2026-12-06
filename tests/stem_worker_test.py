@@ -1204,6 +1204,49 @@ class WorkerTest(unittest.TestCase):
         for expected, received in zip(original, replay, strict=True):
             np.testing.assert_array_equal(expected["samples"], received["samples"])
 
+    def test_replay_write_counts_toward_service_when_queue_has_room(self):
+        from tools.stems.worker import _ReplayFile
+
+        raw = self.root / "replay-demand-time.f32"
+        np.resize(self.audio, (3 * HOP + 7, CHANNELS)).astype("<f4").tofile(raw)
+        for consume_during_archive in (True, False):
+            with self.subTest(consume_during_archive=consume_during_archive):
+                archive_entered = threading.Event()
+                allow_return = threading.Event()
+                archive_returning = threading.Event()
+
+                def stall(*_):
+                    archive_entered.set()
+                    if not allow_return.wait(3):
+                        raise TimeoutError("test did not release the replay write")
+                    archive_returning.set()
+                    return None  # Model a slow optional write that cannot be stored.
+
+                worker, _ = self.worker(max_ready=1, _finalized_replay=True, _replay_directory=self.root)
+                with patch.object(_ReplayFile, "write", new=stall):
+                    generation = worker.load_f32(raw)
+                    first = self.event(worker, "chunk", generation)
+                    self.assertEqual(first["frame_start"], 0)
+                    self.assertTrue(archive_entered.wait(3))
+                    try:
+                        if consume_during_archive:
+                            second = self.event(worker, "chunk", generation)
+                        self.assertFalse(archive_returning.wait(.1))
+                    finally:
+                        allow_return.set()
+                    self.assertTrue(archive_returning.wait(3))
+                    if not consume_during_archive:
+                        second = self.event(worker, "chunk", generation)
+                    third = self.event(worker, "chunk", generation)
+                    self.assertEqual((second["frame_start"], third["frame_start"]), (HOP, 2 * HOP))
+                    worker.close()
+
+                dequeued_at = second["ready_at"] + second["queue_delay_ms"] / 1000
+                service_started = third["ready_at"] - third["hop_service_ms"] / 1000
+                self.assertAlmostEqual(service_started, dequeued_at, delta=.03)
+                if consume_during_archive:
+                    self.assertGreater(third["hop_service_ms"], 95)
+
     def test_replay_file_recovers_evicted_audio(self):
         raw = self.root / "file-replay.f32"
         np.resize(self.audio, (28 * HOP - 7, CHANNELS)).astype("<f4").tofile(raw)
