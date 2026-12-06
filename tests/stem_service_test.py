@@ -1058,6 +1058,109 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(second, first)
         self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
 
+    def test_seek_keeps_verified_pcm_when_earlier_fault_is_about_to_publish(self):
+        fault_received, publish_fault, start_replacement = (threading.Event() for _ in range(3))
+        allow_replacement = threading.Event()
+        original_calls, replacement_calls = [], []
+
+        class Backend:
+            def __init__(self, calls):
+                self.calls = calls
+                self.closed = False
+
+            def start(self):
+                if self.calls is replacement_calls:
+                    start_replacement.set()
+                    if not allow_replacement.wait(6):
+                        raise TimeoutError("test did not release replacement startup")
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                self.calls.append(request_id)
+                if request_id == 3:
+                    raise RuntimeError("injected failure before seek")
+                return np.repeat(samples[None], len(STEMS), axis=0), {"elapsed_ms": 1.0}
+
+            def close(self):
+                self.closed = True
+
+            def abort(self):
+                publish_fault.set()
+                allow_replacement.set()
+
+        class HoldFaultWorker(StemWorker):
+            def _wait_inference(self, *args, **kwargs):
+                try:
+                    return super()._wait_inference(*args, **kwargs)
+                except RuntimeError as error:
+                    if str(error) == "injected failure before seek":
+                        fault_received.set()
+                        if not publish_fault.wait(6):
+                            raise TimeoutError("test did not release the already received fault") from error
+                    raise
+
+        original, replacement = Backend(original_calls), Backend(replacement_calls)
+        backends = iter((original, replacement))
+
+        def factory(*args, **kwargs):
+            return HoldFaultWorker(*args, **(kwargs | {"_backend_factory": lambda *_: next(backends)}))
+
+        frames = 2 * HOP + OVERLAP + 137
+        harness = Harness(self, frames=frames, worker_factory=factory).start()
+        try:
+            harness.event("ready")
+            load = harness.event("accepted", identifier=harness.send("load", frame=0))
+            setup = harness.event("runtime")
+            harness.event("source")
+            first = harness.event("chunk")
+            harness.event("accepted", identifier=harness.ack(first))
+            second = harness.event("chunk")
+            self.assertEqual((second["generation"], second["frame_start"], second["request_id"]),
+                             (load["generation"], HOP, 2))
+            saved = np.fromfile(harness.directory / second["file"], dtype="<f4").reshape(len(STEMS), HOP, CHANNELS)
+            self.assertEqual(hashlib.sha256(saved.tobytes()).hexdigest(), second["sha256"])
+            harness.event("accepted", identifier=harness.ack(second))
+            self.assertTrue(fault_received.wait(3))
+
+            frame = HOP + 17
+            seek = harness.event("accepted", identifier=harness.send("seek", frame=frame))
+            generation = seek["generation"]
+            publish_fault.set()
+
+            self.assertEqual(harness.event("source", timeout=2)["generation"], generation)
+            replay = harness.event("chunk")
+            self.assertEqual((replay["generation"], replay["frame_start"], replay["request_id"]),
+                             (generation, frame, second["request_id"]))
+            self.assertTrue(replay["inference_reused"])
+            self.assertFalse(allow_replacement.is_set())
+            self.assertTrue(original.closed)
+            leaf = harness.directory / replay["file"]
+            expected_bytes = saved[:, 17:].tobytes()
+            self.assertEqual(leaf.read_bytes(), expected_bytes)
+            self.assertTrue(start_replacement.wait(3))
+            allow_replacement.set()
+            restarted = harness.event("runtime")
+            self.assertEqual((restarted["worker_generation"], restarted["replaces_generation"]),
+                             (generation, load["generation"]))
+            self.assertEqual(restarted["ready"], setup["ready"])
+            self.assertEqual(leaf.read_bytes(), expected_bytes)
+            harness.event("accepted", identifier=harness.ack(replay))
+
+            suffix = harness.event("chunk")
+            self.assertEqual((suffix["generation"], suffix["frame_start"], suffix["request_id"]),
+                             (generation, 2 * HOP, 4))
+            samples = np.fromfile(harness.directory / suffix["file"], dtype="<f4").reshape(len(STEMS), -1, CHANNELS)
+            expected = np.broadcast_to(harness.audio[2 * HOP:], samples.shape)
+            np.testing.assert_allclose(samples, expected, atol=5e-7, rtol=0)
+            harness.event("accepted", identifier=harness.ack(suffix))
+            self.assertEqual(harness.event("complete")["generation"], generation)
+            self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+            self.assertEqual(original_calls, [1, 2, 3])
+            self.assertEqual(replacement_calls, [4])
+        finally:
+            publish_fault.set()
+            allow_replacement.set()
+
     def test_obsolete_failure_after_cached_completion_keeps_the_rewind_bit_exact(self):
         entered, release, reaped = threading.Event(), threading.Event(), threading.Event()
         restart_entered, restart_release = threading.Event(), threading.Event()

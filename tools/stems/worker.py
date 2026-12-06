@@ -1671,12 +1671,18 @@ class StemWorker:
                             return
                         continue
                     with self._condition:
-                        if self._command == command:
+                        latest = self._command
+                        # A seek can arrive after the native fault is received
+                        # but before it is published. Keep that seek's PCM.
+                        keep_completed = (self._runtime_pin is not None and latest is not None
+                                          and latest.generation > command.generation
+                                          and latest.source_generation == command.source_generation)
+                        if latest == command:
                             self._source_id = None
                             self._chunks.clear()
                         self._emit_locked("error", command.generation, message=str(error),
                                           source_path=str(command.path))
-                    if not self._drop_runtime():
+                    if not self._drop_runtime(keep_completed=keep_completed):
                         return
         finally:
             try:
