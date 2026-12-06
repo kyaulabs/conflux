@@ -489,6 +489,7 @@ REPLAY_DISK_BYTES = _REPLAY_SLOTS * _REPLAY_STRIDE + _REPLAY_ALIGNMENT
 
 @dataclass(frozen=True)
 class _ReplaySlot:
+    slot: int
     start: int
     request_id: int
     frames: int
@@ -515,27 +516,30 @@ class _ReplayFile:
     def clear(self):
         self.entries.clear()
 
-    @staticmethod
-    def _slot(start):
-        return start // HOP % _REPLAY_SLOTS
-
     def find(self, start):
-        entry = self.entries.get(self._slot(start))
-        return entry if entry is not None and entry.start == start else None
+        return self.entries.get(start)
 
     def forget(self, entry):
-        slot = self._slot(entry.start)
-        if self.entries.get(slot) is entry:
-            del self.entries[slot]
+        if self.entries.get(entry.start) is entry:
+            del self.entries[entry.start]
 
-    def begin_write(self, start):
-        if self.unavailable or self.find(start) is not None:
-            return False
-        self.entries.pop(self._slot(start), None)
-        return True
+    def begin_write(self, start, resident):
+        if self.unavailable or start in self.entries:
+            return None
+        if len(self.entries) < _REPLAY_SLOTS:
+            occupied = {entry.slot for entry in self.entries.values()}
+            return next(slot for slot in range(_REPLAY_SLOTS) if slot not in occupied)
+        # A rewind can fill a long gap before it reaches completed audio.
+        # Reuse the oldest past or memory-backed slot before overwriting any
+        # future hop that exists only on disk.
+        for frame, entry in self.entries.items():
+            if frame < start or frame in resident:
+                del self.entries[frame]
+                return entry.slot
+        return None
 
     def remember(self, entry):
-        self.entries[self._slot(entry.start)] = entry
+        self.entries[entry.start] = entry
 
     def _open(self):
         allocation = _REPLAY_SLOTS * _REPLAY_STRIDE
@@ -560,7 +564,7 @@ class _ReplayFile:
         overlap_bytes = OVERLAP * _REPLAY_FRAME_BYTES
         total = overlap_bytes if overlap_only else (OVERLAP + entry.frames) * _REPLAY_FRAME_BYTES
         payload = bytearray(total)
-        base = self._slot(entry.start) * _REPLAY_STRIDE
+        base = entry.slot * _REPLAY_STRIDE
         try:
             with memoryview(self.buffer) as workspace:
                 for offset in range(0, total, _REPLAY_TRANSFER_BYTES):
@@ -586,7 +590,7 @@ class _ReplayFile:
         body.setflags(write=False)
         return entry.request_id, body, tail
 
-    def write(self, start, request_id, samples, tail):
+    def write(self, slot, start, request_id, samples, tail):
         if self.fd is None:
             try:
                 self._open()
@@ -594,7 +598,7 @@ class _ReplayFile:
                 return None
         with memoryview(tail).cast("B") as overlap, memoryview(samples).cast("B") as body:
             total = len(overlap) + len(body)
-            base = self._slot(start) * _REPLAY_STRIDE
+            base = slot * _REPLAY_STRIDE
             overlap_digest, samples_digest = hashlib.sha256(), hashlib.sha256()
             try:
                 with memoryview(self.buffer) as workspace:
@@ -614,7 +618,7 @@ class _ReplayFile:
                             return None
             except OSError:
                 return None
-        return _ReplaySlot(start, request_id, samples.shape[1], overlap_digest.digest(), samples_digest.digest())
+        return _ReplaySlot(slot, start, request_id, samples.shape[1], overlap_digest.digest(), samples_digest.digest())
 
     def close(self):
         if self.fd is not None:
@@ -1489,7 +1493,7 @@ class StemWorker:
                      "overlap_ms": (ready - overlap_started) * 1000,
                      "hop_service_ms": (ready - service_started) * 1000,
                      "control_latency_ms": (ready - command.issued) * 1000}
-            archive = False
+            archive_slot = None
             with self._condition:
                 if self._closed or self._command != command:
                     raise _Superseded
@@ -1511,7 +1515,8 @@ class StemWorker:
                             self._weighted_windows.pop(start, None)
                             self._weighted_overlaps.pop(start, None)
                             self._trim_replay_cache_locked()
-                        archive = finalized.disk is not None and finalized.disk.begin_write(start)
+                        if finalized.disk is not None:
+                            archive_slot = finalized.disk.begin_write(start, finalized.hops)
                     else:
                         self._remember_window_locked(start, source, request_id, weighted)
                     self._retire_inference_locked(request_id)
@@ -1519,8 +1524,8 @@ class StemWorker:
                 self._ready_high_water = max(self._ready_high_water, len(self._chunks))
                 event["ready_queue_depth"] = len(self._chunks)
                 self._condition.notify_all()
-            if archive:
-                entry = finalized.disk.write(start, request_id, completed_hop, overlap_tail)
+            if archive_slot is not None:
+                entry = finalized.disk.write(archive_slot, start, request_id, completed_hop, overlap_tail)
                 with self._condition:
                     if entry is not None and not self._closed and finalized.source is source:
                         finalized.disk.remember(entry)
