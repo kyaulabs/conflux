@@ -1150,7 +1150,6 @@ class StemWorker:
     def _inference_for_window(self, command, source, start, preroll):
         retained = self._retained_target
         if self._matches_window(retained, command, source, start):
-            self._flush_replay()
             self._check(command)
             if _signature(source.path) != source.signature:
                 raise RuntimeError("stem source changed during seek preroll")
@@ -1168,8 +1167,8 @@ class StemWorker:
                 # A cached prefix can move playback beyond the original seek.
                 # Retire distant work when that prefix reaches its first miss.
                 self._cancel_distant_inference(command, pending, needed_start=start)
-            if pending is not None:
-                self._flush_replay()
+            # A matching reply can supply PCM immediately. Leave the optional
+            # write staged until publication or the next required native request.
             reply = self._wait_inference(command, adopt=matching, keep_pending=matching)
         except _Superseded:
             raise
