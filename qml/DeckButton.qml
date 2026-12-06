@@ -131,14 +131,26 @@ Item {
             if (enabled && control.accessibleToggle)
                 control.activateAccessiblePress()
         }
-        onClicked: control.clicked()
-        onPressed: { if (control.touchContactId < 0) control.beginPress() }
-        // The native button cannot release a keyboard or touch hold.
+        property bool nativeReleaseAccepted: false
+        onClicked: {
+            if (!nativeReleaseAccepted)
+                return
+            nativeReleaseAccepted = false
+            control.clicked()
+        }
+        onPressed: {
+            nativeReleaseAccepted = false
+            if (control.touchContactId < 0)
+                control.beginPress()
+        }
+        // Only the input that owns the press can release it and click.
         onReleased: {
-            if (control.touchContactId < 0 && control.heldKey === 0)
+            nativeReleaseAccepted = control.physicalPress && control.touchContactId < 0 && control.heldKey === 0
+            if (nativeReleaseAccepted)
                 control.finishPress(false)
         }
         onCanceled: {
+            nativeReleaseAccepted = false
             if (control.touchContactId < 0 && control.heldKey === 0)
                 control.requestCancel(control.holdAction && !control.available)
         }

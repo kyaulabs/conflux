@@ -1371,6 +1371,46 @@ private slots:
         QVERIFY(ui_->endpoint.calls.isEmpty());
     }
 
+    void browseRetainsEnterBindingDuringOtherInput_data()
+    {
+        QTest::addColumn<int>("secondaryKey");
+        QTest::newRow("mouse") << 0;
+        QTest::newRow("space") << int(Qt::Key_Space);
+    }
+
+    void browseRetainsEnterBindingDuringOtherInput()
+    {
+        QFETCH(int, secondaryKey);
+        auto* browse = ui_->item("deck1Browse");
+        auto* library = ui_->object("libraryDrawer");
+        QVERIFY(browse && library);
+        browse->forceActiveFocus();
+        QTRY_VERIFY(browse->hasActiveFocus());
+        auto* owner = browse->parentItem();
+        QVERIFY(owner);
+        QSignalSpy releases(owner, SIGNAL(released()));
+        QSignalSpy clicks(owner, SIGNAL(clicked()));
+        QVERIFY(releases.isValid() && clicks.isValid());
+
+        QTest::keyPress(ui_->window, Qt::Key_Return);
+        QVERIFY(owner->property("held").toBool());
+        if (secondaryKey) {
+            QTest::keyClick(ui_->window, Qt::Key(secondaryKey));
+        } else {
+            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(browse));
+        }
+        QCOMPARE(releases.size(), 0);
+        QCOMPARE(clicks.size(), 0);
+        QVERIFY(!library->property("visible").toBool());
+        QVERIFY(owner->property("held").toBool());
+
+        QTest::keyRelease(ui_->window, Qt::Key_Return);
+        QCOMPARE(releases.size(), 1);
+        QCOMPARE(clicks.size(), 1);
+        QTRY_VERIFY(library->property("opened").toBool());
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+    }
+
     void keyboardShortcutsAndModalFocusReturnWithoutAudioCommands()
     {
         ui_->endpoint.loadState(0); ui_->endpoint.loadState(1);
