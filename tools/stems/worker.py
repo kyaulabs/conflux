@@ -1434,6 +1434,16 @@ class StemWorker:
             elif entry is None:
                 finalized.disk.unavailable = True
 
+    def _flush_replay_needed_by_seek(self, command):
+        if self._deferred_replay is None:
+            return None
+        _, source, (_, start, _, _, _) = self._deferred_replay
+        if command.start >= source.frames or _window_contributes_to_seek(start // HOP, command.start):
+            started = time.monotonic()
+            self._flush_replay()
+            return started
+        return None
+
     def _produce(self, command, source, retained_service_started=None):
         if command.start >= source.frames:
             self._emit("complete", command.generation, source_id=source.identity,
@@ -1443,7 +1453,7 @@ class StemWorker:
         first_window = _first_contributing_window(command.start)
         finalized = self._finalized_hops if source.source_format == "f32le" else None
         # The first published hop owns its cache lookup and any required
-        # overlap window. Count adopted work from when this seek waits for it.
+        # overlap window. Include a required replay write or adopted work.
         first_service_started = (time.monotonic() if retained_service_started is None
                                  else retained_service_started)
         first_complete = self._read_finalized(finalized, target_window * HOP, source) if finalized is not None else None
@@ -1609,7 +1619,10 @@ class StemWorker:
                         # still running. Keep its result for a same-source seek.
                         self._wait_inference(recipient if obsolete else None)
                         continue
-                    retained_service_started = None
+                    # A seek that can use the staged hop must see it in the
+                    # replay cache. An unrelated cold seek can write it after
+                    # its first demanded inference has been dispatched.
+                    retained_service_started = self._flush_replay_needed_by_seek(command)
                     if self._pending_inference is not None:
                         cached_prefix, retain = self._seek_prefix_status(command)
                         if not cached_prefix:
@@ -1621,7 +1634,7 @@ class StemWorker:
                                 # successful reply for a contributing missing window.
                                 self._cancel_distant_inference(command, pending)
                                 reply = self._wait_inference(command, adopt=retain, keep_pending=retain)
-                                if retain and reply is not None:
+                                if retain and reply is not None and retained_service_started is None:
                                     retained_service_started = service_started
                             except _Superseded:
                                 raise
@@ -1642,8 +1655,10 @@ class StemWorker:
                     source = self._source(command)
                     self._produce(command, source, retained_service_started)
                 except _Superseded:
-                    # A same-source seek can still reuse the prior completed hop.
-                    self._flush_replay()
+                    with self._condition:
+                        latest = self._command
+                        if latest is None or latest.source_generation != command.source_generation:
+                            self._deferred_replay = None
                     continue
                 except Exception as error:
                     # A cached seek can reach EOF before unrelated work fails.

@@ -1259,6 +1259,38 @@ class WorkerTest(unittest.TestCase):
         self.assertAlmostEqual(service_started, dequeued_at, delta=.005)
         self.assertGreater(third["hop_service_ms"], 95)
 
+    def test_cold_seek_dispatches_before_unrelated_replay_write(self):
+        from tools.stems.worker import _ReplayFile
+
+        raw = self.root / "cold-seek-with-replay.f32"
+        np.resize(self.audio, (6 * HOP + 11, CHANNELS)).astype("<f4").tofile(raw)
+        preroll_dispatched = threading.Event()
+
+        class Runtime(FakeRuntime):
+            def infer(self, samples, request_id):
+                if request_id == 3:
+                    preroll_dispatched.set()
+                return super().infer(samples, request_id)
+
+        def write(disk, slot, start, request_id, *payload):
+            if start == HOP and not preroll_dispatched.wait(3):
+                raise TimeoutError("an unrelated replay write blocked seek preroll")
+            return None
+
+        worker, _ = self.worker(Runtime(), max_ready=1, _finalized_replay=True,
+                                _replay_directory=self.root)
+        with patch.object(_ReplayFile, "write", new=write):
+            initial = worker.load_f32(raw)
+            self.event(worker, "chunk", initial)
+            target = 5 * HOP + 17
+            with worker._condition:
+                self.assertTrue(worker._condition.wait_for(lambda: bool(worker._chunks), timeout=3))
+                self.assertEqual(worker._chunks[0]["frame_start"], HOP)
+                seek = worker.seek(target)
+            chunk = self.event(worker, "chunk", seek, timeout=6)
+            self.assertEqual((chunk["frame_start"], chunk["request_id"]), (target, 4))
+            worker.close()
+
     def test_replay_file_recovers_evicted_audio(self):
         raw = self.root / "file-replay.f32"
         np.resize(self.audio, (28 * HOP - 7, CHANNELS)).astype("<f4").tofile(raw)
