@@ -1118,6 +1118,7 @@ AudioReadResult PreparedPlayback::readUnmixedLive(std::uint64_t generation, std:
             live_->grant.load(std::memory_order_acquire) < live_->demand.waitSerial;
         const bool retained = !newReserve && live_->tempoHistoryValid &&
             frame >= live_->tempoHistoryFirst && frame <= live_->tempoHistoryEnd;
+        const auto previousOpeningEnd = live_->tempoOpeningReplayEnd;
         live_->tempoOpeningReplayEnd = 0;
         if (retained) {
             if (prefilling) live_->tempoPrefillGeneration.store(generation, std::memory_order_release);
@@ -1131,10 +1132,16 @@ AudioReadResult PreparedPlayback::readUnmixedLive(std::uint64_t generation, std:
                     resume = openingEnd;
                 }
                 if (resume < frames_) {
-                    // A new DSP generation can start on the current raw
-                    // worker epoch when it already holds this forward target.
-                    if (newReserve || resume != frame || !retainBufferedLiveInput(frame))
-                        seekLiveInput(resume, resume - frame >= liveReserveFrames);
+                    const bool openingSuffix = resume - frame >= liveReserveFrames;
+                    // A tempo edit can replay the cached opening again before
+                    // the raw suffix is read. Keep that exact request and wait
+                    // only when the suffix position and reserve still match.
+                    const bool reuseOpeningWait = resume != frame && resume == previousOpeningEnd &&
+                        live_->demand.waitSerial && live_->demand.cursor == resume &&
+                        live_->demand.openingSuffix == openingSuffix && bank_->canRebindAt(resume);
+                    // A buffered forward target also keeps its raw worker.
+                    if (!reuseOpeningWait && (newReserve || resume != frame || !retainBufferedLiveInput(frame)))
+                        seekLiveInput(resume, openingSuffix);
                     if (resume == frame && live_->demand.waitSerial && !live_->code()) {
                         live_->tempoPrefillWait.store(live_->demand.waitSerial, std::memory_order_relaxed);
                         live_->tempoPrefillGeneration.store(generation, std::memory_order_release);
