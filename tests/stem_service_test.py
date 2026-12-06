@@ -1058,9 +1058,14 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(second, first)
         self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
 
-    def test_seek_keeps_verified_pcm_when_earlier_fault_is_about_to_publish(self):
-        fault_received, publish_fault, start_replacement = (threading.Event() for _ in range(3))
-        allow_replacement = threading.Event()
+    def test_seek_keeps_verified_pcm_around_earlier_fault_reporting(self):
+        for report_queued in (False, True):
+            with self.subTest(report_queued=report_queued):
+                self._seek_at_earlier_fault_delivery(report_queued)
+
+    def _seek_at_earlier_fault_delivery(self, report_queued):
+        begin_fault, fault_received, report_pending, finish_fault = (threading.Event() for _ in range(4))
+        start_replacement, allow_replacement = threading.Event(), threading.Event()
         original_calls, replacement_calls = [], []
 
         class Backend:
@@ -1078,6 +1083,8 @@ class ServiceTest(unittest.TestCase):
             def infer(self, samples, request_id):
                 self.calls.append(request_id)
                 if request_id == 3:
+                    if not begin_fault.wait(6):
+                        raise TimeoutError("test did not start the fault")
                     raise RuntimeError("injected failure before seek")
                 return np.repeat(samples[None], len(STEMS), axis=0), {"elapsed_ms": 1.0}
 
@@ -1085,7 +1092,8 @@ class ServiceTest(unittest.TestCase):
                 self.closed = True
 
             def abort(self):
-                publish_fault.set()
+                begin_fault.set()
+                finish_fault.set()
                 allow_replacement.set()
 
         class HoldFaultWorker(StemWorker):
@@ -1095,9 +1103,23 @@ class ServiceTest(unittest.TestCase):
                 except RuntimeError as error:
                     if str(error) == "injected failure before seek":
                         fault_received.set()
-                        if not publish_fault.wait(6):
+                        if not report_queued and not finish_fault.wait(6):
                             raise TimeoutError("test did not release the already received fault") from error
                     raise
+
+            def _drop_runtime(self, **kwargs):
+                if report_queued and fault_received.is_set() and not finish_fault.is_set():
+                    report_pending.set()
+                    if not finish_fault.wait(6):
+                        raise TimeoutError("test did not finish native fault cleanup")
+                return super()._drop_runtime(**kwargs)
+
+            def poll(self, timeout=0):
+                # Delay the service pickup of the queued error so its seek
+                # command can reach the worker before it consumes the error.
+                if report_queued and fault_received.is_set() and not finish_fault.is_set():
+                    return None
+                return super().poll(timeout)
 
         original, replacement = Backend(original_calls), Backend(replacement_calls)
         backends = iter((original, replacement))
@@ -1120,12 +1142,14 @@ class ServiceTest(unittest.TestCase):
             saved = np.fromfile(harness.directory / second["file"], dtype="<f4").reshape(len(STEMS), HOP, CHANNELS)
             self.assertEqual(hashlib.sha256(saved.tobytes()).hexdigest(), second["sha256"])
             harness.event("accepted", identifier=harness.ack(second))
-            self.assertTrue(fault_received.wait(3))
+            begin_fault.set()
+            barrier = report_pending if report_queued else fault_received
+            self.assertTrue(barrier.wait(3))
 
             frame = HOP + 17
             seek = harness.event("accepted", identifier=harness.send("seek", frame=frame))
             generation = seek["generation"]
-            publish_fault.set()
+            finish_fault.set()
 
             self.assertEqual(harness.event("source", timeout=2)["generation"], generation)
             replay = harness.event("chunk")
@@ -1158,7 +1182,8 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(original_calls, [1, 2, 3])
             self.assertEqual(replacement_calls, [4])
         finally:
-            publish_fault.set()
+            begin_fault.set()
+            finish_fault.set()
             allow_replacement.set()
 
     def test_obsolete_failure_after_cached_completion_keeps_the_rewind_bit_exact(self):
