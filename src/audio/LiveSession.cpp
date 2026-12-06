@@ -1340,7 +1340,12 @@ public:
         std::array<pw_buffer*, 4> buffers{};
         OutputPointers outputs{}, mapped{};
         std::array<bool, 4> valid{};
+        // An inactive cue link can have buffers before it can consume them.
+        // Leave both ports alone until this activation has a live stereo route.
+        const bool acquireCue = !resettingCue &&
+            (cueStateAtEntry & (cueActive | cueBufferFault)) == cueActive && self.cueRouteOpen();
         for (std::size_t index = 0; index < 4; ++index) {
+            if (index >= 2 && !acquireCue) continue;
             auto* buffer = buffers[index] = pw_filter_dequeue_buffer(self.portData_[index]);
             if (!buffer || !buffer->buffer || buffer->buffer->n_datas != 1) continue;
             auto& plane = buffer->buffer->datas[0];
@@ -1365,7 +1370,7 @@ public:
         const bool masterValid = !expiredDuringAcquire && valid[0] && valid[1];
         const bool cueValid = !expiredDuringAcquire && valid[2] && valid[3];
         if (masterValid) self.masterBuffersReady_.store(true, std::memory_order_release);
-        bool cue = self.cueRouteOpen();
+        bool cue = acquireCue && self.cueRouteOpen();
         // A ready graph can temporarily lose its buffers while PipeWire
         // renegotiates the quantum. One missing block uses the allowance
         // until the required buffers are seen again.
@@ -1403,7 +1408,7 @@ public:
         if (cue && cueValid && !repeated) self.cueMissedBlock_ = false;
         // A recoverable cue miss may be followed by a complete retry of
         // this stamp. Stage its full stereo PCM even without mapped ports.
-        bool stageCue = canReplay && (cue || self.cueRouteOpen());
+        bool stageCue = canReplay && acquireCue && self.cueRouteOpen();
         if (stageCue && !cueValid) {
             for (std::size_t channel = 2; channel < outputs.size(); ++channel)
                 outputs[channel] = self.publishScratch_[channel].data();
@@ -1538,7 +1543,7 @@ public:
         }
         // A control-loop link notification may close the cue gate while this
         // block is rendered. Recheck before handing either cue buffer back.
-        const bool cueOpen = self.cueRouteOpen();
+        const bool cueOpen = acquireCue && self.cueRouteOpen();
         cue = cue && cueOpen;
         if (repeated && !cueOpen) self.lastPublication_->hasCueSamples = false;
         const bool copyCue = cue && (!repeated || self.lastPublication_->hasCueSamples);
@@ -1585,7 +1590,7 @@ public:
             // Publish neither channel when its stereo partner is missing.
             const bool publishMaster = queuedChunks[0] && queuedChunks[1];
             const bool publishCue = queuedChunks[2] && queuedChunks[3] &&
-                (!cue || self.cueRouteOpen());
+                cueOpen && self.cueRouteOpen();
             for (std::size_t index = 0; index < queuedChunks.size(); ++index) {
                 if (index < 2 ? publishMaster : publishCue) {
                     queuedChunks[index]->size = frames * sizeof(float);
