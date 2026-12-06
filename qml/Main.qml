@@ -1213,15 +1213,19 @@ ApplicationWindow {
             const keys = [masterLeft, masterRight, cueLeft, cueRight].filter(key => key.length > 0)
             if (keys.some(key => optionIndex(playbackOptions, key) < 0))
                 return qsTr("An output is unavailable. Select another playback port.")
-            if (!masterLeft) {
-                const defaultPorts = deckController.audioRouting.defaultMasterPorts
-                for (const key of defaultPorts)
-                    keys.push(key)
-            }
+            const routing = deckController.audioRouting
+            const master = masterLeft ? [masterLeft, masterRight] : routing.defaultMasterPorts
+            if (!masterLeft)
+                keys.push(...master)
             if (keys.some((key, index) => keys.indexOf(key) !== index))
                 return qsTr("Master and cue must use distinct playback ports.")
             if (!pairUsesSameSink(masterLeft, masterRight) || !pairUsesSameSink(cueLeft, cueRight))
                 return qsTr("Choose both channels of each pair from the same output device.")
+            if (deckController.recording.active) {
+                const active = routing.activeMasterPorts
+                if (active.length !== 2 || master[0] !== active[0] || master[1] !== active[1])
+                    return qsTr("Stop recording before changing the master outputs.")
+            }
             return ""
         }
         function pairUsesSameSink(left, right) {
@@ -1359,7 +1363,7 @@ ApplicationWindow {
                         color: Brand.ConfluxTheme.text
                     }
                     Label {
-                        text: "Refresh playback ports, then choose your outputs. You can save outputs before loading a track. Changing outputs during playback briefly interrupts audio, then restores transport. Headphone cue needs four distinct ports across master and cue; it never falls back to the default master."
+                        text: qsTr("Choose your outputs before loading or during playback. You can change headphone cue while recording. Stop recording before changing the master outputs. Headphone cue uses two ports separate from master.")
                         wrapMode: Text.WordWrap
                         color: Brand.ConfluxTheme.muted
                         Layout.fillWidth: true
@@ -1430,10 +1434,10 @@ ApplicationWindow {
                             objectName: "audioRoutingApply"
                             text: "APPLY OUTPUTS"
                             Layout.minimumHeight: 44
-                            enabled: !deckController.busy && !deckController.recording.active
-                                     && audioSettings.routingValidationMessage.length === 0
+                            enabled: !deckController.busy && audioSettings.routingValidationMessage.length === 0
                             onClicked: deckController.configureAudioRouting(audioSettings.masterLeft, audioSettings.masterRight,
-                                                                           audioSettings.cueLeft, audioSettings.cueRight)
+                                                                           audioSettings.cueLeft, audioSettings.cueRight,
+                                                                           deckController.recording.active)
                             Accessible.name: "Apply master and headphone cue outputs"
                         }
                     }
