@@ -1082,11 +1082,14 @@ class StemWorker:
             return None
         return output, metrics, elapsed
 
-    def _cancel_distant_inference(self, command, pending):
+    def _cancel_distant_inference(self, command, pending, *, needed_start=None):
         cancel = getattr(self._native, "cancel_inference", None)
         pending_start = pending.event["window_start_frame"]
-        first_start = _first_contributing_window(command.start) * HOP
-        target_start = command.start // HOP * HOP
+        if needed_start is None:
+            first_start = _first_contributing_window(command.start) * HOP
+            target_start = command.start // HOP * HOP
+        else:
+            first_start = target_start = needed_start
         # A distant seek in either direction leaves this window outside the
         # contributing range. Keep nearby work available for replay.
         distance = max(first_start - pending_start, pending_start - target_start)
@@ -1128,6 +1131,10 @@ class StemWorker:
         # finishes. Reuse an exact successful reply, but retire an obsolete
         # failure even when its window matches the new seek's next hop.
         try:
+            if pending is not None and not matching and pending.command.generation < command.generation:
+                # A cached prefix can move playback beyond the original seek.
+                # Retire distant work when that prefix reaches its first miss.
+                self._cancel_distant_inference(command, pending, needed_start=start)
             reply = self._wait_inference(command, adopt=matching, keep_pending=matching)
         except _Superseded:
             raise
