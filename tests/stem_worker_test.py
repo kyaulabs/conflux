@@ -1258,6 +1258,59 @@ class WorkerTest(unittest.TestCase):
         self.assertIsNone(disk.fd)
         self.assertEqual(list(self.root.glob("*replay*")), [raw])
 
+    def test_seek_reuses_disk_preroll_while_successor_is_pending(self):
+        raw = self.root / "disk-preroll.f32"
+        np.resize(self.audio, (23 * HOP - 7, CHANNELS)).astype("<f4").tofile(raw)
+        target = 3 * HOP
+        predecessor = target - HOP
+        frame = target + 17
+        reference, _ = self.worker(max_ready=1)
+        reference_seek = reference.load_f32(raw, start_frame=frame)
+        expected = self.event(reference, "chunk", reference_seek)
+        expected_following = self.event(reference, "chunk", reference_seek)
+        reference.close()
+
+        worker, backend = self.worker(max_ready=1, _finalized_replay=True, _replay_directory=self.root)
+        initial = worker.load_f32(raw)
+        for _ in range(2):
+            self.event(worker, "chunk", initial)
+        with worker._condition:
+            # Leave the predecessor queued so the next model window has not started.
+            self.assertTrue(worker._condition.wait_for(lambda: len(worker._chunks) == 1, timeout=4))
+            self.assertEqual(worker._chunks[0]["window_start_frame"], predecessor)
+        self.collect(worker, worker.seek(5 * HOP + OVERLAP))
+        finalized = worker._finalized_hops
+        disk = finalized.disk
+        if disk.fd is None:
+            self.skipTest("Test filesystem lacks anonymous direct I/O")
+        self.assertIsNone(finalized.get(predecessor, finalized.source))
+        self.assertIsNotNone(disk.find(predecessor))
+        self.assertIsNone(disk.find(target))
+
+        backend.blocked = True
+        warmed = worker.seek(target + OVERLAP)
+        self.assertEqual(self.event(worker, "started", warmed)["window_start_frame"], target)
+        backend.release()
+        steady = self.event(worker, "chunk", warmed)
+        pending = self.event(worker, "started", warmed)
+        self.assertEqual(pending["window_start_frame"], target + HOP)
+        self.assertTrue(backend.wait_call(pending["request_id"]))
+        calls = backend.calls
+        try:
+            recovery = worker.seek(frame)
+            replay = self.event(worker, "chunk", recovery, timeout=1)
+            self.assertEqual(worker.statistics()["inflight"]["request_id"], pending["request_id"])
+            self.assertEqual(backend.calls, calls)
+            self.assertEqual(replay["request_id"], steady["request_id"])
+            self.assertEqual(replay["frame_start"], frame)
+            self.assertTrue(replay["inference_reused"])
+            np.testing.assert_array_equal(replay["samples"], expected["samples"])
+        finally:
+            backend.release()
+        following = self.event(worker, "chunk", recovery)
+        self.assertEqual(following["request_id"], pending["request_id"])
+        np.testing.assert_array_equal(following["samples"], expected_following["samples"])
+
     def test_nearby_rewind_preserves_cached_suffix_after_missing_windows(self):
         target_window = 2
         latest = target_window + _SEEK_CACHE_WINDOWS

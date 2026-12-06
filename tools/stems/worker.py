@@ -1211,8 +1211,16 @@ class StemWorker:
 
     def _has_cached_contributor_locked(self, start, source, preroll):
         window = self._weighted_window_locked(start)
-        return ((window is not None and window[0] is source)
-                or (preroll and self._weighted_overlap_locked(start, source) is not None))
+        if window is not None and window[0] is source:
+            return True
+        if not preroll:
+            return False
+        if self._weighted_overlap_locked(start, source) is not None:
+            return True
+        # The producer validates the disk entry before publishing its overlap.
+        finalized = self._finalized_hops
+        return (finalized is not None and finalized.source is source and finalized.disk is not None
+                and finalized.disk.find(start) is not None)
 
     def _replay_cache_bytes_locked(self):
         entries = tuple(self._weighted_windows.values())
