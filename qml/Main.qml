@@ -1438,10 +1438,19 @@ ApplicationWindow {
                         }
                     }
                     Label {
+                        id: routingStatus
                         objectName: "routingStatus"
                         text: (deckController.audioRouting.masterReady ? qsTr("Master ready") : qsTr("Master unavailable"))
                               + " · " + deckController.audioRouting.cueLabel
-                        Accessible.description: deckController.audioRouting.cueDescription
+                        readonly property string cueRouteDescription: deckController.audioRouting.cueDescription || ""
+                        Accessible.description: cueRouteDescription
+                        onCueRouteDescriptionChanged: {
+                            if (!cueRouteDescription || !deckController.decks.some(deck => deck.cueSelected))
+                                return
+                            const announcer = audioSettings.opened ? routingStatus : audioSettingsButton
+                            if (announcer && typeof announcer.Accessible.announce === "function")
+                                announcer.Accessible.announce(cueRouteDescription, Accessible.Polite)
+                        }
                         color: Brand.ConfluxTheme.text
                         Layout.fillWidth: true
                     }
