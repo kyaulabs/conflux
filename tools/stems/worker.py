@@ -744,6 +744,7 @@ class StemWorker:
         self._inflight = None
         self._pending_inference = None
         self._retained_target = None
+        self._deferred_replay = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='conflux-native-stems')
         self._native = None
         self._cleanup_error = None
@@ -972,6 +973,7 @@ class StemWorker:
             self._wait_inference()
         with self._condition:
             if not keep_completed:
+                self._deferred_replay = None
                 if self._finalized_hops is not None:
                     self._finalized_hops.clear()
                 self._opening_weighted_window = None
@@ -1148,6 +1150,7 @@ class StemWorker:
     def _inference_for_window(self, command, source, start, preroll):
         retained = self._retained_target
         if self._matches_window(retained, command, source, start):
+            self._flush_replay()
             self._check(command)
             if _signature(source.path) != source.signature:
                 raise RuntimeError("stem source changed during seek preroll")
@@ -1165,6 +1168,8 @@ class StemWorker:
                 # A cached prefix can move playback beyond the original seek.
                 # Retire distant work when that prefix reaches its first miss.
                 self._cancel_distant_inference(command, pending, needed_start=start)
+            if pending is not None:
+                self._flush_replay()
             reply = self._wait_inference(command, adopt=matching, keep_pending=matching)
         except _Superseded:
             raise
@@ -1204,6 +1209,9 @@ class StemWorker:
             self._pending_inference = _PendingInference(command, source, event, future, source_read_ms)
             self._emit_locked("started", **event)
             future.add_done_callback(self._notify_inference)
+        # Do the previous optional write while native inference is in flight.
+        # The producer still solely owns the disk file and its I/O buffer.
+        self._flush_replay()
         output, metrics, elapsed = self._wait_inference(command, keep_pending=keep_pending)
         return output, metrics, elapsed, request_id, source_read_ms
 
@@ -1364,6 +1372,7 @@ class StemWorker:
     def _weighted_for_window(self, command, source, start, target_window, preroll, cached):
         if (cached is not None and cached[0] is source
                 and _signature(source.path) == source.signature):
+            self._flush_replay()
             _, request_id, weighted = cached
             return request_id, weighted, time.monotonic(), {"inference_reused": True}
         pending = self._pending_inference
@@ -1409,6 +1418,22 @@ class StemWorker:
                 finalized.disk.forget(entry)
         return complete
 
+    def _flush_replay(self):
+        write = self._deferred_replay
+        self._deferred_replay = None
+        if write is None:
+            return
+        finalized, source, args = write
+        with self._condition:
+            if self._closed or finalized.source is not source:
+                return
+        entry = finalized.disk.write(*args)
+        with self._condition:
+            if entry is not None and not self._closed and finalized.source is source:
+                finalized.disk.remember(entry)
+            elif entry is None:
+                finalized.disk.unavailable = True
+
     def _produce(self, command, source, retained_service_started=None):
         if command.start >= source.frames:
             self._emit("complete", command.generation, source_id=source.identity,
@@ -1425,7 +1450,7 @@ class StemWorker:
         if first_complete is not None:
             first_window = target_window
         previous = None
-        archive_started = None
+        next_hop_eligible_at = None
         for index in range(first_window, (source.frames + HOP - 1) // HOP):
             self._check(command)
             preroll = index < target_window
@@ -1439,13 +1464,11 @@ class StemWorker:
                 overlap_only = self._weighted_overlap_locked(start, source) if preroll else None
                 if index == target_window:
                     service_started = first_service_started
-                elif archive_started is not None:
-                    # The preceding synchronous write can delay this hop once
-                    # there is room for it in the consumer queue.
-                    service_started = max(archive_started, self._queue_room_at)
+                elif next_hop_eligible_at is not None:
+                    # Include scheduler delay once the ready queue has space.
+                    service_started = max(next_hop_eligible_at, self._queue_room_at)
                 else:
                     service_started = time.monotonic()
-            archive_started = None
             complete = None
             if index == target_window:
                 complete = first_complete
@@ -1460,6 +1483,7 @@ class StemWorker:
                 continue
             completed_hop = None
             if complete is not None and _signature(source.path) == source.signature:
+                self._flush_replay()
                 request_id, hop, previous = complete
                 overlap_started = time.monotonic()
                 timings = {"inference_reused": True}
@@ -1545,17 +1569,15 @@ class StemWorker:
                         self._remember_window_locked(start, source, request_id, weighted)
                     self._retire_inference_locked(request_id)
                 self._chunks.append(event)
+                next_hop_eligible_at = time.monotonic()
                 self._ready_high_water = max(self._ready_high_water, len(self._chunks))
                 event["ready_queue_depth"] = len(self._chunks)
                 self._condition.notify_all()
             if archive_slot is not None:
-                archive_started = time.monotonic()
-                entry = finalized.disk.write(archive_slot, start, request_id, completed_hop, overlap_tail)
-                with self._condition:
-                    if entry is not None and not self._closed and finalized.source is source:
-                        finalized.disk.remember(entry)
-                    elif entry is None:
-                        finalized.disk.unavailable = True
+                assert self._deferred_replay is None
+                self._deferred_replay = (
+                    finalized, source, (archive_slot, start, request_id, completed_hop, overlap_tail))
+        self._flush_replay()
         self._check(command)
         self._emit("complete", command.generation, source_id=source.identity,
                    frame_start=source.frames)
@@ -1620,6 +1642,8 @@ class StemWorker:
                     source = self._source(command)
                     self._produce(command, source, retained_service_started)
                 except _Superseded:
+                    # A same-source seek can still reuse the prior completed hop.
+                    self._flush_replay()
                     continue
                 except Exception as error:
                     # A cached seek can reach EOF before unrelated work fails.
