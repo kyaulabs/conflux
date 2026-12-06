@@ -39,6 +39,7 @@ float sample(std::size_t role, std::uint64_t frame, std::size_t channel)
 struct Control {
     std::atomic<std::uint64_t> allowance{extent}, target{0}, epoch{0}, published{0};
     std::atomic<bool> exited{false};
+    std::atomic<std::uint64_t> observations{0};
     std::atomic<int> failure{0};
 };
 PreparedPlayback::LiveProducer producer(std::shared_ptr<Control> control, std::uint64_t sourceFrames = extent)
@@ -55,6 +56,7 @@ PreparedPlayback::LiveProducer producer(std::shared_ptr<Control> control, std::u
                 epoch = request.epoch; cursor = target = request.firstFrame;
                 control->target.store(target); control->epoch.store(epoch);
             }
+            ++control->observations;
             const auto allowance = control->allowance.load();
             if (cursor == sourceFrames || cursor - target >= allowance) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1)); continue;
@@ -278,6 +280,63 @@ void liveControls()
             "Missing live input inserted audio, moved transport or failed prematurely");
     const auto begin = Clock::now(); owner->stop();
     require(Clock::now() - begin < std::chrono::seconds(1) && control->exited.load(), "Stalled live tempo prevented complete owner shutdown");
+}
+void openingTempoEditRetainsPendingSuffix()
+{
+    constexpr auto reserve = PreparedPlayback::liveReserveFrames;
+    constexpr auto sourceFrames = reserve + PreparedPlayback::liveTempoHistoryFrames;
+    constexpr auto replayStart = reserve / 4;
+    constexpr auto partial = 2 * LiveStemBuffer::blockFrames;
+    auto control = std::make_shared<Control>();
+    control->allowance.store(sourceFrames);
+    auto owner = PreparedPlayback::makeLive(5015, sourceFrames, producer(control, sourceFrames));
+    require(owner->prime(0, std::chrono::seconds(4)), "Opening edit fixture did not prime");
+    const auto source = owner->sourceRef();
+    source.setRenderActive(source.context, true);
+    require(source.tempoControl(source.context, AudioTempoCommand::Set, 6, true, 0),
+            "Opening edit fixture rejected Master Tempo");
+    std::array<float, 2048> output{};
+    const auto finish = [&](double cursor) {
+        auto deadline = Clock::now() + std::chrono::seconds(8);
+        for (;;) {
+            const auto result = source.read(source.context, std::uint64_t(cursor), output);
+            require(!result.failed && result.positionValid && result.nominalPosition >= cursor,
+                    "Opening edit lost its source clock");
+            cursor = result.nominalPosition;
+            if (result.finished) break;
+            if (result.frames) deadline = Clock::now() + std::chrono::seconds(8);
+            require(Clock::now() < deadline, "Opening edit did not finish");
+            if (!result.frames) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        require(cursor == sourceFrames, "Opening edit finished at the wrong frame");
+    };
+    finish(0);
+    const auto before = control->epoch.load();
+    control->allowance.store(partial);
+    source.discontinuity(source.context, replayStart);
+    double cursor = replayStart;
+    read(source, cursor, output);
+    await([&] { return control->epoch.load() != before && control->target.load() == reserve &&
+                       control->published.load() == reserve + partial; });
+    const auto suffix = control->epoch.load();
+    const auto revision = source.tempoState(source.context).generation;
+    const auto editAt = std::uint64_t(cursor);
+    require(editAt < reserve && source.tempoControl(source.context, AudioTempoCommand::Set, 6, false, editAt),
+            "Could not change the DSP mode inside the cached opening");
+    require(source.tempoState(source.context).generation != revision,
+            "The key-lock change did not start a new DSP generation");
+    cursor = double(editAt);
+    read(source, cursor, output);
+    const auto observed = control->observations.load();
+    await([&] { return control->observations.load() > observed; });
+    require(control->epoch.load() == suffix && control->published.load() == reserve + partial,
+            "Changing Master Tempo inside the cached opening restarted its pending stem suffix");
+
+    control->allowance.store(sourceFrames);
+    finish(cursor);
+    require(control->epoch.load() == suffix, "The retained stem suffix was requested again");
+    owner->stop();
+    require(control->exited.load(), "Opening edit producer did not retire");
 }
 void coldSeekRetainsItsAudibleReserve()
 {
@@ -906,6 +965,10 @@ int main(int argc, char** argv)
             std::cout << "Live opening replay passed with immediate and delayed Master Tempo\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--opening-suffix-edit") {
+            openingTempoEditRetainsPendingSuffix();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--buffered-forward-seek") {
             bufferedForwardSeekKeepsTheProcessedReserve();
             return 0;
@@ -914,6 +977,7 @@ int main(int argc, char** argv)
         pendingTempoArm();
         liveControls();
         failedLiveSourceAcceptsUnityMasterTempo();
+        openingTempoEditRetainsPendingSuffix();
         coldSeekRetainsItsAudibleReserve();
         bufferedForwardSeekKeepsTheProcessedReserve();
         renderCommands();
