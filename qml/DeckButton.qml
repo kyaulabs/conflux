@@ -168,10 +168,9 @@ Item {
                     && (control.holdAction || control.heldKey !== 0))
                 control.requestCancel(!control.available)
         }
-        // Keep Space native for ordinary buttons and preserve the key that
-        // owns a CUE hold or an explicit Return/Enter activation.
+        // Track Space with Return and Enter so pointer release cannot finish a key press.
         function isActivationKey(key) {
-            return key === Qt.Key_Return || key === Qt.Key_Enter || (control.holdAction && key === Qt.Key_Space)
+            return key === Qt.Key_Return || key === Qt.Key_Enter || key === Qt.Key_Space
         }
         Keys.priority: Keys.BeforeItem
         Keys.onPressed: function(event) {

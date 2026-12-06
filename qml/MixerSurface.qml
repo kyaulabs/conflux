@@ -189,27 +189,26 @@ Rectangle {
                             onPressed: nativePressOwned = heldCueKey === 0
                             onCanceled: nativePressOwned = false
                             onClicked: {
-                                // A native press that overlapped Enter stays unowned through release.
+                                // A native press that overlapped a key stays unowned through release.
                                 const ownsGesture = nativePressOwned
                                 nativePressOwned = false
                                 if (ownsGesture)
                                     requestSelection()
                             }
-                            function isCueEnterKey(key) {
-                                return key === Qt.Key_Return || key === Qt.Key_Enter
+                            function isCueActivationKey(key) {
+                                return key === Qt.Key_Return || key === Qt.Key_Enter || key === Qt.Key_Space
                             }
-                            // Keep Qt's pointer and Space behavior. Return and keypad Enter
-                            // select cue only when the key that began the gesture is released.
+                            // A key activates cue only when that same key is released.
                             Keys.priority: Keys.BeforeItem
                             Keys.onPressed: event => {
-                                if (!isCueEnterKey(event.key))
+                                if (!isCueActivationKey(event.key))
                                     return
                                 event.accepted = true
                                 if (!event.isAutoRepeat && !pressed && heldCueKey === 0)
                                     heldCueKey = event.key
                             }
                             Keys.onReleased: event => {
-                                if (!isCueEnterKey(event.key))
+                                if (!isCueActivationKey(event.key))
                                     return
                                 event.accepted = true
                                 if (!event.isAutoRepeat && heldCueKey === event.key) {
