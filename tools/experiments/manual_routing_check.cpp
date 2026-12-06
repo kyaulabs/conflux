@@ -194,7 +194,19 @@ public:
     }
     std::uint64_t maxSignalCallbackGapNs(std::size_t channel) const { return maxSignalGapNs_[channel].load(); }
     std::uint64_t wrong() const { return wrong_.load(); }
-    void validateSamples(bool armed) { validationArmed_.store(armed, std::memory_order_release); }
+    void validateSamples(bool armed)
+    {
+        if (armed) {
+            validationState_.fetch_or(validationArmed, std::memory_order_release);
+            return;
+        }
+        // Close admission first, then let the admitted callback finish before
+        // the test owner stops or changes its route.
+        const auto previous = validationState_.fetch_and(validationActive, std::memory_order_acq_rel);
+        if (previous & validationActive)
+            wait([this] { return !(validationState_.load(std::memory_order_acquire) & validationActive); },
+                 "Private receiver validation did not finish before the route change");
+    }
     void saveOperands(const std::filesystem::path& path) const
     {
         std::ofstream output(path);
@@ -222,7 +234,9 @@ private:
         auto& self = *static_cast<Sink*>(data);
         if (!position || !position->clock.duration || position->clock.duration > 65536) return;
         const auto frames = std::uint32_t(position->clock.duration);
-        const bool validate = self.validationArmed_.load(std::memory_order_acquire);
+        auto expected = validationArmed;
+        const bool validate = self.validationState_.compare_exchange_strong(
+            expected, validationArmed | validationActive, std::memory_order_acquire, std::memory_order_relaxed);
         for (std::size_t channel = 0; channel < self.channels_; ++channel) {
             auto* port = self.ports_[channel];
             auto* buffer = pw_filter_dequeue_buffer(port);
@@ -274,6 +288,7 @@ private:
                 self.lastSignalNs_[channel].store(now, std::memory_order_relaxed);
             }
         }
+        if (validate) self.validationState_.fetch_and(validationArmed, std::memory_order_release);
     }
     static const pw_filter_events& events()
     {
@@ -290,7 +305,8 @@ private:
     std::array<std::atomic<std::uint64_t>, 4> firstWrongBits_{}, firstWrongPosition_{};
     std::array<std::atomic<std::uint32_t>, 4> firstWrongQuantum_{}, firstWrongIndex_{};
     std::atomic<std::uint64_t> wrong_{0};
-    std::atomic<bool> validationArmed_{false};
+    static constexpr std::uint32_t validationArmed = 1, validationActive = 2;
+    std::atomic<std::uint32_t> validationState_{0};
     pw_thread_loop* loop_ = nullptr;
     pw_filter* filter_ = nullptr;
     bool started_ = false;
