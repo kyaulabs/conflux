@@ -2213,6 +2213,36 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(len(chunks), 3)
         self.assertEqual(working.starts, 1)
 
+    def test_close_cancels_the_active_request_before_aborting(self):
+        class CooperativeRuntime(FakeRuntime):
+            def __init__(self):
+                super().__init__(blocked=True)
+                self.cancelled_request = None
+
+            def cancel_inference(self, request_id):
+                self.cancelled_request = request_id
+                self.release()
+
+            def infer(self, samples, request_id):
+                super().infer(samples, request_id)
+                if self.cancelled_request == request_id:
+                    raise _InferenceCancelled
+                raise AssertionError("test produced an uncancelled result")
+
+        worker, runtime = self.worker(CooperativeRuntime(), backend="cpu")
+        generation = worker.load(self.path)
+        request = self.event(worker, "started", generation)
+        self.assertTrue(runtime.wait_call(1))
+        worker.close(timeout=0.5)
+
+        self.assertEqual(runtime.cancelled_request, request["request_id"])
+        self.assertTrue(runtime.closed)
+        self.assertFalse(runtime.aborted)
+        discarded = self.event(worker, "discarded", generation)
+        self.assertEqual(discarded["request_id"], request["request_id"])
+        self.assertIsNone(worker.poll())
+        self.assertIsNone(worker.statistics()["inflight"])
+
     def test_close_aborts_stalled_inference(self):
         worker, fake = self.worker(FakeRuntime(blocked=True))
         worker.load(self.path)
