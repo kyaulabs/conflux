@@ -1671,12 +1671,16 @@ class StemWorker:
                             return
                         continue
                     with self._condition:
+                        # The service may accept a seek before consuming this
+                        # error. Keep verified PCM for the same pinned source.
+                        keep_completed = (self._runtime_pin is not None
+                                          and self._source_generation == command.source_generation)
                         if self._command == command:
                             self._source_id = None
                             self._chunks.clear()
                         self._emit_locked("error", command.generation, message=str(error),
                                           source_path=str(command.path))
-                    if not self._drop_runtime():
+                    if not self._drop_runtime(keep_completed=keep_completed):
                         return
         finally:
             try:
