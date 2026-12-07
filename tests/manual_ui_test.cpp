@@ -1197,6 +1197,31 @@ private slots:
         QTRY_VERIFY(stop->isEnabled());
         QVERIFY2(walk(stop, Qt::Key_Tab), "Tab did not reach Stop / Save during recording");
         QTRY_VERIFY2(fullyVisible(stop), "Tab reached Stop / Save outside the visible scroll area");
+
+        const auto previousContentHeight = viewport->property("contentHeight").toReal();
+        const auto routingDiagnostic = QStringLiteral(
+            "The selected headphone device disconnected while applying the new route. "
+            "Both headphone links were removed. Refresh the playback port list and reselect "
+            "both headphone channels before applying the outputs again. Your master output "
+            "is still available. Check the device connection before retrying. "
+            "If the headphone ports have changed, select the left and right channels on "
+            "the same device. Headphone cue remains unavailable until the new route is applied.");
+        ui_->endpoint.setRoutingError(routingDiagnostic);
+        QTRY_VERIFY(viewport->property("contentHeight").toReal() > previousContentHeight);
+        QVERIFY(stop->hasActiveFocus());
+        QTRY_VERIFY2(fullyVisible(stop), "A routing update moved the focused Stop / Save out of view");
+
+        const auto manuallySelectedY = viewport->property("originY");
+        QVERIFY(viewport->setProperty("contentY", manuallySelectedY));
+        QVERIFY(!fullyVisible(stop));
+        const auto expandedHeight = viewport->property("contentHeight").toReal();
+        ui_->endpoint.setRoutingError(routingDiagnostic + QStringLiteral(
+            "\nThe device is still disconnected. Check its connection before selecting it again."));
+        QTRY_VERIFY(viewport->property("contentHeight").toReal() > expandedHeight);
+        QCoreApplication::processEvents();
+        QCOMPARE(viewport->property("contentY"), manuallySelectedY);
+        QVERIFY(stop->hasActiveFocus());
+
         QVERIFY2(walk(firstPicker, Qt::Key_Backtab), "Backtab did not return to the first output picker");
         QTRY_VERIFY2(fullyVisible(firstPicker), "Backtab left the first output picker outside the visible scroll area");
         QTest::keyClick(ui_->window, Qt::Key_Escape);
