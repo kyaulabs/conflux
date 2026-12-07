@@ -748,6 +748,10 @@ private:
             const auto reserveEnd = target + std::min(audio::PreparedPlayback::liveReserveFrames,
                                                        plan_.outputFrames() - target);
             while (publishedEnd_ < reserveEnd && convert(reserveEnd)) {}
+            // The loop can stop at the just-published boundary before its
+            // next recovery poll. Let the verified reserve play while this
+            // successor still goes through its own whole-file validation.
+            if (publishedEnd_ >= reserveEnd) (void)port_.serviceRecovery();
         }
         const auto receiptNs = stamp();
         auto& lease = leases_[slot];
