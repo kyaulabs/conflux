@@ -255,6 +255,7 @@ private:
         AudioSource source{};
         std::uint64_t frame = 0;
         double nominalPosition = 0;
+        std::optional<std::uint64_t> lastSeekFrame;
         std::uint64_t cueFrame = 0;
         HotCues hotCues{};
         std::uint64_t scratchToken = 0;
