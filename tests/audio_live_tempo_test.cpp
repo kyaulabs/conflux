@@ -338,6 +338,86 @@ void openingTempoEditRetainsPendingSuffix()
     owner->stop();
     require(control->exited.load(), "Opening edit producer did not retire");
 }
+void repeatedProcessedSeekKeepsItsPendingGeneration()
+{
+    constexpr auto reserve = PreparedPlayback::liveReserveFrames;
+    constexpr auto target = reserve + 18000;
+    constexpr auto replacement = target + 8192;
+    constexpr auto partial = 2 * LiveStemBuffer::blockFrames;
+    auto control = std::make_shared<Control>();
+    control->allowance.store(reserve);
+    auto owner = PreparedPlayback::makeLive(5092, extent, producer(control));
+    require(owner->prime(0, std::chrono::seconds(4)), "Repeated processed seek fixture did not prime");
+    const auto source = owner->sourceRef();
+    require(source.tempoControl(source.context, AudioTempoCommand::Set, 6, true, 0),
+            "Repeated seek fixture rejected Master Tempo");
+    const std::vector<float> peer(1'100'000 * RenderCore::channels, .125F);
+    RenderCore core(source, AudioSource::fromMemory(peer));
+    require(core.configureRamps(0) && core.setPlaying(0, true) && core.setPlaying(1, true),
+            "Repeated seek fixture could not start both decks");
+
+    const auto seek = [&](std::uint64_t frame) {
+        RenderCore::Command command;
+        command.type = RenderCore::Command::Type::Seek;
+        command.frame = frame;
+        require(core.apply(command), "Processed Seek command rejected");
+    };
+    control->allowance.store(0);
+    seek(target);
+    const auto initial = core.tempoState(0);
+    require(initial.active && initial.pending && !initial.errorCode,
+            "Cold processed seek was not pending");
+    const auto revision = core.transportRevision(0);
+    seek(target);
+    require(core.tempoState(0).generation == initial.generation,
+            "Duplicate processed seek restarted an in-flight DSP generation");
+    require(core.transportRevision(0) > revision, "Repeated seek did not invalidate earlier transport intent");
+    await([&] { return control->target.load() == target; });
+    control->allowance.store(partial);
+    await([&] { return control->published.load() == target + partial; });
+    const auto epoch = control->epoch.load();
+    seek(target);
+    require(core.tempoState(0).generation == initial.generation &&
+                control->epoch.load() == epoch && control->published.load() == target + partial,
+            "Duplicate processed seek discarded the partial reserve");
+    std::array<float, 512> output;
+    require(core.render(output) && core.sourceFrame(0) == target &&
+                core.sourceFrame(1) == output.size() / 2 && core.isBuffering(0) && !core.readFailed(0) &&
+                std::ranges::all_of(output, [](float sample) { return sample == .125F; }),
+            "Waiting for the processed seek changed the peer audio or the held cursor");
+
+    require(core.retrySource(0) && core.tempoState(0).generation > initial.generation,
+            "Explicit same-cursor retry did not start a fresh DSP generation");
+    const auto retry = core.tempoState(0).generation;
+    seek(target);
+    require(core.tempoState(0).generation > retry,
+            "The first seek after explicit retry was incorrectly treated as a duplicate");
+
+    control->allowance.store(0);
+    const auto previous = core.tempoState(0).generation;
+    seek(replacement);
+    require(core.tempoState(0).generation > previous && core.sourceFrame(0) == replacement,
+            "A different seek was incorrectly treated as a duplicate");
+    await([&] { return control->target.load() == replacement && control->epoch.load() > epoch; });
+    const auto replacementGeneration = core.tempoState(0).generation;
+    seek(replacement);
+    require(core.tempoState(0).generation == replacementGeneration,
+            "Duplicate replacement seek restarted its DSP generation");
+    control->allowance.store(reserve);
+    await([&] { return control->published.load() == replacement + reserve; });
+    const auto beforeRecovery = core.sourceFrame(1);
+    const auto clockBeforeRecovery = core.frameClock();
+    await([&] {
+        require(core.render(output) && !core.readFailed(0), "Replacement processed seek reported an error");
+        return core.sourceFrame(0) > replacement;
+    });
+    require(!core.isBuffering(0) && core.sourceFrame(1) == beforeRecovery + core.frameClock() - clockBeforeRecovery &&
+                std::ranges::any_of(output, [](float sample) { return sample != .125F; }),
+            "Replacement processed seek did not resume both decks");
+    owner->stop();
+    require(control->exited.load(), "Repeated processed seek producer did not retire");
+}
+
 void coldSeekRetainsItsAudibleReserve()
 {
     constexpr auto target = PreparedPlayback::liveReserveFrames + 18000;
@@ -969,6 +1049,11 @@ int main(int argc, char** argv)
             openingTempoEditRetainsPendingSuffix();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--repeat-processed-seek") {
+            repeatedProcessedSeekKeepsItsPendingGeneration();
+            std::cout << "Processed seek coalescing and explicit retry passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--buffered-forward-seek") {
             bufferedForwardSeekKeepsTheProcessedReserve();
             return 0;
@@ -978,6 +1063,7 @@ int main(int argc, char** argv)
         liveControls();
         failedLiveSourceAcceptsUnityMasterTempo();
         openingTempoEditRetainsPendingSuffix();
+        repeatedProcessedSeekKeepsItsPendingGeneration();
         coldSeekRetainsItsAudibleReserve();
         bufferedForwardSeekKeepsTheProcessedReserve();
         renderCommands();

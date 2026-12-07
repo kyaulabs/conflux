@@ -139,6 +139,7 @@ void RenderCore::transition(Deck& deck) noexcept
 
 void RenderCore::transportIntent(Deck& deck, bool cancelHold) noexcept
 {
+    deck.lastSeekFrame.reset();
     if (cancelHold && deck.source.residentHoldControl)
         (void)deck.source.residentHoldControl(deck.source.context,AudioResidentHoldCommand::Cancel,0,deck.frame);
     // Saturation makes further continuation ineligible rather than reusing an
@@ -193,7 +194,12 @@ bool RenderCore::seek(std::size_t deck, std::uint64_t frame) noexcept
     if (deck >= deckCount || !decks_[deck].source.frames || frame > sourceFrames(deck))
         return false;
     auto& state = decks_[deck];
+    const bool repeatedPendingSeek = state.lastSeekFrame == frame && state.nominalPosition == double(frame) &&
+        !state.readFailed && tempoState(deck).pending;
     transportIntent(state);
+    state.lastSeekFrame = frame;
+    // A duplicate still invalidates older transport intents, but keeps the pending DSP work.
+    if (repeatedPendingSeek) return true;
     const bool active = state.playing || state.cuePreviewing;
     const bool wasRenderActive = renderActive(state);
     if (state.source.loopControl)
