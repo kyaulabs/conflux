@@ -1332,6 +1332,7 @@ ApplicationWindow {
                 contentWidth: availableWidth
                 property real focusScrollY: NaN
                 onContentHeightChanged: Qt.callLater(revealAfterLayoutChange)
+                onHeightChanged: Qt.callLater(revealAfterLayoutChange)
 
                 function revealAfterLayoutChange() {
                     const view = contentItem
