@@ -338,6 +338,62 @@ void openingTempoEditRetainsPendingSuffix()
     owner->stop();
     require(control->exited.load(), "Opening edit producer did not retire");
 }
+void repeatedRawSeekKeepsThePendingReserve()
+{
+    constexpr auto reserve = PreparedPlayback::liveReserveFrames;
+    constexpr auto target = reserve + 18000;
+    constexpr auto replacement = target + 8192;
+    constexpr auto partial = 2 * LiveStemBuffer::blockFrames;
+    auto control = std::make_shared<Control>();
+    control->allowance.store(reserve);
+    auto owner = PreparedPlayback::makeLive(5092, extent, producer(control));
+    require(owner->prime(0, std::chrono::seconds(4)) && owner->configureStemRamps(0),
+            "Repeated raw seek fixture did not prime");
+    const auto source = owner->sourceRef();
+    for (std::size_t role = 0; role < 4; ++role)
+        require(source.setStemGain(source.context, role, role == 1 ? 1.F : 0.F),
+                "Repeated raw seek fixture rejected its solo gain");
+    source.setRenderActive(source.context, true);
+
+    control->allowance.store(0);
+    const auto initial = control->epoch.load();
+    source.discontinuity(source.context, target);
+    await([&] { return control->target.load() == target && control->epoch.load() > initial; });
+    const auto pending = control->epoch.load();
+    std::array<float, 512> output{};
+    const auto repeatAndCheck = [&](const char* failure) {
+        source.discontinuity(source.context, target);
+        const auto observed = control->observations.load();
+        await([&] { return control->observations.load() >= observed + 3; });
+        require(control->epoch.load() == pending && control->target.load() == target, failure);
+        const auto muted = source.read(source.context, target, output);
+        require(!muted.failed && !muted.frames, "An incomplete raw reserve became audible");
+    };
+    repeatAndCheck("Repeating an unfilled raw seek restarted its pending epoch");
+
+    control->allowance.store(partial);
+    await([&] { return control->published.load() == target + partial; });
+    repeatAndCheck("Repeating a partially filled raw seek restarted its pending epoch");
+    require(control->published.load() == target + partial, "Repeat discarded a verified raw prefix");
+
+    control->allowance.store(0);
+    source.discontinuity(source.context, replacement);
+    await([&] { return control->target.load() == replacement && control->epoch.load() > pending; });
+    const auto muted = source.read(source.context, replacement, output);
+    require(!muted.failed && !muted.frames, "An obsolete raw reserve opened the replacement seek");
+    control->allowance.store(reserve);
+    await([&] { return control->published.load() == replacement + reserve; });
+    double cursor = replacement;
+    const auto recovered = read(source, cursor, output);
+    require(recovered.frames == output.size() / 2, "Replacement seek did not return a complete read");
+    for (std::size_t i = 0; i < recovered.frames; ++i)
+        for (std::size_t channel = 0; channel < 2; ++channel)
+            require(output[i * 2 + channel] == sample(1, replacement + i, channel),
+                    "Replacement raw seek returned PCM from the wrong epoch");
+    owner->stop();
+    require(control->exited.load(), "Repeated raw seek producer did not retire");
+}
+
 void coldSeekRetainsItsAudibleReserve()
 {
     constexpr auto target = PreparedPlayback::liveReserveFrames + 18000;
@@ -969,6 +1025,11 @@ int main(int argc, char** argv)
             openingTempoEditRetainsPendingSuffix();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--repeat-pending-raw-seek") {
+            repeatedRawSeekKeepsThePendingReserve();
+            std::cout << "Repeated raw seek and distinct replacement passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--buffered-forward-seek") {
             bufferedForwardSeekKeepsTheProcessedReserve();
             return 0;
@@ -978,6 +1039,7 @@ int main(int argc, char** argv)
         liveControls();
         failedLiveSourceAcceptsUnityMasterTempo();
         openingTempoEditRetainsPendingSuffix();
+        repeatedRawSeekKeepsThePendingReserve();
         coldSeekRetainsItsAudibleReserve();
         bufferedForwardSeekKeepsTheProcessedReserve();
         renderCommands();

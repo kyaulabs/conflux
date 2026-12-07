@@ -1224,7 +1224,19 @@ void PreparedPlayback::seekLive(std::uint64_t frame, bool retainBuffered) noexce
             primeError_.store(tempoSource_->errorCode() ? tempoSource_->errorCode() : EIO, std::memory_order_relaxed);
         return;
     }
-    if (retainBuffered && retainBufferedLiveInput(frame)) return;
+    if (retainBuffered) {
+        LiveStemBuffer::Request pending;
+        // A duplicate target still waiting on its original raw request can
+        // use that epoch and deadline, including any already verified prefix.
+        if (frame < frames_ && live_->demand.waitSerial && frame == live_->demand.cursor &&
+            !live_->code() && !live_->stopping.load(std::memory_order_relaxed) &&
+            live_->buffer.tryRequest(pending) && pending.epoch == live_->demand.epoch &&
+            pending.firstFrame == frame) {
+            livePrimeEpoch_ = 0;
+            return;
+        }
+        if (retainBufferedLiveInput(frame)) return;
+    }
     livePrimeEpoch_ = 0;
     seekLiveInput(frame);
 }
