@@ -233,6 +233,8 @@ public:
         routing_["activeMasterPorts"] = ports;
         emit stateChanged();
     }
+    void setDefaultMasterPorts(const QVariantList& ports)
+    { routing_["defaultMasterPorts"] = ports; emit stateChanged(); }
     void setPlaybackPorts(const QVariantList& ports)
     { routing_["ports"] = ports; emit stateChanged(); }
     void setRoutingError(const QString& error)
@@ -7071,6 +7073,7 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
         QVERIFY(apply && validation);
         ui_->endpoint.calls.clear();
 
+        ui_->endpoint.setDefaultMasterPorts({"port3", "port4"});
         choosePort("cueLeftPort", 3);
         choosePort("cueRightPort", 4);
         QVERIFY(apply->isEnabled());
@@ -7081,6 +7084,8 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
         QCOMPARE(call["cueLeft"].toString(), QString("port3"));
         QCOMPARE(call["cueRight"].toString(), QString("port4"));
         QVERIFY(call["preserveMaster"].toBool());
+        QVERIFY(call["masterLeft"].toString().isEmpty());
+        QVERIFY(call["masterRight"].toString().isEmpty());
         QVERIFY(ui_->endpoint.recording()["active"].toBool());
         choosePort("masterLeftPort", 1);
         choosePort("masterRightPort", 2);

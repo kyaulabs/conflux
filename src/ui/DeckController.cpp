@@ -2867,7 +2867,12 @@ void DeckController::configureAudioRouting(const QString& masterLeft, const QStr
         fail("An output port is unavailable. Refresh and select both channels again.");
         return;
     }
-    const auto resolved = audio::resolveAudioRouting(routingSnapshot_, config);
+    auto selected = config;
+    if (preserveMaster && !config.master && !routingConfig_.master && routingSnapshot_.masterReady) {
+        // Keep the bound master for cue-only edits while retaining the default selection for future starts.
+        selected.master = routingSnapshot_.master;
+    }
+    const auto resolved = audio::resolveAudioRouting(routingSnapshot_, selected);
     if (!resolved.master || (config.cue && !resolved.cue)) {
         fail(QString::fromStdString(!resolved.master ? resolved.masterError : resolved.cueError));
         return;
@@ -2883,7 +2888,7 @@ void DeckController::configureAudioRouting(const QString& masterLeft, const QStr
         samePair(resolved.master, routingSnapshot_.master) && samePair(resolved.cue, routingSnapshot_.cue);
     const bool unloaded = !clips_[0] && !clips_[1];
     const bool keepsMaster = unchanged ||
-        (!unloaded && session_ && ready_ && session_->reconfigureCue(config));
+        (!unloaded && session_ && ready_ && session_->reconfigureCue(selected));
     if (preserveMaster && !keepsMaster) {
         fail(tr("Stop recording before changing the master outputs."));
         return;
