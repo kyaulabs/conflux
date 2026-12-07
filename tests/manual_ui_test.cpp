@@ -3296,6 +3296,56 @@ private slots:
         QCOMPARE(ui_->endpoint.calls.size(), 2);
     }
 
+    void importedCueIgnoresActivationKeyRepeat_data()
+    {
+        QTest::addColumn<int>("deck");
+        QTest::addColumn<int>("key");
+        QTest::newRow("A-Return") << 0 << int(Qt::Key_Return);
+        QTest::newRow("A-Enter") << 0 << int(Qt::Key_Enter);
+        QTest::newRow("B-Return") << 1 << int(Qt::Key_Return);
+        QTest::newRow("B-Enter") << 1 << int(Qt::Key_Enter);
+    }
+
+    void importedCueIgnoresActivationKeyRepeat()
+    {
+        QFETCH(int, deck);
+        QFETCH(int, key);
+        const QString source(64, QLatin1Char('c'));
+        const QVariantList cues{QVariantMap{{"trackNumber", 1}, {"label", "Opening"},
+            {"frame", qint64(12000)}, {"seconds", .25}}};
+        ui_->endpoint.setLibrary({QVariantMap{{"id", source}, {"name", "Cue source"},
+            {"path", "/home/demo/cue-source.wav"}, {"durationSeconds", 60.0}, {"available", true}, {"cues", cues}}});
+        ui_->endpoint.loadState(deck);
+        ui_->endpoint.setSourceId(deck, source);
+        ui_->endpoint.setReady(true);
+        QVERIFY(ui_->openLibrary(deck));
+        QTRY_VERIFY(ui_->item("libraryTrack0"));
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(ui_->item("libraryTrack0")));
+        const auto buttonName = deck == 0 ? "libraryCue0JumpA" : "libraryCue0JumpB";
+        QTRY_VERIFY(ui_->item(buttonName) && ui_->item(buttonName)->isEnabled());
+        auto* jump = ui_->item(buttonName);
+        jump->forceActiveFocus();
+        QTRY_VERIFY(jump->hasActiveFocus());
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+
+        const QVariantMap expected{{"action", "cueJump"}, {"deck", deck}, {"id", source}, {"index", 0}};
+        QTest::keyPress(ui_->window, Qt::Key(key));
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls.front().toMap(), expected);
+        for (int repeat = 0; repeat < 3; ++repeat) {
+            QKeyEvent release(QEvent::KeyRelease, key, Qt::NoModifier, QString(), true, 1);
+            QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier, QString(), true, 1);
+            QCoreApplication::sendEvent(ui_->window, &release);
+            QCoreApplication::sendEvent(ui_->window, &press);
+        }
+        QTest::keyRelease(ui_->window, Qt::Key(key));
+        QCOMPARE(ui_->endpoint.calls.size(), 1);
+        QTest::keyClick(ui_->window, Qt::Key(key));
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 2);
+        QCOMPARE(ui_->endpoint.calls.back().toMap(), expected);
+        QVERIFY(ui_->warnings.isEmpty());
+    }
+
     void jogKeyboardAndWheelUseRelativeRenderCommands()
     {
         ui_->endpoint.loadState(0);

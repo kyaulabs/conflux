@@ -1110,8 +1110,8 @@ ApplicationWindow {
                                             importedCues.currentIndex = cueRow.index
                                             deckController.jumpToImportedCue(index, library.selectedId, cueRow.index)
                                         }
-                                        Keys.onReturnPressed: clicked()
-                                        Keys.onEnterPressed: clicked()
+                                        Keys.onReturnPressed: event => { if (!event.isAutoRepeat) clicked() }
+                                        Keys.onEnterPressed: event => { if (!event.isAutoRepeat) clicked() }
                                         Accessible.focusable: enabled
                                         Accessible.name: "Jump Deck " + modelData + " to cue " + cueRow.modelData.trackNumber + ": " + cueRow.modelData.label
                                         Rectangle {
