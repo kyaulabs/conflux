@@ -51,7 +51,7 @@ public:
         std::uint64_t inputFirst44100 = 0, inputFrames44100 = 0;
         std::uint64_t outputFirst48000 = 0, outputFrames48000 = 0;
         // ChunkValidated: observedNs is receipt, validatedNs is whole-lease end.
-        std::uint64_t validatedNs = 0;
+        std::uint64_t validatedNs = 0, prerollRequestId = 0;
         // PacketAccepted only. Full timestamp is valid only if fullObserved.
         std::uint64_t packetReadyNs = 0, firstFullNs = 0;
         std::uint64_t publishBeginNs = 0, publishEndNs = 0;

@@ -393,6 +393,30 @@ class ServiceTest(unittest.TestCase):
                     harness.event("accepted", identifier=harness.ack(chunk))
                     harness.close_clean()
 
+    def test_cached_preroll_request_is_bound_to_first_overlap_lease(self):
+        for frame, predecessor, valid in ((HOP + 17, 2, True),
+                                          (HOP + 17, 1, False),
+                                          (HOP + OVERLAP, 2, False)):
+            with self.subTest(frame=frame, predecessor=predecessor):
+                def mutate(event):
+                    if event["event"] == "chunk":
+                        event.update(inference_reused=True, overlap_ms=.25, preroll_request_id=predecessor)
+                        event.pop("request_ms")
+
+                harness = Harness(self, frames=frame + 17,
+                                  configure=lambda worker: setattr(worker, "mutate", mutate)).start()
+                harness.event("ready")
+                harness.event("accepted", identifier=harness.send("load", frame=frame))
+                if valid:
+                    chunk = harness.event("chunk")
+                    self.assert_chunk(harness, chunk, frame, 17, True)
+                    self.assertEqual(chunk["preroll_request_id"], predecessor)
+                    harness.event("accepted", identifier=harness.ack(chunk))
+                    harness.close_clean()
+                else:
+                    harness.finish(error=True)
+                    self.assertFalse(any(event["event"] == "chunk" for event in harness.remaining()))
+
     def test_invalid_recognized_phase_timings_never_publish(self):
         for key in WORKER_PHASES + ("hop_service_ms",) + NATIVE_PHASES:
             for value in (True, "1", float("nan"), float("inf"), -float("inf"), -0.125):
@@ -1977,6 +2001,21 @@ class PhaseObservationAnalysisTest(unittest.TestCase):
                 self.assertEqual(result["inference_dependent_service_hops"]["count"], int(matched))
                 hop = result["chunk_phases"]["hops"][0]
                 self.assertEqual(hop.get("matching_preroll_request_id"), 43 if matched else None)
+
+    def test_cached_target_binds_predecessor_without_current_generation_start(self):
+        cached = {"inference_reused": True, "overlap_ms": .25, "preroll_request_id": 43}
+        accepted = self.summary(cached, ({},), first_frame=HOP + 17)
+        self.assertTrue(accepted["service_hops"]["complete"])
+        self.assertEqual(accepted["inferred_service_hops"]["count"], 0)
+        self.assertEqual(accepted["inference_dependent_service_hops"]["count"], 1)
+        self.assertEqual(accepted["chunk_phases"]["hops"][0]["matching_preroll_request_id"], 43)
+
+        for frame, overrides in (
+                (17, {}), (HOP + OVERLAP, {}), (HOP + 17, {"preroll_request_id": 42}),
+                (HOP + 17, {"preroll_request_id": True}), (HOP + 17, {"preroll_request_id": 0})):
+            with self.subTest(frame=frame, overrides=overrides):
+                with self.assertRaisesRegex(RuntimeError, "Invalid cached stem preroll request"):
+                    self.summary(cached | overrides, ({},), first_frame=frame)
 
     def test_service_metrics_require_terminal_loss_evidence(self):
         for label, terminal_records, complete in (

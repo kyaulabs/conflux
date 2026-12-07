@@ -273,6 +273,7 @@ int livePlayback(QGuiApplication& app, int argc, char** argv)
                 value.insert("worker_preroll", row.workerPreroll);
             }
             if (row.inferenceReused) value.insert("inference_reused", true);
+            if (row.prerollRequestId) value.insert("preroll_request_id", qint64(row.prerollRequestId));
             if (row.nativeShutdown) {
                 const auto& shutdown = *row.nativeShutdown;
                 QJsonObject native{{"kill_requested", shutdown.killRequested}};

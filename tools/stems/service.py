@@ -25,7 +25,7 @@ import numpy as np
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.stems import export as exporter
-from tools.stems.worker import CHANNELS, HOP, RATE, REPLAY_DISK_BYTES, STEMS, NativeRuntime, StemWorker
+from tools.stems.worker import CHANNELS, HOP, OVERLAP, RATE, REPLAY_DISK_BYTES, STEMS, NativeRuntime, StemWorker
 
 VERSION = 1
 MAX_INTEGER = 2**53 - 1
@@ -200,7 +200,7 @@ class _Session:
         self.runtime_ready = None
         self.runtime_revision = runtime_revision
         self.runtime_generation = self.retired_fault = 0
-        self.next_frame = 0
+        self.first_frame = self.next_frame = 0
         self.leases = [None, None]
 
     def verify_signatures(self):
@@ -237,7 +237,7 @@ class _Session:
                           else self.worker.seek(frame))
             self._new_generation(generation)
             self.loaded = self.active = True
-            self.next_frame = frame
+            self.first_frame = self.next_frame = frame
             self.source_ready = self.completed = False
             accepted.update(generation=generation, frame=frame)
         elif kind == "cancel":
@@ -389,6 +389,13 @@ class _Session:
                     or not {"overlap_ms", "hop_service_ms"} <= timings.keys()):
                 raise RuntimeError("invalid cached stem timing")
             timings["inference_reused"] = True
+        if "preroll_request_id" in event:
+            predecessor = event["preroll_request_id"]
+            if (not timings.get("inference_reused") or self.next_frame != self.first_frame
+                    or self.next_frame < HOP or self.next_frame % HOP >= OVERLAP
+                    or not _integer(predecessor, 1) or predecessor == event["request_id"]):
+                raise RuntimeError("invalid cached stem preroll request")
+            timings["preroll_request_id"] = predecessor
         if native_timings:
             # Keep the existing 32-member per-object wire cap unchanged.
             timings["native_timings"] = native_timings

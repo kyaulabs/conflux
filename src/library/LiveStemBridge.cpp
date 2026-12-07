@@ -147,11 +147,11 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using Converter = audio::StemRateConverter;
 using Buffer = audio::LiveStemBuffer;
-constexpr std::uint64_t frameBytes = 8, hop = 257985;
+constexpr std::uint64_t frameBytes = 8, hop = 257985, windowFrames = 343980;
 constexpr std::uint64_t slotBytes = 8255520, spoolBytes = 13759200, metadataBytes = 16384;
 // Keep this whole-job charge in sync with worker.py's aligned anonymous file.
 constexpr std::uint64_t replayAlignment = 4096, replaySlots = 24, ramReplayHops = 16;
-constexpr std::uint64_t replayWindowBytes = 343980 * 4 * frameBytes;
+constexpr std::uint64_t replayWindowBytes = windowFrames * 4 * frameBytes;
 constexpr std::uint64_t replayStride = (replayWindowBytes + replayAlignment - 1) / replayAlignment * replayAlignment;
 constexpr std::uint64_t replayDiskBytes = replaySlots * replayStride + replayAlignment;
 constexpr std::uint64_t wireMaximum = StemServiceJsonl::maxWireInteger;
@@ -670,7 +670,7 @@ private:
             require(generation_ < wireMaximum && returnedGeneration == generation_ + 1 &&
                 integer(value.value("frame")) == pending_.frame, "Stem accepted generation or anchor differs");
             generation_ = returnedGeneration; loaded_ = active_ = true; sourceSeen_ = rawComplete_ = false;
-            rawNext_ = pending_.frame; acceptedEpoch_ = pending_.epoch; convertedInput_ = pending_.frame;
+            rawFirst_ = rawNext_ = convertedInput_ = pending_.frame; acceptedEpoch_ = pending_.epoch;
             publishedEnd_ = pending_.target;
             auto record = observation(Kind::CommandAccepted);
             record.commandId = pending_.id; record.inputFirst44100 = pending_.frame;
@@ -709,7 +709,7 @@ private:
     void chunk(const QJsonObject& value)
     {
         keys(value, {"v", "event", "slot", "sequence", "generation", "source_id", "model_id", "file", "source_frames", "source_format", "sample_rate", "channels", "stems", "frame_start", "window_start_frame", "frames", "final", "bytes", "sha256", "request_id", "worker_ready_at", "published_at"},
-            {"request_ms", "source_read_ms", "overlap_ms", "hop_service_ms", "native_timings", "inference_reused"});
+            {"request_ms", "source_read_ms", "overlap_ms", "hop_service_ms", "native_timings", "inference_reused", "preroll_request_id"});
         current(value);
         require(sourceSeen_ && !rawComplete_ && digest(value.value("model_id")) == modelDigest() &&
             integer(value.value("source_frames")) == job_->inputFrames && text(value.value("source_format")) == "f32le" &&
@@ -739,6 +739,14 @@ private:
         require(!inferenceReused || (boolean(value.value("inference_reused")) &&
             !value.contains("native_timings") && !value.contains("request_ms") && !value.contains("source_read_ms") &&
             value.contains("overlap_ms") && value.contains("hop_service_ms")), "Invalid cached stem timing");
+        const auto requestId = integer(value.value("request_id"));
+        std::uint64_t prerollRequestId = 0;
+        if (value.contains("preroll_request_id")) {
+            prerollRequestId = integer(value.value("preroll_request_id"));
+            require(inferenceReused && rawNext_ == rawFirst_ && rawNext_ >= hop &&
+                rawNext_ % hop < windowFrames - hop && prerollRequestId > 0 && prerollRequestId != requestId,
+                "Invalid cached stem preroll request");
+        }
         const auto expected = digest(value.value("sha256"));
         if (!closing_ && acceptedEpoch_ == latest_.epoch && convertedInput_ < rawNext_) {
             // An arriving lease need not interrupt conversion of the raw data
@@ -764,7 +772,7 @@ private:
         if (lease.validated) {
             auto record = observation(Kind::ChunkValidated);
             record.observedNs = receiptNs; record.validatedNs = stamp();
-            record.requestId = integer(value.value("request_id")); record.leaseSequence = lease.sequence;
+            record.requestId = requestId; record.prerollRequestId = prerollRequestId; record.leaseSequence = lease.sequence;
             record.inputFirst44100 = lease.first; record.inputFrames44100 = lease.frames;
             record.final = boolean(value.value("final"));
             record.workerReadySeconds = value.value("worker_ready_at").toDouble();
@@ -1048,7 +1056,7 @@ private:
     std::size_t pendingFrames_ = 0, inputFrames_ = 0, inputOffset_ = 0;
     int inputSlot_ = -1;
     std::uint64_t pendingFirst_ = 0, convertedInput_ = 0, nextCommand_ = 0,
-        acceptedEpoch_ = 0, generation_ = 0, runtimeGeneration_ = 0, lastSequence_ = 0, rawNext_ = 0, publishedEnd_ = 0;
+        acceptedEpoch_ = 0, generation_ = 0, runtimeGeneration_ = 0, lastSequence_ = 0, rawFirst_ = 0, rawNext_ = 0, publishedEnd_ = 0;
     QJsonObject runtimeReady_;
     bool ready_ = false, loaded_ = false, active_ = false, sourceSeen_ = false,
         rawComplete_ = false, finished_ = false, closing_ = false, closed_ = false;
