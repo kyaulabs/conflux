@@ -1114,20 +1114,18 @@ class StemWorker:
             return None
         return output, metrics, elapsed
 
-    def _cancel_distant_inference(self, command, pending, *, needed_start=None):
+    def _cancel_unneeded_inference(self, command, pending, *, needed_start=None):
         cancel = getattr(self._native, "cancel_inference", None)
         pending_start = pending.event["window_start_frame"]
-        if needed_start is None:
-            first_start = _first_contributing_window(command.start) * HOP
-            target_start = command.start // HOP * HOP
-        else:
-            first_start = target_start = needed_start
-        # A distant seek in either direction leaves this window outside the
-        # contributing range. Keep nearby work available for replay.
-        distance = max(first_start - pending_start, pending_start - target_start)
+        first_start = (_first_contributing_window(command.start) * HOP
+                       if needed_start is None else needed_start)
+        target_start = max(command.start // HOP * HOP, first_start)
+        # Exact first-hop contributors and its immediate successor can fill
+        # the playback reserve. Unrelated cached-window proximity does not
+        # make the obsolete request useful to this seek.
         if (cancel is None or pending.source.source_format != "f32le"
                 or pending.command.source_generation != command.source_generation
-                or distance <= _SEEK_CACHE_WINDOWS * HOP):
+                or first_start <= pending_start <= target_start + HOP):
             return
         with self._condition:
             if self._command == command and not self._closed and not pending.future.done():
@@ -1165,8 +1163,8 @@ class StemWorker:
         try:
             if pending is not None and not matching and pending.command.generation < command.generation:
                 # A cached prefix can move playback beyond the original seek.
-                # Retire distant work when that prefix reaches its first miss.
-                self._cancel_distant_inference(command, pending, needed_start=start)
+                # Retire unrelated work when that prefix reaches its first miss.
+                self._cancel_unneeded_inference(command, pending, needed_start=start)
             # A matching reply can supply PCM immediately. Leave the optional
             # write staged until publication or the next required native request.
             reply = self._wait_inference(command, adopt=matching, keep_pending=matching)
@@ -1641,7 +1639,7 @@ class StemWorker:
                                 # Before a cold seek publishes, a failed old request
                                 # still belongs to its original generation. Keep a
                                 # successful reply for a contributing missing window.
-                                self._cancel_distant_inference(command, pending)
+                                self._cancel_unneeded_inference(command, pending)
                                 reply = self._wait_inference(command, adopt=retain, keep_pending=retain)
                                 if retain and reply is not None:
                                     retained_service_started = service_started

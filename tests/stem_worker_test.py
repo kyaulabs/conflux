@@ -1865,6 +1865,7 @@ class WorkerTest(unittest.TestCase):
         backend.release()
         pending = self.event(worker, "started", forward)
         self.assertEqual(pending["window_start_frame"], successor * HOP)
+        backend.cancel_inference = Mock(side_effect=AssertionError("The immediate successor must be reusable"))
 
         offset = OVERLAP - 137
         recovery = worker.seek(target * HOP + offset)
@@ -1878,6 +1879,7 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(following["request_id"], pending["request_id"])
         self.assertTrue(following.get("inference_reused"))
         self.assertEqual(backend.calls, capacity + 4)
+        backend.cancel_inference.assert_not_called()
         np.testing.assert_array_equal(first["samples"], continuous[target]["samples"][:, offset:])
         np.testing.assert_array_equal(following["samples"], continuous[successor]["samples"])
         with worker._condition:
@@ -1945,7 +1947,7 @@ class WorkerTest(unittest.TestCase):
         self.assertTrue(fake.closed)
         self.assertFalse(fake.aborted)
 
-    def test_distant_seek_retires_only_the_obsolete_request(self):
+    def test_cold_seek_retires_only_the_obsolete_request(self):
         class CancellableRuntime(FakeRuntime):
             def __init__(self):
                 super().__init__()
@@ -1972,8 +1974,13 @@ class WorkerTest(unittest.TestCase):
         forward = (_SEEK_CACHE_WINDOWS + 2) * HOP + 17
         later = (_SEEK_CACHE_WINDOWS + 3) * HOP
         rewind = HOP + 17
-        for initial, target, final_target in ((0, forward, forward), (0, forward, 0),
-                                              (later, rewind, rewind), (later, rewind, later)):
+        nearby_forward = 3 * HOP + 17
+        nearby_later = 4 * HOP
+        cases = ((0, forward, forward), (0, forward, 0),
+                 (later, rewind, rewind), (later, rewind, later),
+                 (0, nearby_forward, nearby_forward), (0, nearby_forward, 0),
+                 (nearby_later, rewind, rewind), (nearby_later, rewind, nearby_later))
+        for initial, target, final_target in cases:
             with self.subTest(initial=initial, target=target, final_target=final_target):
                 reference, _ = self.worker(max_ready=1)
                 expected = self.event(reference, "chunk", reference.load_f32(raw, final_target))
