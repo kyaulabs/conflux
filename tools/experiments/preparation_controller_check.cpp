@@ -1488,7 +1488,7 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
         wait([&] {
             controller.refreshAudioRouting();
             route = controller.audioRouting();
-            return !route["cueError"].toString().isEmpty();
+            return route["cueLabel"].toString() == "CUE MISSING";
         }, "Cue endpoint removal was not observed", false, std::chrono::seconds(2));
         const auto queuedAudioState = controller.audioState();
         require(beforeCueRemoval.cueReady && queuedAudioState.cueReady &&
@@ -1496,8 +1496,8 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
                 route["masterReady"].toBool() && !route["cueReady"].toBool(),
                 "Refreshing the removed headphone route clears cue readiness before the queued audio state drains");
         const auto cueFaultLabel = route["cueLabel"].toString();
-        require(cueFaultLabel == "CUE MISSING" || cueFaultLabel == "CUE MUTED",
-                "A removed cue route exposes the endpoint or link fault before the audio snapshot drains");
+        require(!route["cueError"].toString().isEmpty(),
+                "A removed cue route reports why it is unavailable before the audio snapshot drains");
         detail["cue_unrouted_before_audio_state_drain"] = true;
         detail["cue_route_feedback"] = QJsonObject{{"suspended", "CUE WAITING"},
             {"resumed", "CUE ROUTED"}, {"removed", cueFaultLabel}};

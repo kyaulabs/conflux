@@ -963,8 +963,18 @@ public:
         installPendingCue();
         const auto check = resolveAudioRouting(collectRouting(), RoutingConfig{routes_.master, routes_.cue});
         if (!check.master) { setError("Master playback endpoint disappeared or changed; select it again"); return; }
-        if (routes_.cue && !check.cue && !cueFailed_)
-            failCue(CueRouteStatus::MissingEndpoint, "Cue playback endpoint disappeared or changed; select it again");
+        if (routes_.cue && !check.cue) {
+            constexpr auto missingCue = "Cue playback endpoint disappeared or changed; select it again";
+            if (!cueFailed_) {
+                failCue(CueRouteStatus::MissingEndpoint, missingCue);
+            } else if (check.cueStatus == CueRouteStatus::MissingEndpoint &&
+                       cueStatus_.load(std::memory_order_relaxed) != CueRouteStatus::MissingEndpoint) {
+                // Link removal can arrive before the sink disappears from the registry.
+                // Update the diagnosis without restarting cue link cleanup.
+                cueError_ = missingCue;
+                cueStatus_.store(CueRouteStatus::MissingEndpoint, std::memory_order_release);
+            }
+        }
         for (std::size_t index = 0; index < owned_.size(); ++index) {
             const auto& link = owned_[index];
             if (!link.proxy || (index >= 2 && !routes_.cue)) continue;
