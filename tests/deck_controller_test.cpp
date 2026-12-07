@@ -1454,6 +1454,12 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
             QCOMPARE(bpm(controller, 0)["reference"].toDouble(), 128.4);
         }
+        const auto catalog = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/library.json";
+        auto saved = QtConcurrent::run([catalog, identity] {
+            return conflux::library::LibraryCatalog(catalog).updateSavedCue(identity, frames, 6400);
+        });
+        saved.waitForFinished();
+        QCOMPARE(saved.result().front().savedCueFrame.value_or(0), std::uint64_t(6400));
         {
             conflux::DeckController controller(options);
             QTRY_VERIFY_WITH_TIMEOUT(controller.libraryReady(), 5000);
@@ -1464,7 +1470,12 @@ private slots:
             QVERIFY(controller.audioState().sourceFrames[1] != frames);
             QCOMPARE(bpm(controller, 1)["reference"].toDouble(), 128.4);
             QVERIFY(bpm(controller, 1)["manual"].toBool());
-            QVERIFY(controller.decks()[1].toMap()["savedCue"].toMap()["saveReason"].toString().contains("source length"));
+            const auto cue = controller.decks()[1].toMap()["savedCue"].toMap();
+            QVERIFY(cue["saved"].toBool());
+            QCOMPARE(cue["frame"].toString(), QString("6400"));
+            QVERIFY(cue["saveReason"].toString().contains("acknowledge"));
+            QVERIFY(cue["recallReason"].toString().contains("acknowledge"));
+            QCOMPARE(controller.audioState().sourceFrame[1], std::uint64_t(0));
 
             controller.loadLibraryTrack(0, identity);
             QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);

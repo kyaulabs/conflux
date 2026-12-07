@@ -530,7 +530,7 @@ void runStemController(const std::filesystem::path& output, const QString& fixtu
     // Keep a long advancing peer while the replacement is small enough for
     // instrumented cold preparation to finish before that peer's natural EOF.
     const auto stemTarget = QDir(fixtures).filePath("stem-controller-target.wav");
-    constexpr std::uint32_t targetFrames = 4 * 48000;
+    constexpr std::uint32_t targetFrames = 114561; // The 44.1 kHz stem round trip changes the endpoint.
     writeFixture(stemTarget, 2048, 3072, targetFrames);
     controller.importTrack(QUrl::fromLocalFile(stemTarget));
     wait([&] { return !controller.busy(); }, "Short stem target import did not finish");
@@ -618,6 +618,52 @@ void runStemController(const std::filesystem::path& output, const QString& fixtu
             controller.retainedPcmBytes() == (bank.sourceFrames[0] + bank.sourceFrames[1]) * 8 * 4 &&
             controller.recording()["active"].toBool() && sinkMatches(),
             "Cached bank handoff resets only its target and retains both complete owners without restarting A or recording");
+
+    require(bank.sourceFrames[1] != targetFrames, "Prepared B and the catalog share a source with different endpoints");
+    controller.setDeckGain(1, 0.0);
+    controller.seekSeconds(1, 6400 / 48000.0);
+    wait([&] { const auto state = controller.audioState();
+        return state.sourceFrame[1] == 6400 && state.deckGain[1] == 0.F &&
+               state.lastCommandId >= controller.submittedCommands();
+    }, "Muted prepared B did not seek to the saved-CUE test position");
+    require(controller.cuePress(1), "Prepared B CUE press was not accepted");
+    wait([&] { const auto state = controller.audioState();
+        return state.cueHeld[1] && state.cueFrame[1] == 6400 && state.lastCommandId >= controller.submittedCommands();
+    }, "Prepared B did not acknowledge its native cue");
+    controller.cueRelease(1);
+    wait([&] { const auto state = controller.audioState();
+        return !state.cueHeld[1] && state.lastCommandId >= controller.submittedCommands();
+    }, "Prepared B CUE release did not acknowledge");
+    const auto saveCommands = controller.submittedCommands();
+    require(controller.saveDeckCue(1) && controller.submittedCommands() == saveCommands,
+            "Save CUE writes the original track despite prepared endpoint rounding");
+    wait([&] { return !controller.busy(); }, "Prepared B saved CUE did not finish writing");
+    const auto savedCue = controller.decks()[1].toMap()["savedCue"].toMap();
+    require(controller.libraryError().isEmpty() && savedCue["frame"].toString() == "6400",
+            "Prepared B shows the exact cue written to its original catalog row");
+    const auto sharedEnd = std::min<std::uint64_t>(targetFrames, bank.sourceFrames[1]);
+    controller.seekSeconds(1, sharedEnd / 48000.0);
+    wait([&] { const auto state = controller.audioState();
+        return state.sourceFrame[1] == sharedEnd && state.lastCommandId >= controller.submittedCommands();
+    }, "Prepared B did not reach the end of the shared source range");
+    const auto recallCommands = controller.submittedCommands();
+    require(!controller.saveDeckCue(1) && controller.error().contains("before its end") &&
+            controller.submittedCommands() == recallCommands,
+            "Prepared B rejects saving at the shorter source endpoint");
+    require(controller.recallDeckCue(1), "Prepared B can recall an interior cue from the shared source endpoint");
+    wait([&] { const auto state = controller.audioState();
+        return state.sourceFrame[1] == 6400 && state.lastCommandId == recallCommands + 1;
+    }, "Prepared B recall did not land at its exact saved frame");
+    const auto afterCue = controller.audioState();
+    require(!afterCue.playing[1] && afterCue.cueFrame[1] == 6400 && afterCue.playing[0] &&
+            afterCue.sourceGeneration[0] == bank.sourceGeneration[0] &&
+            afterCue.sourceFrame[0] - bank.sourceFrame[0] == afterCue.outputFrame - bank.outputFrame &&
+            controller.recording()["active"].toBool() && sinkMatches(),
+            "Prepared CUE recall preserves paused B and the original advancing peer and writer");
+    observations["saved_stem_cue"] = QJsonObject{{"catalog_frames", qint64(targetFrames)},
+        {"stem_frames", qint64(bank.sourceFrames[1])}, {"shared_end_frame", qint64(sharedEnd)},
+        {"recalled_frame", qint64(afterCue.sourceFrame[1])}, {"saved_without_audio_command", true},
+        {"shared_end_save_rejected", true}, {"peer_and_writer_retained", true}};
 
     const auto beforeNormal = controller.audioState();
     controller.loadLibraryTrack(1, libraryId);
