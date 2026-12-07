@@ -1461,6 +1461,7 @@ class StemWorker:
         if first_complete is not None:
             first_window = target_window
         previous = None
+        preroll_request = None
         next_hop_eligible_at = None
         for index in range(first_window, (source.frames + HOP - 1) // HOP):
             self._check(command)
@@ -1507,6 +1508,7 @@ class StemWorker:
                 if preroll:
                     previous = overlap_tail
                     if source.source_format == "f32le" and not timings.get("inference_reused", False):
+                        preroll_request = request_id
                         with self._condition:
                             if self._closed or self._command != command:
                                 raise _Superseded
@@ -1552,6 +1554,10 @@ class StemWorker:
                      "overlap_ms": (ready - overlap_started) * 1000,
                      "hop_service_ms": (ready - service_started) * 1000,
                      "control_latency_ms": (ready - command.issued) * 1000}
+            # The cached target may depend on a predecessor that started
+            # under another generation. Carry its identity with this lease.
+            if index == target_window and preroll_request is not None and timings.get("inference_reused"):
+                event["preroll_request_id"] = preroll_request
             with self._condition:
                 if self._closed or self._command != command:
                     raise _Superseded

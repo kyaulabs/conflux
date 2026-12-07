@@ -2195,6 +2195,50 @@ class WorkerTest(unittest.TestCase):
                     resume.set()
                     worker.close(timeout=.05)
 
+    def test_cached_target_identifies_its_adopted_predecessor(self):
+        raw = self.root / "adopted-preroll.f32"
+        fixture(self.root / "adopted-preroll.wav", 2 * HOP + OVERLAP + 2048).astype("<f4").tofile(raw)
+        reference, _ = self.worker()
+        expected = np.concatenate([x["samples"] for x in self.collect(reference, reference.load_f32(raw))], axis=1)
+
+        worker, native = self.worker(FakeRuntime(blocked=True), max_ready=1)
+        target_window = 2 * HOP
+        cached_frame = target_window + OVERLAP
+        target_generation = worker.load_f32(raw, start_frame=cached_frame)
+        target = self.event(worker, "started", target_generation)
+        self.assertEqual((target["window_start_frame"], target["preroll"]), (target_window, False))
+        self.assertTrue(native.wait_call(1))
+        native.release()
+        cached, = self.collect(worker, target_generation)
+        self.assertEqual(cached["request_id"], target["request_id"])
+        np.testing.assert_array_equal(cached["samples"], expected[:, cached_frame:])
+
+        prior_generation = worker.seek(HOP + OVERLAP)
+        predecessor = self.event(worker, "started", prior_generation)
+        self.assertEqual((predecessor["window_start_frame"], predecessor["preroll"]), (HOP, False))
+        self.assertTrue(native.wait_call(2))
+
+        waited = threading.Event()
+        real_wait = worker._wait_inference
+
+        def observe_wait(command=None, **kwargs):
+            if command is not None and command.generation > prior_generation and kwargs.get("adopt") and not waited.is_set():
+                self.assertFalse(worker._pending_inference.future.done())
+                waited.set()
+            return real_wait(command, **kwargs)
+
+        frame = target_window + 17
+        with patch.object(worker, "_wait_inference", observe_wait):
+            new_generation = worker.seek(frame)
+            self.assertTrue(waited.wait(3), "Seek failed to adopt the blocked predecessor")
+            native.release()
+            first, = self.collect(worker, new_generation)
+        self.assertEqual((first["frame_start"], first["request_id"], native.calls),
+                         (frame, cached["request_id"], 2))
+        self.assertIs(first["inference_reused"], True)
+        self.assertEqual(first["preroll_request_id"], predecessor["request_id"])
+        np.testing.assert_array_equal(first["samples"], expected[:, frame:])
+
     def test_seek_uses_active_preroll_before_first_target_chunk(self):
         raw = self.root / "seek-active-preroll.f32"
         self.audio.astype("<f4").tofile(raw)

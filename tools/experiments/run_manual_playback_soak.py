@@ -671,12 +671,24 @@ def summarize_live_observations(path, native):
                 raise RuntimeError("Invalid cached stem timing")
             # A cached target can still wait for a fresh predecessor before
             # the first lease of an overlap seek can be reconstructed.
+            window, offset = divmod(row["input_first"], STEM_HOP_FRAMES)
+            predecessor_frame = (window - 1) * STEM_HOP_FRAMES
+            first_overlap = (reused and first_lease and epoch["validated_contiguous"] and
+                             window > 0 and offset < STEM_OVERLAP_FRAMES)
             preroll_request = None
-            if reused and first_lease and epoch["validated_contiguous"]:
-                window, offset = divmod(row["input_first"], STEM_HOP_FRAMES)
-                preroll = preroll_starts.get((row["epoch"], (window - 1) * STEM_HOP_FRAMES))
-                if (offset < STEM_OVERLAP_FRAMES and preroll
-                        and accepted_at[row["generation"]] <= preroll["observed_ns"] <= row["observed_ns"]):
+            if "preroll_request_id" in row:
+                preroll_request = row["preroll_request_id"]
+                if (not first_overlap or type(preroll_request) is not int or not 0 < preroll_request < 2**53
+                        or preroll_request == row["request_id"]):
+                    raise RuntimeError("Invalid cached stem preroll request")
+                predecessor = request_starts.get(preroll_request)
+                if predecessor and (predecessor["input_first"] != predecessor_frame
+                        or predecessor["observed_ns"] > row["observed_ns"]):
+                    raise RuntimeError("Cached stem preroll timing disagrees with its request")
+            elif first_overlap:
+                # Older evidence only recorded starts for the current seek.
+                preroll = preroll_starts.get((row["epoch"], predecessor_frame))
+                if preroll and accepted_at[row["generation"]] <= preroll["observed_ns"] <= row["observed_ns"]:
                     preroll_request = preroll["request_id"]
             if row["hop_service_present"]:
                 if not math.isfinite(row["hop_service_ms"]) or row["hop_service_ms"] < 0:
