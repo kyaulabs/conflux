@@ -322,10 +322,12 @@ public:
     static constexpr std::uint32_t cueActive = 1, cuePublished = 2, cueBufferFault = 4;
     static constexpr std::uint32_t cueStateMask = cueActive | cuePublished | cueBufferFault;
 
-    bool cueRouteOpen() const noexcept
+    bool cueActivationOpen(std::uint32_t activation) const noexcept
     {
+        const auto current = cueReadiness_.load(std::memory_order_acquire);
         return cueGate_.load(std::memory_order_acquire) &&
-            !(cueReadiness_.load(std::memory_order_acquire) & cueBufferFault);
+            ((current ^ activation) & ~cueStateMask) == 0 &&
+            (current & (cueActive | cueBufferFault)) == cueActive;
     }
     void setCueGate(bool open) noexcept
     {
@@ -1308,7 +1310,10 @@ public:
                 pw_loop_signal_event(pw_thread_loop_get_loop(self.loop_), self.cueResetEvent_);
             }
         } cueResetReceipt{self, cueReset, resettingCue};
-        if (resettingCue) {
+        const auto cueGeneration = cueStateAtEntry & ~cueStateMask;
+        const bool activationChanged = cueGeneration != self.cueOutputGeneration_;
+        self.cueOutputGeneration_ = cueGeneration;
+        if (resettingCue || activationChanged) {
             self.cueMissedBlock_ = false;
             if (self.lastPublication_) self.lastPublication_->hasCueSamples = false;
             self.retained_.includesCue = self.retained_.cueRemixable = false;
@@ -1360,8 +1365,7 @@ public:
         std::array<bool, 4> valid{};
         // An inactive cue link can have buffers before it can consume them.
         // Leave both ports alone until this activation has a live stereo route.
-        const bool acquireCue = !resettingCue &&
-            (cueStateAtEntry & (cueActive | cueBufferFault)) == cueActive && self.cueRouteOpen();
+        const bool acquireCue = !resettingCue && self.cueActivationOpen(cueStateAtEntry);
         for (std::size_t index = 0; index < 4; ++index) {
             if (index >= 2 && !acquireCue) continue;
             auto* buffer = buffers[index] = pw_filter_dequeue_buffer(self.portData_[index]);
@@ -1388,7 +1392,7 @@ public:
         const bool masterValid = !expiredDuringAcquire && valid[0] && valid[1];
         const bool cueValid = !expiredDuringAcquire && valid[2] && valid[3];
         if (masterValid) self.masterBuffersReady_.store(true, std::memory_order_release);
-        bool cue = acquireCue && self.cueRouteOpen();
+        bool cue = acquireCue && self.cueActivationOpen(cueStateAtEntry);
         // A ready graph can temporarily lose its buffers while PipeWire
         // renegotiates the quantum. One missing block uses the allowance
         // until the required buffers are seen again.
@@ -1426,7 +1430,7 @@ public:
         if (cue && cueValid && !repeated) self.cueMissedBlock_ = false;
         // A recoverable cue miss may be followed by a complete retry of
         // this stamp. Stage its full stereo PCM even without mapped ports.
-        bool stageCue = canReplay && acquireCue && self.cueRouteOpen();
+        bool stageCue = canReplay && acquireCue && self.cueActivationOpen(cueStateAtEntry);
         if (stageCue && !cueValid) {
             for (std::size_t channel = 2; channel < outputs.size(); ++channel)
                 outputs[channel] = self.publishScratch_[channel].data();
@@ -1519,7 +1523,7 @@ public:
                 auto cuePcm = std::span(self.cueScratch_).first(count * 2U);
                 // Never append cue state across an in-block source handoff.
                 const bool wholeCue = count == frames || (!replacementPending && (!offset || capturedCue));
-                capturedCue = stageCue && self.cueRouteOpen() && retainRenderedOutput && wholeCue &&
+                capturedCue = stageCue && self.cueActivationOpen(cueStateAtEntry) && retainRenderedOutput && wholeCue &&
                     (self.renderer_.sourceFrames(0) || self.renderer_.sourceFrames(1));
                 const bool produced = capturedCue ?
                     self.renderer_.captureBuses(master, cuePcm, self.retained_.cueBlock, offset) :
@@ -1541,7 +1545,7 @@ public:
                 }
                 self.accumulateMeters(self.renderer_.meters());
                 self.tap_.push(master);
-                const bool cueOpen = self.cueRouteOpen();
+                const bool cueOpen = self.cueActivationOpen(cueStateAtEntry);
                 cue = cue && cueOpen;
                 stageCue = stageCue && cueOpen;
                 for (std::size_t frame = 0; frame < count; ++frame) {
@@ -1561,10 +1565,11 @@ public:
         }
         // A control-loop link notification may close the cue gate while this
         // block is rendered. Recheck before handing either cue buffer back.
-        const bool cueOpen = acquireCue && self.cueRouteOpen();
+        const bool cueOpen = acquireCue && self.cueActivationOpen(cueStateAtEntry);
         cue = cue && cueOpen;
         if (repeated && !cueOpen) self.lastPublication_->hasCueSamples = false;
-        const bool copyCue = cue && (!repeated || self.lastPublication_->hasCueSamples);
+        const bool copyCue = cue && (!repeated || self.lastPublication_->hasCueSamples) &&
+            (!resumed || self.retained_.includesCue);
 
         bool expired = expiredDuringAcquire || (durationValid && callbackExpired(position->clock, clock));
         if (!expired) {
@@ -1608,7 +1613,7 @@ public:
             // Publish neither channel when its stereo partner is missing.
             const bool publishMaster = queuedChunks[0] && queuedChunks[1];
             const bool publishCue = queuedChunks[2] && queuedChunks[3] &&
-                cueOpen && self.cueRouteOpen();
+                (copyCue || !renderedPlayback) && cueOpen && self.cueActivationOpen(cueStateAtEntry);
             for (std::size_t index = 0; index < queuedChunks.size(); ++index) {
                 if (index < 2 ? publishMaster : publishCue) {
                     queuedChunks[index]->size = frames * sizeof(float);
@@ -1642,7 +1647,7 @@ public:
         }
         if (!repeated && !expired && canReplay && clock.nsec && (resumed || rendered == frames) &&
             publishedSamples && queuedChunks[0] && queuedChunks[0]->size && queuedChunks[1] && queuedChunks[1]->size) {
-            const bool hasCueSamples = stageCue && self.cueRouteOpen() &&
+            const bool hasCueSamples = stageCue && self.cueActivationOpen(cueStateAtEntry) &&
                 (!resumed || self.retained_.includesCue);
             self.lastPublication_ = PublishedOutput{clock, hasCueSamples};
         }
@@ -1655,7 +1660,7 @@ public:
             self.retained_.clock = clock;
             // Finish publishing the fade before installing this replacement.
             self.retained_.fadingReplacementGeneration = replacementCompleted ? 0 : replacementGeneration;
-            self.retained_.includesCue = stageCue && self.cueRouteOpen() &&
+            self.retained_.includesCue = stageCue && self.cueActivationOpen(cueStateAtEntry) &&
                 (!resumed || self.retained_.includesCue);
             self.retained_.cueRemixable = self.retained_.includesCue &&
                 (resumed ? self.retained_.cueRemixable : capturedCue);
@@ -1679,6 +1684,14 @@ public:
             (void)self.handoff_.complete(replacementInstalled, retiredState, self.renderer_.frameClock());
         const auto elapsed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-began).count());
         self.timing_.observe(elapsed, rendered, position ? &clock : nullptr);
+        // PipeWire consumes these extents after the callback returns. A link
+        // can pause and reactivate while this block is being published.
+        if (queuedChunks[2] && queuedChunks[2]->size && !self.cueActivationOpen(cueStateAtEntry)) {
+            for (std::size_t index = 2; index < queuedChunks.size(); ++index) {
+                queuedChunks[index]->size = 0;
+                buffers[index]->size = 0;
+            }
+        }
     }
 
     bool start(std::string& error, const RoutingConfig& config, bool discoveryOnly = false)
@@ -1864,6 +1877,7 @@ public:
     std::uint32_t lastUsableQuantum_ = 0; // Real-time callback owned.
     std::optional<CallbackTiming::DriverClock> masterMissedBlock_; // Real-time callback owned.
     bool cueMissedBlock_ = false; // Real-time callback owned.
+    std::uint32_t cueOutputGeneration_ = 0; // Real-time callback owned.
     // Keep the previous mapped payload intact until the new PCM is ready.
     std::array<std::array<float, publicationFrames>, 4> publishScratch_{};
     struct PublishedOutput {
