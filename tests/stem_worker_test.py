@@ -1571,7 +1571,12 @@ class WorkerTest(unittest.TestCase):
         self.event(worker, "chunk", worker.load_f32(raw))
         late = worker.seek(target * HOP + offset)
         expected = self.event(worker, "chunk", late)["samples"]
-        self.event(worker, "complete", late, timeout=8)
+        # Drain the forward suffix one hop at a time. This checks progress
+        # without imposing an aggregate I/O deadline on the replay fixture.
+        for index in range(target + 1, target + _REPLAY_SLOTS):
+            chunk = self.event(worker, "chunk", late)
+            self.assertEqual((chunk["frame_start"], chunk["frames"]), (index * HOP, HOP))
+        self.assertEqual(self.event(worker, "complete", late)["frame_start"], frames)
         finalized = worker._finalized_hops
         disk = finalized.disk
         if disk.fd is None:
