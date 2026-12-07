@@ -836,7 +836,15 @@ public:
             const bool accepted = ready() && routes_.master && selected.master &&
                 samePortIdentity(routes_.master->left, selected.master->left) &&
                 samePortIdentity(routes_.master->right, selected.master->right);
-            if (accepted) {
+            const bool sameCue = (!routing.cue && !config_.cue) ||
+                (routing.cue && config_.cue &&
+                    samePortIdentity(routing.cue->left, config_.cue->left) &&
+                    samePortIdentity(routing.cue->right, config_.cue->right));
+            // A duplicate Apply must not restart link retirement or discard the
+            // acknowledgement for the same pair that is currently being linked.
+            const bool samePendingCue = sameCue && !cueFailed_ &&
+                (cueReconfiguring_ || cueLinksSequence_ >= 0);
+            if (accepted && !samePendingCue) {
                 config_ = routing;
                 setCueGate(false);
                 setCueActivity(false);
