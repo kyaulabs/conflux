@@ -2142,6 +2142,107 @@ private slots:
         QVERIFY(ui_->endpoint.calls.isEmpty());
     }
 
+    void libraryPreparationRemainsReachableWithLargeText_data()
+    {
+        QTest::addColumn<int>("fontPixels");
+        QTest::newRow("default") << 15;
+        QTest::newRow("large") << 24;
+    }
+
+    void libraryPreparationRemainsReachableWithLargeText()
+    {
+        QFETCH(int, fontPixels);
+        const auto oldFont = QGuiApplication::font();
+        const auto restoreFont = qScopeGuard([this, oldFont] {
+            ui_.reset();
+            QGuiApplication::setFont(oldFont);
+        });
+        ui_.reset();
+        auto font = oldFont;
+        font.setPixelSize(fontPixels);
+        QGuiApplication::setFont(font);
+        ui_ = std::make_unique<UiFixture>();
+        ui_->load();
+        QVERIFY2(ui_->window, qPrintable(ui_->warnings.join('\n')));
+        ui_->window->resize(1180, 760);
+        QVERIFY(QTest::qWaitForWindowExposed(ui_->window));
+        QTRY_COMPARE(ui_->window->size(), QSize(1180, 760));
+
+        const QString id(64, QLatin1Char('e'));
+        const auto title = QStringLiteral("Extended club performance and continuous live arrangement ")
+            .repeated(4).trimmed();
+        ui_->endpoint.setLibrary({QVariantMap{{"id", id}, {"name", title},
+                                             {"path", "/tmp/demo.wav"}, {"durationSeconds", 95.0},
+                                             {"available", true},
+                                             {"cues", QVariantList{QVariantMap{{"trackNumber", 1},
+                                                 {"label", "Opening"}, {"frame", qint64(48000)},
+                                                 {"seconds", 1.0}}}}}});
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.setSourceId(0, id);
+        ui_->endpoint.setReady(true);
+        QVERIFY(ui_->openLibrary(0));
+        QTRY_VERIFY(ui_->item("libraryTrack0"));
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(ui_->item("libraryTrack0")));
+        QTRY_COMPARE(ui_->object("libraryDrawer")->property("selectedId").toString(), id);
+        ui_->endpoint.setPreparation("Reading cues", -1, true, false, "Demo.cue");
+        auto* cancel = ui_->item("preparationCancel");
+        QVERIFY(cancel);
+        QTRY_VERIFY(cancel->isVisible() && cancel->isEnabled());
+
+        const auto frame = [](QQuickItem* item) {
+            return item->mapRectToScene(QRectF(QPointF(0, 0), item->size()));
+        };
+        const QRectF window(QPointF(0, 0), ui_->window->size());
+        const auto visible = [&](QQuickItem* item) {
+            if (!item->isVisible() || !window.adjusted(-.5, -.5, .5, .5).contains(frame(item)))
+                return false;
+            for (auto* ancestor = item->parentItem(); ancestor; ancestor = ancestor->parentItem()) {
+                if (ancestor->clip() && !frame(ancestor).adjusted(-.5, -.5, .5, .5).contains(frame(item)))
+                    return false;
+            }
+            return true;
+        };
+        auto* close = ui_->item("libraryClose");
+        auto* cuePath = ui_->item("libraryCuePath");
+        QVERIFY(close && cuePath);
+        cuePath->forceActiveFocus();
+        QTRY_VERIFY(cuePath->hasActiveFocus());
+        for (int step = 0; step < 18 && !cancel->hasActiveFocus(); ++step)
+            QTest::keyClick(ui_->window, Qt::Key_Tab);
+        QTRY_VERIFY(cancel->hasActiveFocus());
+        QTRY_VERIFY(visible(cancel) && visible(close) && frame(close).bottom() < frame(cancel).top());
+        const auto closeBounds = frame(close);
+        const auto cancelBounds = frame(cancel);
+        if (fontPixels == 24) {
+            auto* body = ui_->item("libraryBodyViewport");
+            QVERIFY(body);
+            QTRY_VERIFY(body->property("contentHeight").toDouble() > body->height());
+            const auto origin = body->property("originY").toDouble();
+            QVERIFY(body->setProperty("contentY", origin));
+            const auto point = body->mapToScene(QPointF(8, 16)).toPoint();
+            QWheelEvent wheel(
+                QPointF(point), QPointF(ui_->window->mapToGlobal(point)), {}, {0, -720},
+                Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+            wheel.setTimestamp(++QTest::lastMouseTimestamp);
+            QGuiApplication::sendEvent(ui_->window, &wheel);
+            QTRY_VERIFY(body->property("contentY").toDouble() > origin);
+            QCOMPARE(frame(close), closeBounds);
+            QCOMPARE(frame(cancel), cancelBounds);
+
+            close->forceActiveFocus();
+            QTRY_VERIFY(close->hasActiveFocus());
+            QTest::keyClick(ui_->window, Qt::Key_Tab);
+            QTRY_VERIFY(ui_->item("deck0Path")->hasActiveFocus());
+            QTRY_VERIFY(visible(ui_->item("deck0Path")));
+            QCOMPARE(frame(close), closeBounds);
+            QCOMPARE(frame(cancel), cancelBounds);
+        }
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(cancel));
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls.first().toMap()["action"].toString(), QString("cancelPreparation"));
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
     void libraryFileBrowseFitsAtLaptopSizes_data()
     {
         QTest::addColumn<QSize>("viewport");
