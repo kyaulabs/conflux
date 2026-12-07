@@ -1555,29 +1555,35 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(replay_early(require_reuse=True), first)
 
     def test_opening_rewind_preserves_future_hop_only_on_disk(self):
-        from tools.stems.worker import _FINALIZED_HOPS, _REPLAY_SLOTS
+        for frame in (0, 17, OVERLAP + 17):
+            with self.subTest(frame=frame):
+                self._check_opening_rewind_preserves_future_hop(frame)
+
+    def _check_opening_rewind_preserves_future_hop(self, opening_frame):
+        from tools.stems.worker import _REPLAY_SLOTS
 
         target = _REPLAY_SLOTS + 1
         offset = 17
         raw = self.root / "forward-disk-replay.f32"
-        frames = (target + _FINALIZED_HOPS + 4) * HOP
+        frames = (target + _REPLAY_SLOTS) * HOP
         np.resize(self.audio, (frames, CHANNELS)).astype("<f4").tofile(raw)
         worker, _ = self.worker(max_ready=1, _finalized_replay=True, _replay_directory=self.root)
         self.event(worker, "chunk", worker.load_f32(raw))
-        late = self.collect(worker, worker.seek(target * HOP + offset))
-        expected = late[0]["samples"]
-        del late
+        late = worker.seek(target * HOP + offset)
+        expected = self.event(worker, "chunk", late)["samples"]
+        self.event(worker, "complete", late, timeout=8)
         finalized = worker._finalized_hops
         disk = finalized.disk
         if disk.fd is None:
             self.skipTest("Test filesystem lacks anonymous direct I/O")
+        self.assertEqual(len(disk.entries), _REPLAY_SLOTS)
         self.assertIsNone(finalized.get(target * HOP, finalized.source))
         self.assertIsNotNone(disk.find(target * HOP))
 
-        rewind = worker.seek(0)
+        rewind = worker.seek(opening_frame)
         for index in range(target + 1):
             chunk = self.event(worker, "chunk", rewind)
-            self.assertEqual(chunk["frame_start"], index * HOP)
+            self.assertEqual(chunk["frame_start"], max(opening_frame, index * HOP))
         self.assertTrue(chunk.get("inference_reused", False))
         np.testing.assert_array_equal(chunk["samples"][:, offset:], expected)
         with worker._condition:

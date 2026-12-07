@@ -1589,7 +1589,7 @@ class StemWorker:
                     if self._closed or finalized.source is not source:
                         raise _Superseded
                     archive_slot = finalized.disk.begin_write(
-                        start, finalized.hops, preserve_forward=command.start == 0)
+                        start, finalized.hops, preserve_forward=target_window == 0)
                     if archive_slot is not None:
                         self._deferred_replay = (
                             finalized, source, (archive_slot, start, request_id, completed_hop, overlap_tail))
