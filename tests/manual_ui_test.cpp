@@ -1211,6 +1211,21 @@ private slots:
         QVERIFY(stop->hasActiveFocus());
         QTRY_VERIFY2(fullyVisible(stop), "A routing update moved the focused Stop / Save out of view");
 
+        const auto compactHeight = viewport->height();
+        ui_->window->resize(1180, 840);
+        QTRY_VERIFY(viewport->height() > compactHeight);
+        firstPicker->forceActiveFocus();
+        QTRY_VERIFY(fullyVisible(firstPicker));
+        QVERIFY2(walk(stop, Qt::Key_Tab), "Tab did not reach Stop / Save in the taller window");
+        QTRY_VERIFY(fullyVisible(stop));
+        QVERIFY2(frame(stop).bottom() > frame(viewport).top() + compactHeight + .5,
+            "Shrinking the viewport must clip the focused control before automatic scrolling");
+
+        ui_->window->resize(1180, 760);
+        QTRY_COMPARE(viewport->height(), compactHeight);
+        QVERIFY(stop->hasActiveFocus());
+        QTRY_VERIFY2(fullyVisible(stop), "Resizing the window clipped the focused Stop / Save control");
+
         const auto manuallySelectedY = viewport->property("originY");
         QVERIFY(viewport->setProperty("contentY", manuallySelectedY));
         QVERIFY(!fullyVisible(stop));
@@ -1218,6 +1233,17 @@ private slots:
         ui_->endpoint.setRoutingError(routingDiagnostic + QStringLiteral(
             "\nThe device is still disconnected. Check its connection before selecting it again."));
         QTRY_VERIFY(viewport->property("contentHeight").toReal() > expandedHeight);
+        QCoreApplication::processEvents();
+        QCOMPARE(viewport->property("contentY"), manuallySelectedY);
+        QVERIFY(stop->hasActiveFocus());
+
+        ui_->window->resize(1180, 840);
+        QTRY_VERIFY(viewport->height() > compactHeight);
+        QCoreApplication::processEvents();
+        QCOMPARE(viewport->property("contentY"), manuallySelectedY);
+        QVERIFY(stop->hasActiveFocus());
+        ui_->window->resize(1180, 760);
+        QTRY_COMPARE(viewport->height(), compactHeight);
         QCoreApplication::processEvents();
         QCOMPARE(viewport->property("contentY"), manuallySelectedY);
         QVERIFY(stop->hasActiveFocus());
