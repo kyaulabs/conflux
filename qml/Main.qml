@@ -1214,7 +1214,9 @@ ApplicationWindow {
             if (keys.some(key => optionIndex(playbackOptions, key) < 0))
                 return qsTr("An output is unavailable. Select another playback port.")
             const routing = deckController.audioRouting
-            const master = masterLeft ? [masterLeft, masterRight] : routing.defaultMasterPorts
+            const keepActiveDefault = deckController.recording.active && !routing.masterLeft
+            const defaultMaster = keepActiveDefault ? routing.activeMasterPorts : routing.defaultMasterPorts
+            const master = masterLeft ? [masterLeft, masterRight] : defaultMaster
             if (!masterLeft)
                 keys.push(...master)
             if (keys.some((key, index) => keys.indexOf(key) !== index))
@@ -1488,7 +1490,7 @@ ApplicationWindow {
                         color: Brand.ConfluxTheme.text
                     }
                     Label {
-                        text: "Records the post-master mix to a new stereo WAV file. Headphone cue is excluded. Enter a new absolute .wav path; existing files are never overwritten. Stop recording before applying outputs."
+                        text: "Records the post-master mix to a new stereo WAV file. Headphone cue is excluded. Enter a new absolute .wav path. Existing files are preserved."
                         wrapMode: Text.WordWrap
                         color: Brand.ConfluxTheme.muted
                         Layout.fillWidth: true
