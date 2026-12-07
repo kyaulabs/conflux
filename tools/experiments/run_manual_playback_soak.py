@@ -254,12 +254,14 @@ OPENVINO_ABSENT_PHASES = frozenset({"native_graph_upload_ms", "native_graph_comp
 def live_timing_passes(observations, *, openvino_cpu=False):
     hops = observations["service_hops"]
     inferred = observations.get("inferred_service_hops", hops)
+    inference_dependent = observations.get("inference_dependent_service_hops", inferred)
     phases = observations["chunk_phases"]["fields"]
     count = hops["count"]
     return (observations["service_metrics_complete"] and hops["complete"]
             and count == observations["kind_counts"]["ChunkValidated"] > 0
             and hops["nearest_rank_p99_ms"] < 4095
-            and 0 < inferred["count"] <= count and inferred["nearest_rank_p99_ms"] < 4095
+            and 0 < inferred["count"] <= inference_dependent["count"] <= count
+            and inferred["nearest_rank_p99_ms"] < 4095 and inference_dependent["nearest_rank_p99_ms"] < 4095
             and set(phases) == set(LIVE_PHASE_NAMES)
             and all(row["count"] == (0 if openvino_cpu and key in OPENVINO_ABSENT_PHASES
                                      else count if key == "overlap_ms" else inferred["count"])
@@ -272,6 +274,7 @@ HOUR_DISK_REPLAY_SCREEN_SEEK = 235 * 48000
 HOUR_FRESH_SOURCES = ((4127760, 4492801), (5933655, 6458401), (10319400, 11232001), HOUR_DISK_REPLAY_SOURCE)
 HOUR_SCREEN_SECONDS = 540
 STEM_HOP_FRAMES = 257985
+STEM_OVERLAP_FRAMES = 85995
 RETAINED_OPENING_FRAMES = 262144  # PreparedPlayback::liveReserveFrames at 48 kHz.
 
 
@@ -589,8 +592,9 @@ def summarize_live_observations(path, native):
     names = ("ServiceReady", "RuntimeReady", "RequestObserved", "CommandQueued", "CommandAccepted", "ChunkValidated",
              "PacketAccepted", "PacketDiscarded", "RawComplete", "ConverterComplete", "ServiceClosed", "WorkerRequestStarted")
     counts = dict.fromkeys(names, 0)
-    request_starts = {}
-    hops, inferred_hops, ready_to_pre_emit, validation, publication, full_waits = [], [], [], [], [], []
+    request_starts, preroll_starts = {}, {}
+    hops, inferred_hops, inference_dependent_hops = [], [], []
+    ready_to_pre_emit, validation, publication, full_waits = [], [], [], []
     phase_names = LIVE_PHASE_NAMES
     phases = {key: [] for key in phase_names}
     phase_hops = []
@@ -639,6 +643,8 @@ def summarize_live_observations(path, native):
                     or not math.isfinite(started) or started < 0):
                 raise RuntimeError("Invalid worker request start observation")
             request_starts[request] = row
+            if row["worker_preroll"]:
+                preroll_starts[row["epoch"], row["input_first"]] = row
         elif kind == "ChunkValidated":
             epoch = epochs[row["epoch"]]
             end = row["input_first"] + row["input_frames"]
@@ -649,7 +655,8 @@ def summarize_live_observations(path, native):
                 raise RuntimeError("Raw lease lost accepted epoch/generation/contiguity/sequence")
             epoch["validated_contiguous"] = epoch["validated_contiguous"] and row["input_first"] == epoch["validated_end"]
             epoch["validated_end"] = end; last_sequence = row["lease_sequence"]
-            if epoch["first_validated_ns"] is None:
+            first_lease = epoch["first_validated_ns"] is None
+            if first_lease:
                 epoch["first_validated_ns"] = row["validated_ns"]
             if row["validated_ns"] < row["observed_ns"] or not row["request_id"]:
                 raise RuntimeError("Validated lease lost identity/clock binding")
@@ -662,12 +669,23 @@ def summarize_live_observations(path, native):
             if reused and (row["inference_reused"] is not True or not row["hop_service_present"]
                            or "overlap_ms" not in row or any(key in row for key in phase_names if key != "overlap_ms")):
                 raise RuntimeError("Invalid cached stem timing")
+            # A cached target can still wait for a fresh predecessor before
+            # the first lease of an overlap seek can be reconstructed.
+            preroll_request = None
+            if reused and first_lease and epoch["validated_contiguous"]:
+                window, offset = divmod(row["input_first"], STEM_HOP_FRAMES)
+                preroll = preroll_starts.get((row["epoch"], (window - 1) * STEM_HOP_FRAMES))
+                if (offset < STEM_OVERLAP_FRAMES and preroll
+                        and accepted_at[row["generation"]] <= preroll["observed_ns"] <= row["observed_ns"]):
+                    preroll_request = preroll["request_id"]
             if row["hop_service_present"]:
                 if not math.isfinite(row["hop_service_ms"]) or row["hop_service_ms"] < 0:
                     raise RuntimeError("Invalid optional hop service interval")
                 hops.append(row["hop_service_ms"])
                 if not reused:
                     inferred_hops.append(row["hop_service_ms"])
+                if not reused or preroll_request is not None:
+                    inference_dependent_hops.append(row["hop_service_ms"])
             phase_row = {key: row[key] for key in (
                 "epoch", "generation", "request_id", "lease_sequence", "input_first", "input_frames")}
             if hour_workload:
@@ -682,6 +700,8 @@ def summarize_live_observations(path, native):
                 phase_row["hop_service_ms"] = row["hop_service_ms"]
             if reused:
                 phase_row["inference_reused"] = True
+            if preroll_request is not None:
+                phase_row["matching_preroll_request_id"] = preroll_request
             for key in phase_names:
                 if key in row:
                     value = row[key]
@@ -783,6 +803,8 @@ def summarize_live_observations(path, native):
                 "at_or_above_target": sum(value >= 4095 for value in hops),
                 "complete": metrics_complete and len(hops) == counts["ChunkValidated"] > 0},
             "inferred_service_hops": {**stats(inferred_hops), "at_or_above_target": sum(value >= 4095 for value in inferred_hops)},
+            "inference_dependent_service_hops": {**stats(inference_dependent_hops),
+                "at_or_above_target": sum(value >= 4095 for value in inference_dependent_hops)},
             "lease_validation": stats(validation),
             "worker_ready_to_service_pre_emit": {**stats(ready_to_pre_emit),
                 "scope": "Python monotonic domain only; excludes JSON serialization/write, pipe delivery and C++ receipt"},

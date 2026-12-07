@@ -1871,10 +1871,11 @@ for line in sys.stdin:
 
 
 class PhaseObservationAnalysisTest(unittest.TestCase):
-    def summary(self, phases, terminal_records=(), *, hour_request=None, mode="live-stems-hour"):
+    def summary(self, phases, terminal_records=(), *, hour_request=None, mode="live-stems-hour",
+                preroll=False, first_frame=0):
         from tools.experiments.run_manual_playback_soak import summarize_live_observations
 
-        setup = {"input_frames": 17, "output_frames": 19, "factory_entry_ns": 1,
+        setup = {"input_frames": first_frame + 17, "output_frames": 19, "factory_entry_ns": 1,
                  "input_captured_ns": 2, "count_complete_ns": 3, "factory_committed_ns": 4}
         native = {"setup": setup, "controls": [], "load_issued_ns": 5, "first_advance_observed_ns": 7,
                   "observation_counters": {"producer_finished": True, "dropped": 0, "invalid_clock_reads": 0,
@@ -1886,10 +1887,11 @@ class PhaseObservationAnalysisTest(unittest.TestCase):
             kinds = (2, 3, 4, 11, 5)
         for ordinal, kind in enumerate(kinds, 1):
             row = {"type": "record", "kind": kind, "ordinal": ordinal, "observed_ns": ordinal * 100,
-                   "epoch": 11, "generation": 1, "command_id": 7, "input_first": 0, "input_frames": 0,
+                   "epoch": 11, "generation": 1, "command_id": 7, "input_first": first_frame, "input_frames": 0,
                    "output_first": 0, "output_frames": 0, "telemetry_dropped_present": False}
             if kind == 11:
-                row.update(request_id=hour_request, worker_preroll=False, worker_started_seconds=1000.)
+                row.update(request_id=hour_request, input_first=0 if preroll else first_frame,
+                           worker_preroll=preroll, worker_started_seconds=1000.)
             if kind == 5:
                 row.update(input_frames=17, final=True, lease_sequence=1, request_id=42,
                            validated_ns=ordinal * 100 + 50,
@@ -1899,7 +1901,7 @@ class PhaseObservationAnalysisTest(unittest.TestCase):
         for fields in terminal_records:
             ordinal = len(rows)
             rows.append({"type": "record", "kind": 10, "ordinal": ordinal, "observed_ns": ordinal * 100,
-                         "epoch": 11, "generation": 1, "input_first": 17,
+                         "epoch": 11, "generation": 1, "input_first": setup["input_frames"],
                          "telemetry_dropped_present": True, "telemetry_dropped": 0, **fields})
         native["observation_counters"].update(attempted=len(rows) - 1, retained=len(rows) - 1)
         with tempfile.TemporaryDirectory() as directory:
@@ -1959,6 +1961,22 @@ class PhaseObservationAnalysisTest(unittest.TestCase):
         self.assertIs(result["chunk_phases"]["hops"][0]["inference_reused"], True)
         with self.assertRaisesRegex(RuntimeError, "Invalid cached stem timing"):
             self.summary({"inference_reused": True, "overlap_ms": .25, "request_ms": 0.})
+
+    def test_cached_target_uses_matching_preroll_for_inference_timing(self):
+        for first_frame, preroll, matched in ((HOP + 1, True, True),
+                                              (HOP + OVERLAP, True, False),
+                                              (2 * HOP + 1, True, False),
+                                              (HOP + 1, False, False)):
+            with self.subTest(first_frame=first_frame, preroll=preroll):
+                # A non-preroll validation record has to start on the model grid.
+                options = ({"hour_request": 43, "preroll": True} if preroll else {})
+                result = self.summary({"inference_reused": True, "overlap_ms": .25}, ({},),
+                                      first_frame=first_frame, **options)
+                self.assertTrue(result["service_hops"]["complete"])
+                self.assertEqual(result["inferred_service_hops"]["count"], 0)
+                self.assertEqual(result["inference_dependent_service_hops"]["count"], int(matched))
+                hop = result["chunk_phases"]["hops"][0]
+                self.assertEqual(hop.get("matching_preroll_request_id"), 43 if matched else None)
 
     def test_service_metrics_require_terminal_loss_evidence(self):
         for label, terminal_records, complete in (
