@@ -133,23 +133,28 @@ public:
         const auto end = written_.load(std::memory_order_acquire);
         if (current.sequence == end) return 0;
         const auto& last = slots_[(end - 1) % slotCount];
-        if (last.epoch != renderEpoch_ || frame >= last.first + last.count) return 0;
+        if (last.epoch != renderEpoch_) return 0;
         const auto bufferedEnd = last.first + last.count;
-        // Current-epoch publications are contiguous. Every slot below this
-        // snapshot stays owned by the reader until releaseCommon().
-        for (auto sequence = current.sequence; sequence < end; ++sequence) {
-            const auto& slot = slots_[sequence % slotCount];
-            if (slot.epoch != renderEpoch_) continue;
-            if (frame < slot.first) return 0;
-            if (frame >= slot.first + slot.count) continue;
-            for (auto& view : views_) {
-                view.frame = frame;
-                view.sequence = sequence;
+        if (frame > bufferedEnd) return 0;
+        auto sequence = end;
+        if (frame < bufferedEnd) {
+            // Publications are contiguous within an epoch. Slots in this
+            // snapshot stay owned by the reader until releaseCommon().
+            for (sequence = current.sequence; sequence < end; ++sequence) {
+                const auto& slot = slots_[sequence % slotCount];
+                if (slot.epoch != renderEpoch_) continue;
+                if (frame < slot.first) return 0;
+                if (frame < slot.first + slot.count) break;
             }
-            releaseCommon();
-            return bufferedEnd;
+            if (sequence == end) return 0;
         }
-        return 0;
+        // At the exclusive end, wait for the next packet in this epoch.
+        for (auto& view : views_) {
+            view.frame = frame;
+            view.sequence = sequence;
+        }
+        releaseCommon();
+        return bufferedEnd;
     }
 
     void discontinuity(std::size_t stem, std::uint64_t frame) noexcept
