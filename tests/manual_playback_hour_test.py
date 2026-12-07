@@ -1325,6 +1325,23 @@ class HourPlaybackTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             soak.validate_hour_result(native, observations)
 
+    def test_cached_target_with_late_preroll_fails_inference_timing(self):
+        native, observations = self.fixture()
+        ordinary = [3000] * 5
+        observations["inferred_service_hops"] = soak.duration_stats(ordinary)
+        for key, phase in observations["chunk_phases"]["fields"].items():
+            if key != "overlap_ms":
+                phase.update(count=5, present_for_all_chunks=False)
+        for preroll_ms in (4094, 4095):
+            with self.subTest(preroll=preroll_ms):
+                observations["service_hops"].update(soak.duration_stats([1] * 194 + ordinary + [preroll_ms]))
+                observations["inference_dependent_service_hops"] = soak.duration_stats(ordinary + [preroll_ms])
+                if preroll_ms < 4095:
+                    soak.validate_hour_result(native, observations)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "p99"):
+                        soak.validate_hour_result(native, observations)
+
     def test_hour_bounds_and_health_fail_closed(self):
         self.assertEqual(soak.live_evidence_limits(True), (65536, 64 * 1024**2))
         self.assertEqual(soak.live_evidence_limits(False), (16384, 32 * 1024**2))
