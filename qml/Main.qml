@@ -1330,6 +1330,15 @@ ApplicationWindow {
                 Layout.fillHeight: true
                 clip: true
                 contentWidth: availableWidth
+                property real focusScrollY: NaN
+                onContentHeightChanged: Qt.callLater(revealAfterLayoutChange)
+
+                function revealAfterLayoutChange() {
+                    const view = contentItem
+                    // Respect scrolling away from an already revealed control.
+                    if (view && !view.moving && view.contentY === focusScrollY)
+                        revealFocusedControl()
+                }
 
                 function revealFocusedControl() {
                     const focusItem = window.activeFocusItem
@@ -1342,9 +1351,11 @@ ApplicationWindow {
 
                     const bounds = focusItem.mapToItem(view, 0, 0, focusItem.width, focusItem.height)
                     const delta = bounds.y < 0 ? bounds.y : Math.max(0, bounds.y + bounds.height - view.height)
-                    if (delta === 0) return
-                    const end = view.originY + Math.max(0, view.contentHeight - view.height)
-                    view.contentY = Math.max(view.originY, Math.min(end, view.contentY + delta))
+                    if (delta !== 0) {
+                        const end = view.originY + Math.max(0, view.contentHeight - view.height)
+                        view.contentY = Math.max(view.originY, Math.min(end, view.contentY + delta))
+                    }
+                    focusScrollY = view.contentY
                 }
 
                 Connections {
