@@ -387,13 +387,13 @@ void sameCursorRetryUsesTheRealRenderCommand()
     owner->stop();
 }
 
-void bufferedSeekRefillsTheExistingEpoch()
+void bufferedSeekRefillsTheExistingEpoch(std::uint64_t target)
 {
     constexpr auto reserve = PreparedPlayback::liveReserveFrames;
-    constexpr auto target = 2 * LiveStemBuffer::blockFrames + 777;
+    constexpr auto extent = totalFrames + reserve;
     auto state = std::make_shared<Control>();
     state->allowance.store(reserve);
-    auto owner = PreparedPlayback::makeLive(352, totalFrames, producer(state));
+    auto owner = PreparedPlayback::makeLive(352, extent, producer(state, extent));
     require(owner->prime(0, 2s), "Cannot prime buffered seek reserve fixture");
     const auto epoch = state->epoch.load();
     const auto source = owner->sourceRef();
@@ -404,6 +404,8 @@ void bufferedSeekRefillsTheExistingEpoch()
     require(!read.frames && !read.failed, "Buffered seek played before the full reserve was ready");
     state->allowance.store(reserve + target - 1);
     await([&] { return state->publishedEnd >= reserve + target - 1; }, "Retained epoch did not refill after discarding its prefix");
+    require(state->epoch == epoch && state->target == 0,
+            "Buffered seek restarted the raw stem request");
     read = source.read(source.context, target, output);
     require(!read.frames && !read.failed, "Buffered seek accepted a reserve one frame short");
     state->allowance.store(reserve + target);
@@ -547,7 +549,8 @@ int main()
         nonzeroInitializationRetainsThePrimedEpoch();
         initialResidentAuthorizationRejectsIncompatibleOwners();
         sameCursorRetryUsesTheRealRenderCommand();
-        bufferedSeekRefillsTheExistingEpoch();
+        bufferedSeekRefillsTheExistingEpoch(2 * LiveStemBuffer::blockFrames + 777);
+        bufferedSeekRefillsTheExistingEpoch(PreparedPlayback::liveReserveFrames);
         renderedOwnerRebuildPreservesCursorTargetsAndProducer();
         wholeOwnerRemainsThroughCallbackEnd();
         std::cout << "Live whole-owner reserve, generation, initial cursor, failure and retirement checks completed\n";

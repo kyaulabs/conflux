@@ -59,8 +59,8 @@ public:
     // scans/copies PCM. Rejections do not advance the published audio sequence.
     PublishResult tryPublish(const Packet& packet) noexcept;
 
-    // Render owner only, with all four views at the same position. Advance to
-    // a published frame in this epoch and return the available exclusive end.
+    // Render owner only, with all four views at the same position. Advance
+    // within this epoch's publication or to its exclusive end. Return that end.
     // Zero leaves all views and the producer request untouched. No PCM copy.
     [[nodiscard]] std::uint64_t advanceToBufferedFrame(std::uint64_t frame) noexcept;
 
