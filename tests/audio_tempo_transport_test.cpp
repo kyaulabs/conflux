@@ -139,6 +139,46 @@ void commandsAndDiscontinuities()
             !plain.tempoState(0).supported, "memory source unexpectedly supported processing");
 }
 
+void hotCueRecallKeepsPendingTempoSeek()
+{
+    Source source;
+    const std::array<float, 12> peer{.25F,.5F,.25F,.5F,.25F,.5F,.25F,.5F,.25F,.5F,.25F,.5F};
+    RenderCore core(source.ref(), AudioSource::fromMemory(peer));
+    RenderCore::HotCues cues;
+    cues.set[0] = cues.set[1] = true;
+    cues.frames[1] = 2;
+    require(core.setTempoPercent(0, 6) && core.toggleMasterTempo(0) && core.setPlaying(0, false) &&
+                core.restoreHotCues(0, cues), "Cannot set up pending hot cue recall");
+    source.state.pending = true;
+    RenderCore::Command recall;
+    recall.type = RenderCore::Command::Type::HotCue;
+    require(core.apply(recall) && core.isPlaying(0) && source.seeks == 1 && core.sourceFrame(0) == 0,
+            "Hot cue did not start playing from pause");
+    const auto generation = core.tempoState(0).generation;
+    const auto revision = core.transportRevision(0);
+    std::array<float, 4> output{};
+    require(core.render(output) && core.sourceFrame(0) == 0 && core.sourceFrame(1) == 2 &&
+                core.isBuffering(0) && output == std::array<float, 4>{.25F,.5F,.25F,.5F},
+            "Pending hot cue interrupted the other deck");
+    require(core.apply(recall) && core.tempoState(0).generation == generation && source.seeks == 1 &&
+                core.transportRevision(0) > revision,
+            "Duplicate hot cue restarted its pending tempo seek");
+
+    require(core.setPlaying(0, false) && core.apply(recall) && source.seeks == 2,
+            "Explicit pause did not invalidate hot cue coalescing");
+    recall.hotCue = 1;
+    require(core.apply(recall) && source.seeks == 3 && core.sourceFrame(0) == 2 &&
+                core.apply(recall) && source.seeks == 3,
+            "A different hot cue did not supersede pending work exactly once");
+    source.state.pending = false;
+    source.budget = 2;
+    require(core.render(output) && core.sourceFrame(0) > 2 && core.sourceFrame(1) == 4 &&
+                output == std::array<float, 4>{3.25F,-2.5F,4.25F,-3.5F},
+            "Finished hot cue seek did not resume both decks");
+    require(core.apply(recall) && source.seeks == 4 && core.sourceFrame(0) == 2,
+            "Hot cue did not retrigger after playback advanced");
+}
+
 void relativeTempoCommandsUseTheRequestedSpeed()
 {
     Source a, b;
@@ -197,6 +237,7 @@ int main()
     try {
         independentClocksPauseStarvationAndTail();
         commandsAndDiscontinuities();
+        hotCueRecallKeepsPendingTempoSeek();
         relativeTempoCommandsUseTheRequestedSpeed();
         malformedMetadataFailsClosed();
     } catch (const std::exception& error) {

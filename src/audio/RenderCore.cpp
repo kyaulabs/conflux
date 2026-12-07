@@ -732,10 +732,13 @@ bool RenderCore::hotCue(std::size_t deck, std::size_t slot) noexcept
         state.hotCues.set[slot] = true;
         return true;
     }
-    // Both calls run on the render owner without an intervening audio block.
-    // Seek clears loop/preview state and notifies the existing read-ahead/DSP
-    // source; Play uses the existing transport envelope and activity contract.
-    return seek(deck, state.hotCues.frames[slot]) && setPlaying(deck, true);
+    if (!seek(deck, state.hotCues.frames[slot])) return false;
+    // Play is part of this cue recall. Keep the seek eligible for coalescing
+    // unless Play has to end a scratch and take over the source cursor.
+    const auto lastSeekFrame = scratchState(deck).active ? std::nullopt : state.lastSeekFrame;
+    if (!setPlaying(deck, true)) return false;
+    state.lastSeekFrame = lastSeekFrame;
+    return true;
 }
 
 bool RenderCore::clearHotCue(std::size_t deck, std::size_t slot) noexcept
