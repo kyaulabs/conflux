@@ -818,37 +818,40 @@ QString DeckController::deckCueUnavailable(int deck, bool saving) const
     if (closing_) return "The application is closing.";
     if (deck < 0 || deck >= int(clips_.size()) || !clips_[deck]) return "Load this deck before using saved CUE.";
     if (!libraryReady_) return "Wait for the library to finish opening.";
-    const auto found = std::ranges::find_if(libraryEntries_, [&](const auto& track) {
-        return track.sourceSha256 == sourceIds_[deck];
-    });
-    if (found == libraryEntries_.end()) return "Add this source to the library before saving or recalling a cue.";
-    if (!found->available || found->frames != clips_[deck]->frames())
+    const auto* track = cataloguedDeck(std::size_t(deck));
+    if (!track) return "Add this source to the library before saving or recalling a cue.";
+    const auto deckFrames = clips_[deck]->frames();
+    if (!track->available || (!clips_[deck]->stemBank() && track->frames != deckFrames))
         return "The library source does not match this deck's source length.";
+    // Original and stem PCM use the same 48 kHz source clock. Going through
+    // the 44.1 kHz stem input can round the endpoint differently.
+    const auto sharedFrames = std::min(track->frames, deckFrames);
     if (busy_ || installationPending_ || replacing_[deck] || continuation_ || retirementPending_ || deferredRetirement_.count)
         return "Wait for preparation or source replacement to finish.";
     if (!session_ || !ready_ || !state_.ready || !state_.callbacks)
         return "Audio output must acknowledge this deck before using saved CUE.";
-    if (state_.sourceFrames[deck] != found->frames || state_.graphRate != audio::RenderCore::sampleRate ||
+    if (state_.sourceFrames[deck] != deckFrames || state_.graphRate != audio::RenderCore::sampleRate ||
         !std::isfinite(state_.sourcePosition[deck]) || state_.sourcePosition[deck] < 0 ||
-        state_.sourcePosition[deck] > double(found->frames))
+        state_.sourcePosition[deck] > double(deckFrames))
         return "This deck does not have a supported source clock.";
     if (submitted_ >= UINT32_MAX || (submitted_ > sessionCommandBase_ && state_.lastCommandId < submitted_) ||
         cueReleasePending_[deck] || scratchEnds_[deck])
         return "Wait for the audio controls to acknowledge the current CUE.";
     if (saving) {
-        if (state_.cueFrame[deck] >= found->frames || state_.sourceFrame[deck] >= found->frames)
+        if (state_.cueFrame[deck] >= sharedFrames || state_.sourceFrame[deck] >= sharedFrames)
             return "CUE must be inside the source, before its end.";
-    } else if (!found->savedCueFrame || *found->savedCueFrame >= found->frames)
-        return "No saved cue for this source.";
+    } else {
+        if (!track->savedCueFrame) return "No saved cue for this source.";
+        if (*track->savedCueFrame >= sharedFrames) return "Saved CUE is outside the loaded track.";
+    }
     return {};
 }
 
 QVariantMap DeckController::savedDeckCue(std::size_t deck) const
 {
-    const auto found = std::ranges::find_if(libraryEntries_, [&](const auto& track) {
-        return clips_[deck] && track.sourceSha256 == sourceIds_[deck] && track.frames == clips_[deck]->frames();
-    });
-    const auto frame = found == libraryEntries_.end() ? std::optional<std::uint64_t>{} : found->savedCueFrame;
+    const auto* track = cataloguedDeck(deck);
+    const auto frame = track && (track->frames == clips_[deck]->frames() || clips_[deck]->stemBank())
+        ? track->savedCueFrame : std::nullopt;
     const auto saveReason = deckCueUnavailable(int(deck), true), recallReason = deckCueUnavailable(int(deck), false);
     return {{"saveAvailable", saveReason.isEmpty()}, {"recallAvailable", recallReason.isEmpty()},
         {"saveReason", saveReason}, {"recallReason", recallReason}, {"saved", frame.has_value()},
@@ -859,9 +862,11 @@ bool DeckController::saveDeckCue(int deck)
 {
     const auto reason = deckCueUnavailable(deck, true);
     if (!reason.isEmpty()) { fail(reason); return false; }
-    const auto sourceId = sourceIds_[deck];
-    const auto frames = state_.sourceFrames[deck], frame = state_.cueFrame[deck];
-    // Acknowledged native source metadata is captured before the worker starts.
+    const auto* track = cataloguedDeck(std::size_t(deck));
+    const auto sourceId = track->sourceSha256;
+    const auto frames = track->frames, frame = state_.cueFrame[deck];
+    // The catalog write validates the original geometry, while the cue is the
+    // acknowledged source frame shared by the original and loaded deck.
     // Saving never submits transport or changes any audible deck setting.
     busy_ = true;
     error_.clear(); libraryError_.clear();
@@ -884,12 +889,11 @@ bool DeckController::recallDeckCue(int deck)
 {
     const auto reason = deckCueUnavailable(deck, false);
     if (!reason.isEmpty()) { fail(reason); return false; }
-    const auto found = std::ranges::find_if(libraryEntries_, [&](const auto& track) {
-        return track.sourceSha256 == sourceIds_[deck];
-    });
+    const auto* track = cataloguedDeck(std::size_t(deck));
     audio::RenderCore::Command command;
     command.type = audio::RenderCore::Command::Type::Seek;
-    command.deck = std::uint32_t(deck); command.frame = *found->savedCueFrame;
+    command.deck = std::uint32_t(deck);
+    command.frame = *track->savedCueFrame;
     return submit(command);
 }
 
@@ -2666,8 +2670,8 @@ const library::LibraryTrack* DeckController::cataloguedDeck(std::size_t deck) co
 {
     if (!clips_[deck]) return nullptr;
     const auto found = std::ranges::find_if(libraryEntries_, [&](const auto& track) {
-        // BPM belongs to the original source. Resampling a stem bank can
-        // round its endpoint differently without changing the song tempo.
+        // The catalog row describes the original source. A prepared stem
+        // deck can have a differently rounded endpoint for the same digest.
         return track.sourceSha256 == sourceIds_[deck];
     });
     return found == libraryEntries_.end() ? nullptr : &*found;
