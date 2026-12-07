@@ -1110,6 +1110,18 @@ private slots:
         ui_->endpoint.snapshotDeck(0, {{"playing", true}});
         QTRY_COMPARE(a11y->text(QAccessible::Name), QStringLiteral("Pause Deck A"));
         QTRY_COMPARE(a11y->text(QAccessible::Description), QStringLiteral("Playback status is playing. Pause playback."));
+        QVERIFY(a->parentItem()->property("indicatorOn").toBool());
+        ui_->endpoint.setReady(false);
+        QTRY_VERIFY(!a->isEnabled());
+        QTRY_VERIFY(a11y->text(QAccessible::Description).startsWith(QStringLiteral("Playback status is no output. ")));
+        QTRY_VERIFY(b11y->text(QAccessible::Description).startsWith(QStringLiteral("Playback status is no output. ")));
+        QCOMPARE(lcd->property("text").toString(), QStringLiteral("NO OUTPUT  ·  STEREO 48 kHz"));
+        QVERIFY(!a->parentItem()->property("indicatorOn").toBool());
+        QVERIFY(ui_->endpoint.decks().at(0).toMap().value("playing").toBool());
+        ui_->endpoint.setReady(true);
+        QTRY_COMPARE(a11y->text(QAccessible::Description), QStringLiteral("Playback status is playing. Pause playback."));
+        QTRY_COMPARE(b11y->text(QAccessible::Description), QStringLiteral("Playback status is paused. Start playback."));
+        QTRY_VERIFY(a->parentItem()->property("indicatorOn").toBool());
         ui_->endpoint.snapshotDeck(0, {{"buffering", true}});
         QTRY_COMPARE(a11y->text(QAccessible::Name), QStringLiteral("Pause Deck A"));
         QTRY_COMPARE(a11y->text(QAccessible::Description), QStringLiteral("Playback status is buffering. Pause playback."));

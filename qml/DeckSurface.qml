@@ -10,7 +10,9 @@ Item {
         && deck.positionSeconds >= deck.durationSeconds && !deck.sourceReadError && !deck.buffering
         && !deck.cuePreview && !loop.active && !residentHold.active && !scratchState.active
         && (!tempoState.active || tempoState.finished)
+    readonly property bool playIndicatorOn: controller.outputReady && Boolean(deck.playing) && !atTrackEnd
     readonly property string transportStatus: !deck.loaded ? "EMPTY" : deck.sourceReadError ? "READ ERROR"
+                                             : !controller.outputReady ? "NO OUTPUT"
                                              : deck.buffering ? "BUFFERING" : deck.cuePreview ? "CUE PREVIEW"
                                              : atTrackEnd ? "END OF TRACK" : deck.playing ? "PLAYING" : "PAUSED"
     required property int deckIndex
@@ -1253,7 +1255,7 @@ Item {
             radius: width / 2
             color: "#071014"
             border.color: surface.displayAccent
-            border.width: surface.deck.playing && !surface.atTrackEnd ? 4 : 2
+            border.width: surface.playIndicatorOn ? 4 : 2
             Column {
                 anchors.centerIn: parent
                 spacing: 4
@@ -1497,7 +1499,7 @@ Item {
             buttonObjectName: "deck" + surface.deckIndex + "Play"
             accessibleName: text + " " + surface.deckName + (stoppingAtEnd ? " at end of track" : "")
             indicatorColor: Brand.ConfluxTheme.success
-            indicatorOn: Boolean(surface.deck.playing) && !surface.atTrackEnd
+            indicatorOn: surface.playIndicatorOn
             available: surface.canControl
             unavailableReason: "Load a track and wait for audio output to use playback."
             actionDescription: "Playback status is " + surface.transportStatus.toLowerCase() + ". "
