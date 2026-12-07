@@ -677,8 +677,7 @@ ApplicationWindow {
             color: Brand.ConfluxTheme.surface
             border.color: Brand.ConfluxTheme.divider
         }
-        ColumnLayout {
-            anchors.fill: parent
+        contentItem: ColumnLayout {
             spacing: 12
             RowLayout {
                 Layout.fillWidth: true
@@ -724,403 +723,455 @@ ApplicationWindow {
                     Accessible.name: "Close library (Escape)"
                 }
             }
-            Label {
-                text: "BROWSE chooses a file without loading it. ADD TO LIBRARY saves the path for later; LOAD A / B puts it on that deck. Mono/stereo, 8–192 kHz · up to 11m39s per track. Replacing a track keeps the other deck and recording running."
-                wrapMode: Text.WordWrap
-                color: Brand.ConfluxTheme.muted
-                Layout.fillWidth: true
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 16
-                Label {
-                    text: "DECK A"
-                    color: Brand.ConfluxTheme.deckA
-                    font.family: Brand.ConfluxTheme.displayFont
-                    font.pixelSize: Brand.ConfluxTheme.textPixels(18)
-                    Layout.minimumWidth: 64
-                }
-                TextField {
-                    id: sourceA
-                    objectName: "deck0Path"
-                    placeholderText: "/home/you/Music/track.wav"
-                    placeholderTextColor: Brand.ConfluxTheme.muted
-                    selectByMouse: true
-                    Layout.fillWidth: true
-                    Layout.minimumHeight: 44
-                    onTextEdited: { library.cancelFileBrowse(); library.selectedId = "" }
-                    onAccepted: if (loadA.enabled) library.load(0)
-                    Accessible.name: "Deck A local audio path"
-                }
-                Button {
-                    objectName: "deck0FileBrowse"
-                    text: "BROWSE…"
-                    enabled: library.opened && !deckController.busy && !localFileDialog.visible && !cueFileDialog.visible
-                    Layout.minimumWidth: 104
-                    Layout.minimumHeight: 44
-                    onClicked: library.browseFile(0)
-                    Accessible.name: "Browse for Deck A audio file"
-                    Accessible.description: "Choose a file for this path. This does not load or add it to the library."
-                }
-                Button {
-                    objectName: "deck0Import"
-                    text: "ADD TO LIBRARY"
-                    enabled: deckController.libraryReady && !deckController.busy && sourceA.text.trim().length > 0
-                    Layout.minimumWidth: 156
-                    Layout.minimumHeight: 44
-                    onClicked: deckController.importTrack(window.localUrl(sourceA.text))
-                    Accessible.name: "Add Deck A path to local library"
-                    Accessible.description: "Save this track in the library without loading a deck."
-                }
-                Button {
-                    id: loadA
-                    objectName: "deck0Load"
-                    text: "LOAD A"
-                    enabled: library.canLoad(sourceA.text)
-                    Layout.minimumWidth: 116
-                    Layout.minimumHeight: 44
-                    onClicked: library.load(0)
-                    Accessible.name: "Load Deck A"
-                }
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 16
-                Label {
-                    text: "DECK B"
-                    color: Brand.ConfluxTheme.deckB
-                    font.family: Brand.ConfluxTheme.displayFont
-                    font.pixelSize: Brand.ConfluxTheme.textPixels(18)
-                    Layout.minimumWidth: 64
-                }
-                TextField {
-                    id: sourceB
-                    objectName: "deck1Path"
-                    placeholderText: "/home/you/Music/track.wav"
-                    placeholderTextColor: Brand.ConfluxTheme.muted
-                    selectByMouse: true
-                    Layout.fillWidth: true
-                    Layout.minimumHeight: 44
-                    onTextEdited: { library.cancelFileBrowse(); library.selectedId = "" }
-                    onAccepted: if (loadB.enabled) library.load(1)
-                    Accessible.name: "Deck B local audio path"
-                }
-                Button {
-                    objectName: "deck1FileBrowse"
-                    text: "BROWSE…"
-                    enabled: library.opened && !deckController.busy && !localFileDialog.visible && !cueFileDialog.visible
-                    Layout.minimumWidth: 104
-                    Layout.minimumHeight: 44
-                    onClicked: library.browseFile(1)
-                    Accessible.name: "Browse for Deck B audio file"
-                    Accessible.description: "Choose a file for this path. This does not load or add it to the library."
-                }
-                Button {
-                    objectName: "deck1Import"
-                    text: "ADD TO LIBRARY"
-                    enabled: deckController.libraryReady && !deckController.busy && sourceB.text.trim().length > 0
-                    Layout.minimumWidth: 156
-                    Layout.minimumHeight: 44
-                    onClicked: deckController.importTrack(window.localUrl(sourceB.text))
-                    Accessible.name: "Add Deck B path to local library"
-                    Accessible.description: "Save this track in the library without loading a deck."
-                }
-                Button {
-                    id: loadB
-                    objectName: "deck1Load"
-                    text: "LOAD B"
-                    enabled: library.canLoad(sourceB.text)
-                    Layout.minimumWidth: 116
-                    Layout.minimumHeight: 44
-                    onClicked: library.load(1)
-                    Accessible.name: "Load Deck B"
-                }
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 16
-                Repeater {
-                    model: 2
-                    delegate: ColumnLayout {
-                        required property int index
-                        readonly property string deckName: index === 0 ? "A" : "B"
-                        readonly property color deckColor: index === 0 ? Brand.ConfluxTheme.deckA : Brand.ConfluxTheme.deckB
-                        readonly property var saved: deckController.decks[index].savedCue || ({})
-                        Layout.fillWidth: true
-                        spacing: 4
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 8
-                            Button {
-                                objectName: "deck" + index + "SaveCue"
-                                text: "Save CUE " + deckName
-                                enabled: Boolean(saved.saveAvailable)
-                                palette.buttonText: deckColor
-                                Layout.minimumHeight: 44
-                                onClicked: deckController.saveDeckCue(index)
-                                Accessible.name: "Save Deck " + deckName + " CUE to library"
-                                Accessible.description: enabled ? "Save the deck's acknowledged CUE without changing playback." : saved.saveReason || "Load a library source first."
-                            }
-                            Button {
-                                objectName: "deck" + index + "RecallCue"
-                                text: "Recall " + deckName
-                                enabled: Boolean(saved.recallAvailable)
-                                palette.buttonText: deckColor
-                                Layout.minimumHeight: 44
-                                onClicked: deckController.recallDeckCue(index)
-                                Accessible.name: "Recall Deck " + deckName + " saved CUE"
-                                Accessible.description: enabled ? "Seek this deck to its saved library CUE." : saved.recallReason || "No saved cue for this source."
-                            }
-                        }
-                        Label {
-                            objectName: "deck" + index + "SavedCueStatus"
-                            text: saved.saved ? "Deck " + deckName + " saved CUE · " + library.cueTime(saved.seconds)
-                                  : saved.saveReason || "Deck " + deckName + ": no saved CUE."
-                            textFormat: Text.PlainText
-                            color: deckColor
-                            wrapMode: Text.WordWrap
-                            Layout.fillWidth: true
-                            Accessible.name: text
-                        }
-                    }
-                }
-            }
-            Label {
-                objectName: "libraryStatus"
-                text: deckController.libraryError.length > 0 ? deckController.libraryError
-                      : !deckController.libraryReady ? "Loading saved library…"
-                      : deckController.libraryTracks.length === 0 ? "Library is empty. Choose a path, then ADD TO LIBRARY to save your first track."
-                      : library.selectedId.length > 0 && (library.selectedTrack === null || !library.selectedTrack.available)
-                        ? "Selected source is missing. Edit a path to load another file."
-                      : "Select a saved track, then LOAD A or LOAD B."
-                textFormat: Text.PlainText
-                color: deckController.libraryError.length > 0 ? Brand.ConfluxTheme.accent : Brand.ConfluxTheme.muted
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
-                Accessible.name: text
-            }
-            RowLayout {
+            Flickable {
+                id: libraryScroll
+                objectName: "libraryBodyViewport"
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                spacing: 16
-                ListView {
-                    id: savedTracks
-                    objectName: "libraryTracks"
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    Layout.preferredWidth: 440
-                    Layout.minimumWidth: 240
-                    Layout.minimumHeight: 100
-                    clip: true
-                    model: deckController.libraryTracks
-                    activeFocusOnTab: count > 0
-                    Accessible.name: "Saved tracks"
-                    spacing: 4
-                    ScrollBar.vertical: ScrollBar { }
-                    delegate: ItemDelegate {
-                        required property var modelData
-                        required property int index
-                        objectName: "libraryTrack" + index
-                        width: savedTracks.width
-                        height: 56
-                        highlighted: library.selectedId === modelData.id
-                        focusPolicy: Qt.ClickFocus
-                        onClicked: {
-                            savedTracks.currentIndex = index
-                            library.selectTrack(modelData)
-                        }
-                        Keys.onReturnPressed: clicked()
-                        Keys.onEnterPressed: clicked()
-                        Accessible.focusable: true
-                        Accessible.selectable: true
-                        Accessible.selected: highlighted
-                        Accessible.onPressAction: clicked()
-                        Accessible.name: modelData.name + (modelData.available ? "" : ", source missing")
-                        Accessible.description: "Select this track for Load A, Load B or cue-sheet import. Track details show levels and available analysis."
-                        background: Rectangle {
-                            radius: 3
-                            color: parent.highlighted ? Brand.ConfluxTheme.raised : Brand.ConfluxTheme.canvas
-                            border.width: parent.activeFocus ? 2 : 1
-                            border.color: parent.activeFocus || parent.highlighted
-                                          ? Brand.ConfluxTheme.primary : Brand.ConfluxTheme.divider
-                        }
-                        contentItem: RowLayout {
-                            spacing: 16
-                            Label {
-                                objectName: "libraryTrack" + index + "Name"
-                                text: modelData.name
-                                textFormat: Text.PlainText
-                                elide: Text.ElideRight
-                                color: Brand.ConfluxTheme.text
-                                Layout.fillWidth: true
-                            }
-                            Label {
-                                text: modelData.available
-                                      ? Math.floor(modelData.durationSeconds / 60) + ":"
-                                        + String(Math.floor(modelData.durationSeconds % 60)).padStart(2, "0")
-                                      : "MISSING"
-                                color: modelData.available ? Brand.ConfluxTheme.muted : Brand.ConfluxTheme.accent
-                                font.family: Brand.ConfluxTheme.monoFont
-                            }
-                        }
-                    }
+                contentWidth: width
+                contentHeight: libraryBody.height
+                clip: true
+                flickableDirection: Flickable.VerticalFlick
+                ScrollBar.vertical: ScrollBar {}
+                property real focusScrollY: NaN
+                onContentHeightChanged: Qt.callLater(revealAfterLayoutChange)
+                onHeightChanged: Qt.callLater(revealAfterLayoutChange)
+
+                function revealAfterLayoutChange() {
+                    // Leave manual scrolling alone unless the view still follows focus.
+                    if (!moving && contentY === focusScrollY)
+                        revealFocusedControl()
                 }
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    Layout.preferredWidth: 660
-                    Layout.minimumWidth: 560
-                    spacing: 8
-                    Label {
-                        objectName: "libraryTrackLevels"
-                        text: {
-                            const loudness = library.selectedLevels.integratedLufs
-                            const measured = typeof loudness === "number" && isFinite(loudness)
-                            return "Whole-track RMS: " + library.levelText(library.selectedLevels.rms)
-                                    + " · Sample peak: " + library.levelText(library.selectedLevels.samplePeak)
-                                    + (measured ? " · Loudness: " + loudness.toFixed(1) + " LUFS" : "")
-                        }
-                        textFormat: Text.PlainText
-                        wrapMode: Text.WordWrap
-                        color: Brand.ConfluxTheme.text
-                        Layout.fillWidth: true
-                        Accessible.name: text
+
+                function revealFocusedControl() {
+                    const focusItem = window.activeFocusItem
+                    if (!library.opened || !focusItem)
+                        return
+                    let parent = focusItem.parent
+                    while (parent && parent !== libraryBody)
+                        parent = parent.parent
+                    if (!parent)
+                        return
+
+                    const bounds = focusItem.mapToItem(libraryScroll, 0, 0, focusItem.width, focusItem.height)
+                    const delta = bounds.y < 0 ? bounds.y : Math.max(0, bounds.y + bounds.height - height)
+                    if (delta !== 0) {
+                        const end = originY + Math.max(0, contentHeight - height)
+                        contentY = Math.max(originY, Math.min(end, contentY + delta))
                     }
+                    focusScrollY = contentY
+                }
+
+                Connections {
+                    target: window
+                    enabled: library.opened
+                    function onActiveFocusItemChanged() { Qt.callLater(libraryScroll.revealFocusedControl) }
+                }
+
+                ColumnLayout {
+                    id: libraryBody
+                    width: libraryScroll.width
+                    height: Math.max(libraryScroll.height, Layout.minimumHeight)
+                    spacing: 12
                     Label {
-                        objectName: "libraryTrackAnalysis"
-                        text: library.selectedAnalysis
-                        textFormat: Text.PlainText
+                        text: "BROWSE chooses a file without loading it. ADD TO LIBRARY saves the path for later; LOAD A / B puts it on that deck. Mono/stereo, 8–192 kHz · up to 11m39s per track. Replacing a track keeps the other deck and recording running."
                         wrapMode: Text.WordWrap
                         color: Brand.ConfluxTheme.muted
+                        Layout.fillWidth: true
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 16
+                        Label {
+                            text: "DECK A"
+                            color: Brand.ConfluxTheme.deckA
+                            font.family: Brand.ConfluxTheme.displayFont
+                            font.pixelSize: Brand.ConfluxTheme.textPixels(18)
+                            Layout.minimumWidth: 64
+                        }
+                        TextField {
+                            id: sourceA
+                            objectName: "deck0Path"
+                            placeholderText: "/home/you/Music/track.wav"
+                            placeholderTextColor: Brand.ConfluxTheme.muted
+                            selectByMouse: true
+                            Layout.fillWidth: true
+                            Layout.minimumHeight: 44
+                            onTextEdited: { library.cancelFileBrowse(); library.selectedId = "" }
+                            onAccepted: if (loadA.enabled) library.load(0)
+                            Accessible.name: "Deck A local audio path"
+                        }
+                        Button {
+                            objectName: "deck0FileBrowse"
+                            text: "BROWSE…"
+                            enabled: library.opened && !deckController.busy && !localFileDialog.visible && !cueFileDialog.visible
+                            Layout.minimumWidth: 104
+                            Layout.minimumHeight: 44
+                            onClicked: library.browseFile(0)
+                            Accessible.name: "Browse for Deck A audio file"
+                            Accessible.description: "Choose a file for this path. This does not load or add it to the library."
+                        }
+                        Button {
+                            objectName: "deck0Import"
+                            text: "ADD TO LIBRARY"
+                            enabled: deckController.libraryReady && !deckController.busy && sourceA.text.trim().length > 0
+                            Layout.minimumWidth: 156
+                            Layout.minimumHeight: 44
+                            onClicked: deckController.importTrack(window.localUrl(sourceA.text))
+                            Accessible.name: "Add Deck A path to local library"
+                            Accessible.description: "Save this track in the library without loading a deck."
+                        }
+                        Button {
+                            id: loadA
+                            objectName: "deck0Load"
+                            text: "LOAD A"
+                            enabled: library.canLoad(sourceA.text)
+                            Layout.minimumWidth: 116
+                            Layout.minimumHeight: 44
+                            onClicked: library.load(0)
+                            Accessible.name: "Load Deck A"
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 16
+                        Label {
+                            text: "DECK B"
+                            color: Brand.ConfluxTheme.deckB
+                            font.family: Brand.ConfluxTheme.displayFont
+                            font.pixelSize: Brand.ConfluxTheme.textPixels(18)
+                            Layout.minimumWidth: 64
+                        }
+                        TextField {
+                            id: sourceB
+                            objectName: "deck1Path"
+                            placeholderText: "/home/you/Music/track.wav"
+                            placeholderTextColor: Brand.ConfluxTheme.muted
+                            selectByMouse: true
+                            Layout.fillWidth: true
+                            Layout.minimumHeight: 44
+                            onTextEdited: { library.cancelFileBrowse(); library.selectedId = "" }
+                            onAccepted: if (loadB.enabled) library.load(1)
+                            Accessible.name: "Deck B local audio path"
+                        }
+                        Button {
+                            objectName: "deck1FileBrowse"
+                            text: "BROWSE…"
+                            enabled: library.opened && !deckController.busy && !localFileDialog.visible && !cueFileDialog.visible
+                            Layout.minimumWidth: 104
+                            Layout.minimumHeight: 44
+                            onClicked: library.browseFile(1)
+                            Accessible.name: "Browse for Deck B audio file"
+                            Accessible.description: "Choose a file for this path. This does not load or add it to the library."
+                        }
+                        Button {
+                            objectName: "deck1Import"
+                            text: "ADD TO LIBRARY"
+                            enabled: deckController.libraryReady && !deckController.busy && sourceB.text.trim().length > 0
+                            Layout.minimumWidth: 156
+                            Layout.minimumHeight: 44
+                            onClicked: deckController.importTrack(window.localUrl(sourceB.text))
+                            Accessible.name: "Add Deck B path to local library"
+                            Accessible.description: "Save this track in the library without loading a deck."
+                        }
+                        Button {
+                            id: loadB
+                            objectName: "deck1Load"
+                            text: "LOAD B"
+                            enabled: library.canLoad(sourceB.text)
+                            Layout.minimumWidth: 116
+                            Layout.minimumHeight: 44
+                            onClicked: library.load(1)
+                            Accessible.name: "Load Deck B"
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 16
+                        Repeater {
+                            model: 2
+                            delegate: ColumnLayout {
+                                required property int index
+                                readonly property string deckName: index === 0 ? "A" : "B"
+                                readonly property color deckColor: index === 0 ? Brand.ConfluxTheme.deckA : Brand.ConfluxTheme.deckB
+                                readonly property var saved: deckController.decks[index].savedCue || ({})
+                                Layout.fillWidth: true
+                                spacing: 4
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    Button {
+                                        objectName: "deck" + index + "SaveCue"
+                                        text: "Save CUE " + deckName
+                                        enabled: Boolean(saved.saveAvailable)
+                                        palette.buttonText: deckColor
+                                        Layout.minimumHeight: 44
+                                        onClicked: deckController.saveDeckCue(index)
+                                        Accessible.name: "Save Deck " + deckName + " CUE to library"
+                                        Accessible.description: enabled ? "Save the deck's acknowledged CUE without changing playback." : saved.saveReason || "Load a library source first."
+                                    }
+                                    Button {
+                                        objectName: "deck" + index + "RecallCue"
+                                        text: "Recall " + deckName
+                                        enabled: Boolean(saved.recallAvailable)
+                                        palette.buttonText: deckColor
+                                        Layout.minimumHeight: 44
+                                        onClicked: deckController.recallDeckCue(index)
+                                        Accessible.name: "Recall Deck " + deckName + " saved CUE"
+                                        Accessible.description: enabled ? "Seek this deck to its saved library CUE." : saved.recallReason || "No saved cue for this source."
+                                    }
+                                }
+                                Label {
+                                    objectName: "deck" + index + "SavedCueStatus"
+                                    text: saved.saved ? "Deck " + deckName + " saved CUE · " + library.cueTime(saved.seconds)
+                                          : saved.saveReason || "Deck " + deckName + ": no saved CUE."
+                                    textFormat: Text.PlainText
+                                    color: deckColor
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                    Accessible.name: text
+                                }
+                            }
+                        }
+                    }
+                    Label {
+                        objectName: "libraryStatus"
+                        text: deckController.libraryError.length > 0 ? deckController.libraryError
+                              : !deckController.libraryReady ? "Loading saved library…"
+                              : deckController.libraryTracks.length === 0 ? "Library is empty. Choose a path, then ADD TO LIBRARY to save your first track."
+                              : library.selectedId.length > 0 && (library.selectedTrack === null || !library.selectedTrack.available)
+                                ? "Selected source is missing. Edit a path to load another file."
+                              : "Select a saved track, then LOAD A or LOAD B."
+                        textFormat: Text.PlainText
+                        color: deckController.libraryError.length > 0 ? Brand.ConfluxTheme.accent : Brand.ConfluxTheme.muted
+                        wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                         Accessible.name: text
                     }
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 8
-                        TextField {
-                            id: cuePath
-                            objectName: "libraryCuePath"
-                            placeholderText: "/home/you/Music/track.cue"
-                            placeholderTextColor: Brand.ConfluxTheme.muted
-                            selectByMouse: true
-                            Layout.fillWidth: true
-                            Layout.minimumHeight: 44
-                            onTextEdited: { library.cancelCueBrowse(); library.cuePathSourceId = "" }
-                            onAccepted: if (importCues.enabled)
-                                deckController.importCueSheet(library.selectedId, window.localUrl(text))
-                            Accessible.name: "Cue-sheet path for selected library track"
-                        }
-                        Button {
-                            objectName: "libraryCueBrowse"
-                            text: "BROWSE…"
-                            enabled: library.canBrowseCues()
-                            opacity: enabled ? 1 : .4
-                            Layout.minimumWidth: 88
-                            Layout.minimumHeight: 44
-                            onClicked: library.browseCues()
-                            Accessible.name: "Browse for selected track CUE sheet"
-                            Accessible.description: "Choose a local CUE sheet without importing cues, loading or seeking a deck."
-                        }
-                        Button {
-                            id: importCues
-                            objectName: "libraryCueImport"
-                            text: "IMPORT CUES"
-                            enabled: library.canImportCues()
-                            opacity: enabled ? 1 : .4
-                            Layout.minimumWidth: 140
-                            Layout.minimumHeight: 44
-                            onClicked: deckController.importCueSheet(library.selectedId, window.localUrl(cuePath.text))
-                            Accessible.name: "Import cue sheet for selected library track"
-                        }
-                    }
-                    Label {
-                        objectName: "libraryCueStatus"
-                        text: !deckController.libraryReady ? "Wait for the library to finish opening."
-                              : deckController.busy ? "Wait for preparation to finish before choosing or importing cues."
-                              : cueFileDialog.visible ? "Choose a CUE sheet in the system Open window."
-                              : library.selectedTrack === null ? "Choose a CUE sheet, then select its saved track from the list. Use ADD TO LIBRARY first if the track is not listed."
-                              : !library.selectedTrack.available ? "The selected source is missing."
-                              : "Cue target: " + library.selectedTrack.name + ". "
-                                + (cuePath.text.trim().length === 0 ? "Choose its .cue sheet to import."
-                                   : library.selectedCues.length === 0 ? "IMPORT CUES saves markers without loading or seeking a deck."
-                                   : library.selectedCues.length + " imported cues. Jump on a deck loaded with this source.")
-                        textFormat: Text.PlainText
-                        wrapMode: Text.WordWrap
-                        color: Brand.ConfluxTheme.muted
-                        Layout.fillWidth: true
-                        Accessible.name: text
-                    }
-                    ListView {
-                        id: importedCues
-                        objectName: "libraryCues"
-                        Layout.fillWidth: true
                         Layout.fillHeight: true
-                        Layout.minimumHeight: 100
-                        clip: true
-                        model: library.selectedCues
-                        spacing: 4
-                        property int preferredDeck: 0
-                        readonly property var matchingDecks: [library.canJumpCue(0), library.canJumpCue(1)]
-                        readonly property int keyboardDeck: matchingDecks[preferredDeck] ? preferredDeck : matchingDecks.indexOf(true)
-                        activeFocusOnTab: count > 0 && keyboardDeck >= 0
-                        Accessible.name: "Imported cues"
-                        Accessible.description: "Use Up and Down to move through the cues, and Left and Right to choose a deck."
-                        Keys.onLeftPressed: { if (matchingDecks[0]) preferredDeck = 0 }
-                        Keys.onRightPressed: { if (matchingDecks[1]) preferredDeck = 1 }
-                        ScrollBar.vertical: ScrollBar { }
-                        delegate: FocusScope {
-                            id: cueRow
-                            required property var modelData
-                            required property int index
-                            width: importedCues.width
-                            height: 56
+                        spacing: 16
+                        ListView {
+                            id: savedTracks
+                            objectName: "libraryTracks"
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            Layout.preferredWidth: 440
+                            Layout.minimumWidth: 240
+                            Layout.minimumHeight: 100
+                            clip: true
+                            model: deckController.libraryTracks
+                            activeFocusOnTab: count > 0
+                            Accessible.name: "Saved tracks"
+                            spacing: 4
+                            ScrollBar.vertical: ScrollBar { }
+                            delegate: ItemDelegate {
+                                required property var modelData
+                                required property int index
+                                objectName: "libraryTrack" + index
+                                width: savedTracks.width
+                                height: 56
+                                highlighted: library.selectedId === modelData.id
+                                focusPolicy: Qt.ClickFocus
+                                onClicked: {
+                                    savedTracks.currentIndex = index
+                                    library.selectTrack(modelData)
+                                }
+                                Keys.onReturnPressed: clicked()
+                                Keys.onEnterPressed: clicked()
+                                Accessible.focusable: true
+                                Accessible.selectable: true
+                                Accessible.selected: highlighted
+                                Accessible.onPressAction: clicked()
+                                Accessible.name: modelData.name + (modelData.available ? "" : ", source missing")
+                                Accessible.description: "Select this track for Load A, Load B or cue-sheet import. Track details show levels and available analysis."
+                                background: Rectangle {
+                                    radius: 3
+                                    color: parent.highlighted ? Brand.ConfluxTheme.raised : Brand.ConfluxTheme.canvas
+                                    border.width: parent.activeFocus ? 2 : 1
+                                    border.color: parent.activeFocus || parent.highlighted
+                                                  ? Brand.ConfluxTheme.primary : Brand.ConfluxTheme.divider
+                                }
+                                contentItem: RowLayout {
+                                    spacing: 16
+                                    Label {
+                                        objectName: "libraryTrack" + index + "Name"
+                                        text: modelData.name
+                                        textFormat: Text.PlainText
+                                        elide: Text.ElideRight
+                                        color: Brand.ConfluxTheme.text
+                                        Layout.fillWidth: true
+                                    }
+                                    Label {
+                                        text: modelData.available
+                                              ? Math.floor(modelData.durationSeconds / 60) + ":"
+                                                + String(Math.floor(modelData.durationSeconds % 60)).padStart(2, "0")
+                                              : "MISSING"
+                                        color: modelData.available ? Brand.ConfluxTheme.muted : Brand.ConfluxTheme.accent
+                                        font.family: Brand.ConfluxTheme.monoFont
+                                    }
+                                }
+                            }
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            Layout.preferredWidth: 660
+                            Layout.minimumWidth: 560
+                            spacing: 8
+                            Label {
+                                objectName: "libraryTrackLevels"
+                                text: {
+                                    const loudness = library.selectedLevels.integratedLufs
+                                    const measured = typeof loudness === "number" && isFinite(loudness)
+                                    return "Whole-track RMS: " + library.levelText(library.selectedLevels.rms)
+                                            + " · Sample peak: " + library.levelText(library.selectedLevels.samplePeak)
+                                            + (measured ? " · Loudness: " + loudness.toFixed(1) + " LUFS" : "")
+                                }
+                                textFormat: Text.PlainText
+                                wrapMode: Text.WordWrap
+                                color: Brand.ConfluxTheme.text
+                                Layout.fillWidth: true
+                                Accessible.name: text
+                            }
+                            Label {
+                                objectName: "libraryTrackAnalysis"
+                                text: library.selectedAnalysis
+                                textFormat: Text.PlainText
+                                wrapMode: Text.WordWrap
+                                color: Brand.ConfluxTheme.muted
+                                Layout.fillWidth: true
+                                Accessible.name: text
+                            }
                             RowLayout {
-                                anchors.fill: parent
+                                Layout.fillWidth: true
                                 spacing: 8
-                                Label {
-                                    objectName: "libraryCue" + cueRow.index + "Name"
-                                    text: cueRow.modelData.trackNumber + ". " + cueRow.modelData.label
-                                    textFormat: Text.PlainText
-                                    elide: Text.ElideRight
-                                    color: Brand.ConfluxTheme.text
+                                TextField {
+                                    id: cuePath
+                                    objectName: "libraryCuePath"
+                                    placeholderText: "/home/you/Music/track.cue"
+                                    placeholderTextColor: Brand.ConfluxTheme.muted
+                                    selectByMouse: true
                                     Layout.fillWidth: true
-                                    Accessible.name: text
+                                    Layout.minimumHeight: 44
+                                    onTextEdited: { library.cancelCueBrowse(); library.cuePathSourceId = "" }
+                                    onAccepted: if (importCues.enabled)
+                                        deckController.importCueSheet(library.selectedId, window.localUrl(text))
+                                    Accessible.name: "Cue-sheet path for selected library track"
                                 }
-                                Label {
-                                    objectName: "libraryCue" + cueRow.index + "Time"
-                                    text: library.cueTime(cueRow.modelData.seconds)
-                                    color: Brand.ConfluxTheme.muted
-                                    font.family: Brand.ConfluxTheme.monoFont
+                                Button {
+                                    objectName: "libraryCueBrowse"
+                                    text: "BROWSE…"
+                                    enabled: library.canBrowseCues()
+                                    opacity: enabled ? 1 : .4
+                                    Layout.minimumWidth: 88
+                                    Layout.minimumHeight: 44
+                                    onClicked: library.browseCues()
+                                    Accessible.name: "Browse for selected track CUE sheet"
+                                    Accessible.description: "Choose a local CUE sheet without importing cues, loading or seeking a deck."
                                 }
-                                Repeater {
-                                    model: ["A", "B"]
-                                    Button {
-                                        required property int index
-                                        required property string modelData
-                                        objectName: "libraryCue" + cueRow.index + "Jump" + modelData
-                                        text: "JUMP " + modelData
-                                        enabled: importedCues.matchingDecks[index]
-                                        focusPolicy: Qt.ClickFocus
-                                        focus: importedCues.keyboardDeck === index
-                                        Layout.minimumWidth: 88
-                                        Layout.minimumHeight: 44
-                                        onClicked: {
-                                            importedCues.preferredDeck = index
-                                            importedCues.currentIndex = cueRow.index
-                                            deckController.jumpToImportedCue(index, library.selectedId, cueRow.index)
+                                Button {
+                                    id: importCues
+                                    objectName: "libraryCueImport"
+                                    text: "IMPORT CUES"
+                                    enabled: library.canImportCues()
+                                    opacity: enabled ? 1 : .4
+                                    Layout.minimumWidth: 140
+                                    Layout.minimumHeight: 44
+                                    onClicked: deckController.importCueSheet(library.selectedId, window.localUrl(cuePath.text))
+                                    Accessible.name: "Import cue sheet for selected library track"
+                                }
+                            }
+                            Label {
+                                objectName: "libraryCueStatus"
+                                text: !deckController.libraryReady ? "Wait for the library to finish opening."
+                                      : deckController.busy ? "Wait for preparation to finish before choosing or importing cues."
+                                      : cueFileDialog.visible ? "Choose a CUE sheet in the system Open window."
+                                      : library.selectedTrack === null ? "Choose a CUE sheet, then select its saved track from the list. Use ADD TO LIBRARY first if the track is not listed."
+                                      : !library.selectedTrack.available ? "The selected source is missing."
+                                      : "Cue target: " + library.selectedTrack.name + ". "
+                                        + (cuePath.text.trim().length === 0 ? "Choose its .cue sheet to import."
+                                           : library.selectedCues.length === 0 ? "IMPORT CUES saves markers without loading or seeking a deck."
+                                           : library.selectedCues.length + " imported cues. Jump on a deck loaded with this source.")
+                                textFormat: Text.PlainText
+                                wrapMode: Text.WordWrap
+                                color: Brand.ConfluxTheme.muted
+                                Layout.fillWidth: true
+                                Accessible.name: text
+                            }
+                            ListView {
+                                id: importedCues
+                                objectName: "libraryCues"
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                Layout.minimumHeight: 100
+                                clip: true
+                                model: library.selectedCues
+                                spacing: 4
+                                property int preferredDeck: 0
+                                readonly property var matchingDecks: [library.canJumpCue(0), library.canJumpCue(1)]
+                                readonly property int keyboardDeck: matchingDecks[preferredDeck] ? preferredDeck : matchingDecks.indexOf(true)
+                                activeFocusOnTab: count > 0 && keyboardDeck >= 0
+                                Accessible.name: "Imported cues"
+                                Accessible.description: "Use Up and Down to move through the cues, and Left and Right to choose a deck."
+                                Keys.onLeftPressed: { if (matchingDecks[0]) preferredDeck = 0 }
+                                Keys.onRightPressed: { if (matchingDecks[1]) preferredDeck = 1 }
+                                ScrollBar.vertical: ScrollBar { }
+                                delegate: FocusScope {
+                                    id: cueRow
+                                    required property var modelData
+                                    required property int index
+                                    width: importedCues.width
+                                    height: 56
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        spacing: 8
+                                        Label {
+                                            objectName: "libraryCue" + cueRow.index + "Name"
+                                            text: cueRow.modelData.trackNumber + ". " + cueRow.modelData.label
+                                            textFormat: Text.PlainText
+                                            elide: Text.ElideRight
+                                            color: Brand.ConfluxTheme.text
+                                            Layout.fillWidth: true
+                                            Accessible.name: text
                                         }
-                                        Keys.onReturnPressed: event => { if (!event.isAutoRepeat) clicked() }
-                                        Keys.onEnterPressed: event => { if (!event.isAutoRepeat) clicked() }
-                                        Accessible.focusable: enabled
-                                        Accessible.name: "Jump Deck " + modelData + " to cue " + cueRow.modelData.trackNumber + ": " + cueRow.modelData.label
-                                        Rectangle {
-                                            objectName: parent.objectName + "Focus"
-                                            anchors.fill: parent
-                                            visible: parent.activeFocus
-                                            color: "transparent"
-                                            border.width: 2
-                                            border.color: Brand.ConfluxTheme.primary
+                                        Label {
+                                            objectName: "libraryCue" + cueRow.index + "Time"
+                                            text: library.cueTime(cueRow.modelData.seconds)
+                                            color: Brand.ConfluxTheme.muted
+                                            font.family: Brand.ConfluxTheme.monoFont
+                                        }
+                                        Repeater {
+                                            model: ["A", "B"]
+                                            Button {
+                                                required property int index
+                                                required property string modelData
+                                                objectName: "libraryCue" + cueRow.index + "Jump" + modelData
+                                                text: "JUMP " + modelData
+                                                enabled: importedCues.matchingDecks[index]
+                                                focusPolicy: Qt.ClickFocus
+                                                focus: importedCues.keyboardDeck === index
+                                                Layout.minimumWidth: 88
+                                                Layout.minimumHeight: 44
+                                                onClicked: {
+                                                    importedCues.preferredDeck = index
+                                                    importedCues.currentIndex = cueRow.index
+                                                    deckController.jumpToImportedCue(index, library.selectedId, cueRow.index)
+                                                }
+                                                Keys.onReturnPressed: event => { if (!event.isAutoRepeat) clicked() }
+                                                Keys.onEnterPressed: event => { if (!event.isAutoRepeat) clicked() }
+                                                Accessible.focusable: enabled
+                                                Accessible.name: "Jump Deck " + modelData + " to cue " + cueRow.modelData.trackNumber + ": " + cueRow.modelData.label
+                                                Rectangle {
+                                                    objectName: parent.objectName + "Focus"
+                                                    anchors.fill: parent
+                                                    visible: parent.activeFocus
+                                                    color: "transparent"
+                                                    border.width: 2
+                                                    border.color: Brand.ConfluxTheme.primary
+                                                }
+                                            }
                                         }
                                     }
                                 }
