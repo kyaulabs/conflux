@@ -3510,6 +3510,76 @@ private slots:
         QCOMPARE(ui_->endpoint.calls.size(), 2);
     }
 
+    void closedLibraryRejectsRetainedActions_data()
+    {
+        QTest::addColumn<QByteArray>("control");
+        QTest::addColumn<QVariantMap>("expected");
+        const QString source(64, QLatin1Char('c'));
+        QTest::newRow("jump-A") << QByteArray("libraryCue0JumpA")
+            << QVariantMap{{"action", "cueJump"}, {"deck", 0}, {"id", source}, {"index", 0}};
+        QTest::newRow("jump-B") << QByteArray("libraryCue0JumpB")
+            << QVariantMap{{"action", "cueJump"}, {"deck", 1}, {"id", source}, {"index", 0}};
+        QTest::newRow("load") << QByteArray("deck0Load")
+            << QVariantMap{{"action", "libraryLoad"}, {"deck", 0}, {"id", source}};
+        QTest::newRow("import") << QByteArray("libraryCueImport")
+            << QVariantMap{{"action", "cueImport"}, {"id", source}, {"url", QUrl::fromLocalFile("/home/demo/source.cue")}};
+        QTest::newRow("select") << QByteArray("libraryTrack1") << QVariantMap{};
+    }
+
+    void closedLibraryRejectsRetainedActions()
+    {
+        QFETCH(QByteArray, control);
+        QFETCH(QVariantMap, expected);
+        const QString source(64, QLatin1Char('c')), other(64, QLatin1Char('d'));
+        const QVariantList cues{QVariantMap{{"trackNumber", 1}, {"label", "Opening"},
+            {"frame", qint64(12000)}, {"seconds", .25}}};
+        ui_->endpoint.setLibrary({
+            QVariantMap{{"id", source}, {"name", "Cue source"}, {"path", "/home/demo/source.wav"},
+                        {"durationSeconds", 60.0}, {"available", true}, {"cues", cues}},
+            QVariantMap{{"id", other}, {"name", "Other"}, {"path", "/home/demo/other.wav"},
+                        {"durationSeconds", 60.0}, {"available", true}}});
+        for (int deck = 0; deck < 2; ++deck) {
+            ui_->endpoint.loadState(deck);
+            ui_->endpoint.setSourceId(deck, source);
+        }
+        ui_->endpoint.setReady(true);
+        QVERIFY(ui_->openLibrary(0));
+        auto* drawer = ui_->object("libraryDrawer");
+        QTRY_VERIFY(ui_->item("libraryTrack0"));
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(ui_->item("libraryTrack0")));
+        QTRY_COMPARE(drawer->property("selectedId").toString(), source);
+        QVERIFY(ui_->item("libraryCuePath"));
+        QVERIFY(ui_->item("libraryCuePath")->setProperty("text", "/home/demo/source.cue"));
+        QTRY_VERIFY(ui_->item(control.constData()) && ui_->item(control.constData())->isEnabled());
+        auto* accessible = QAccessible::queryAccessibleInterface(ui_->item(control.constData()));
+        QVERIFY(accessible && accessible->actionInterface());
+        const auto id = QAccessible::uniqueId(accessible);
+        const auto press = QAccessibleActionInterface::pressAction();
+        QVERIFY(ui_->closeLibrary());
+        // An accessibility client may still hold the old action as output reconnects.
+        ui_->endpoint.setReady(false);
+        ui_->endpoint.snapshotDeck(1, {{"sourceGeneration", qulonglong(2)}});
+        ui_->endpoint.setReady(true);
+        if (auto* retained = QAccessible::accessibleInterface(id); retained && retained->actionInterface())
+            retained->actionInterface()->doAction(press);
+        QCoreApplication::processEvents();
+        QCOMPARE(drawer->property("selectedId").toString(), source);
+        QCOMPARE(ui_->endpoint.calls.size(), 0);
+
+        QVERIFY(ui_->openLibrary(1));
+        QTRY_VERIFY(ui_->item(control.constData()) && ui_->item(control.constData())->isEnabled());
+        auto* reopened = QAccessible::queryAccessibleInterface(ui_->item(control.constData()));
+        QVERIFY(reopened && reopened->actionInterface());
+        reopened->actionInterface()->doAction(press);
+        if (expected.isEmpty()) {
+            QTRY_COMPARE(drawer->property("selectedId").toString(), other);
+            QCOMPARE(ui_->endpoint.calls.size(), 0);
+        } else {
+            QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+            QCOMPARE(ui_->endpoint.calls.front().toMap(), expected);
+        }
+    }
+
     void importedCueIgnoresActivationKeyRepeat_data()
     {
         QTest::addColumn<int>("deck");

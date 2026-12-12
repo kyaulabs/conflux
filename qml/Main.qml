@@ -681,6 +681,7 @@ ApplicationWindow {
             border.color: Brand.ConfluxTheme.divider
         }
         contentItem: ColumnLayout {
+            enabled: library.opened
             spacing: 12
             RowLayout {
                 Layout.fillWidth: true
@@ -986,7 +987,7 @@ ApplicationWindow {
                                 Accessible.focusable: true
                                 Accessible.selectable: true
                                 Accessible.selected: highlighted
-                                Accessible.onPressAction: clicked()
+                                Accessible.onPressAction: if (enabled) clicked()
                                 Accessible.name: modelData.name + (modelData.available ? "" : ", source missing")
                                 Accessible.description: "Select this track for Load A, Load B or cue-sheet import. Track details show levels and available analysis."
                                 background: Rectangle {
