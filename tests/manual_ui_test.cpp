@@ -4247,6 +4247,41 @@ private slots:
         QCOMPARE(ui_->endpoint.calls.size(), 1);
     }
 
+    void hiddenHotCuesRejectRetainedAccessiblePresses()
+    {
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.setReady(true);
+        auto* pad = ui_->item("deck0HotCue0");
+        auto* remove = ui_->item("deck0HotCueDelete");
+        QVERIFY(pad && remove);
+        QTRY_VERIFY(pad->isVisible() && pad->isEnabled() && remove->isVisible() && remove->isEnabled());
+        auto* padControl = QAccessible::queryAccessibleInterface(pad);
+        auto* removeControl = QAccessible::queryAccessibleInterface(remove);
+        QVERIFY(padControl && padControl->actionInterface() && removeControl && removeControl->actionInterface());
+        auto* padAction = padControl->actionInterface();
+        auto* deleteAction = removeControl->actionInterface();
+        const auto press = QAccessibleActionInterface::pressAction();
+
+        // An accessibility client can keep the original actions after a stem bank replaces the pads.
+        for (const auto& stem : {QString("drums"), QString("source")}) {
+            ui_->endpoint.setOverviewStem(0, stem);
+            QTRY_VERIFY(!pad->isVisible() && !remove->isVisible());
+            padAction->doAction(press);
+            deleteAction->doAction(press);
+            QCoreApplication::processEvents();
+            QCOMPARE(ui_->endpoint.calls.size(), 0);
+            QVERIFY(!remove->parentItem()->property("indicatorOn").toBool());
+        }
+
+        ui_->endpoint.setOverviewStem(0, {});
+        QTRY_VERIFY(pad->isVisible() && pad->isEnabled() && remove->isVisible() && remove->isEnabled());
+        padAction->doAction(press);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls.front().toMap(), (QVariantMap{{"action","hotCue"}, {"deck",0}, {"slot",0}}));
+        deleteAction->doAction(press);
+        QTRY_VERIFY(remove->parentItem()->property("indicatorOn").toBool());
+    }
+
     void hotCuePadsWaitForAudioAcknowledgement_data()
     {
         QTest::addColumn<int>("deck");

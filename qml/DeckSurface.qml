@@ -1013,7 +1013,7 @@ Item {
         accessibleName: surface.deckName + " hot cue Delete mode"
         indicatorColor: Brand.ConfluxTheme.warning
         indicatorOn: surface.hotCueDeleteMode
-        available: surface.canControl && !surface.deck.sourceReadError
+        available: visible && surface.canControl && !surface.deck.sourceReadError
         actionDescription: surface.hotCueDeleteMode ? "Delete is on. Choose one stored hot-cue pad, or press Delete again to cancel."
                                                    : "Turn on Delete, then choose a stored hot-cue pad to clear it without moving playback."
         unavailableReason: "Load a track and wait for audio output before editing hot cues."
@@ -1038,7 +1038,7 @@ Item {
                 buttonObjectName: "deck" + surface.deckIndex + "HotCue" + index
                 accessibleName: surface.deckName + " hot cue " + text
                 indicatorOn: pointSet
-                available: surface.canControl && !surface.deck.sourceReadError
+                available: visible && surface.canControl && !surface.deck.sourceReadError
                     && (surface.hotCueDeleteMode ? pointSet : pointSet ||
                         (!surface.loop.active && !surface.scratchState.active
                          && surface.deck.positionSeconds < surface.deck.durationSeconds))
