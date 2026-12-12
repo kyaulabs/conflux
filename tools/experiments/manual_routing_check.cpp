@@ -2259,16 +2259,36 @@ void runAvailabilityChange(const std::filesystem::path& directory, RouteReportin
     Sink master("conflux-routing-check-route-events-master",2);
     Sink cue("conflux-routing-check-route-events-cue",2,true,device.id(),TestRouteDevice::profile);
     device.set(true, false, 1);
-    auto snapshot = discover(4);
-    require(unavailableChannels(snapshot, cue.name()) == 2,
+    // Port announcements can precede the device's route parameters. Keep
+    // one observer so a fresh, empty route table cannot look like restoration.
+    LiveSession discovery;
+    std::string error;
+    require(discovery.startDiscovery(error), "Inactive private discovery session connects");
+    RoutingSnapshot snapshot;
+    const auto awaitCue = [&](int unavailable) {
+        wait([&] {
+            const auto failure = discovery.error();
+            if (!failure.empty()) throw std::runtime_error(failure);
+            snapshot = discovery.routingSnapshot();
+            return snapshot.playbackPorts.size() == 4 &&
+                unavailableChannels(snapshot, cue.name()) == unavailable;
+        }, unavailable ? "Discovery missed cue unavailability" : "Discovery missed restored cue availability");
+        return pair(snapshot, cue.name(), 0);
+    };
+    const auto hidden = awaitCue(2);
+    require(hidden.left.unavailable && hidden.right.unavailable,
         "Discovery honors the selected cue route's unavailable status");
     device.set(true, true, 0);
-    snapshot = discover(4);
-    require(unavailableChannels(snapshot, cue.name()) == 0,
+    const auto restored = awaitCue(0);
+    discovery.stop();
+    require(conflux::audio::samePortIdentity(hidden.left, restored.left) &&
+            conflux::audio::samePortIdentity(hidden.right, restored.right),
+        "Discovery retains both cue port identities through restoration");
+    require(!restored.left.unavailable && !restored.right.unavailable,
         reporting == RouteReporting::Conflicting
             ? "Discovery honors available active cue despite an unavailable listed route"
             : "Discovery observes the restored cue availability");
-    auto routing=RoutingConfig{pair(snapshot,master.name(),0),pair(snapshot,cue.name(),0)};
+    auto routing=RoutingConfig{pair(snapshot,master.name(),0),restored};
     std::vector<float> a(48000*20*2), b(a.size());
     for (std::size_t i=0; i<a.size(); i+=2) {
         a[i]=.125F; a[i+1]=-.25F; b[i]=.0625F; b[i+1]=.03125F;
@@ -2280,7 +2300,6 @@ void runAvailabilityChange(const std::filesystem::path& directory, RouteReportin
         reporting == RouteReporting::ActiveOnly ? "active-route-notifications.wav" : "conflicting-route-notifications.wav");
     StereoRecorder recorder(file);
     LiveSession session(a,b,state);
-    std::string error;
     require(session.start(error,routing), "Selected master and cue connected to generated sinks: "+error);
     awaitSteadySamples(session);
     master.validateSamples(true);
