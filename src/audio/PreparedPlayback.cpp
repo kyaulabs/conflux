@@ -1116,9 +1116,14 @@ AudioReadResult PreparedPlayback::readUnmixedLive(std::uint64_t generation, std:
         // at the same target can reuse it. A different target owns a new wait.
         const bool newReserve = prefilling && frame != live_->demand.cursor &&
             live_->grant.load(std::memory_order_acquire) < live_->demand.waitSerial;
-        const bool retained = !newReserve && live_->tempoHistoryValid &&
-            frame >= live_->tempoHistoryFirst && frame <= live_->tempoHistoryEnd;
         const auto previousOpeningEnd = live_->tempoOpeningReplayEnd;
+        const bool pendingSuffix = previousOpeningEnd && live_->demand.waitSerial &&
+            live_->demand.cursor == previousOpeningEnd;
+        // The empty history at a pending suffix has no cached lead-in.
+        // A direct seek there must qualify for the normal reserve.
+        const bool retained = !newReserve && live_->tempoHistoryValid &&
+            frame >= live_->tempoHistoryFirst && frame <= live_->tempoHistoryEnd &&
+            !(pendingSuffix && frame == previousOpeningEnd);
         live_->tempoOpeningReplayEnd = 0;
         if (retained) {
             if (prefilling) live_->tempoPrefillGeneration.store(generation, std::memory_order_release);
@@ -1133,15 +1138,16 @@ AudioReadResult PreparedPlayback::readUnmixedLive(std::uint64_t generation, std:
                 }
                 if (resume < frames_) {
                     const bool openingSuffix = resume - frame >= liveReserveFrames;
-                    // A tempo edit can replay the cached opening again before
-                    // the raw suffix is read. Keep that exact request and wait
-                    // only when the suffix position and reserve still match.
-                    const bool reuseOpeningWait = resume != frame && resume == previousOpeningEnd &&
-                        live_->demand.waitSerial && live_->demand.cursor == resume &&
-                        live_->demand.openingSuffix == openingSuffix && bank_->canRebindAt(resume);
-                    // A buffered forward target also keeps its raw worker.
-                    if (!reuseOpeningWait && (newReserve || resume != frame || !retainBufferedLiveInput(frame)))
+                    if (pendingSuffix && resume == previousOpeningEnd && bank_->canRebindAt(resume)) {
+                        // Reuse the untouched raw suffix. If the cached lead-in
+                        // changed, a new wait prevents an old grant from opening it.
+                        if (live_->demand.openingSuffix != openingSuffix) {
+                            if (!live_->closeGate(openingSuffix)) return {0,true};
+                            live_->publishDemand();
+                        }
+                    } else if (newReserve || resume != frame || !retainBufferedLiveInput(frame)) {
                         seekLiveInput(resume, openingSuffix);
+                    }
                     if (resume == frame && live_->demand.waitSerial && !live_->code()) {
                         live_->tempoPrefillWait.store(live_->demand.waitSerial, std::memory_order_relaxed);
                         live_->tempoPrefillGeneration.store(generation, std::memory_order_release);

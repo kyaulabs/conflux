@@ -388,6 +388,33 @@ class AnalyzeBpmTest(unittest.TestCase):
                 self.assertEqual(times, [.14, 1.8])
                 self.assertEqual(bars, expected)
 
+    def test_midpoint_peak_cannot_choose_a_bar_or_seed_weak_support(self):
+        import numpy as np
+
+        def corroborate(beats, proposed, strong, weak):
+            logits = np.full(100, -8.)
+
+            def peaks(scores, _):
+                return (strong if scores is logits else weak), []
+
+            return bpm.supported_downbeats(peaks, beats, proposed, logits)
+
+        # A one-tick shift can flip the sign of the floating-point distance
+        # difference. Neither possible snap is evidence for that beat.
+        for offset in (0, 1):
+            left, middle, right = [(tick + offset) / bpm.FPS for tick in (3, 10, 17)]
+            beats = [left, right]
+            for proposed in beats:
+                self.assertEqual(corroborate(beats, [proposed], [middle], [middle, proposed]), [])
+            self.assertEqual(corroborate(beats, beats, [left, middle], [left, middle, right]), [left])
+
+        # A distant midpoint cannot seed a label even with a weaker peak
+        # directly on it. Independent, unambiguous support remains eligible.
+        beats = [.48, .96]
+        self.assertEqual(corroborate(beats, [.48], [.72], [.48, .72]), [])
+        self.assertEqual(corroborate(beats, [.48], [.20, .72], [.20, .48, .72]), [.48])
+        self.assertEqual(corroborate([.40, .52], [.40], [.16], [.16, .46]), [])
+
     def test_repeated_pulse_labels_stop_at_padding_and_do_not_cross_confirmed_breaks(self):
         import numpy as np
 

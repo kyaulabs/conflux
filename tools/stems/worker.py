@@ -1123,13 +1123,17 @@ class StemWorker:
         pending_start = pending.event["window_start_frame"]
         first_start = (_first_contributing_window(command.start) * HOP
                        if needed_start is None else needed_start)
-        target_start = max(command.start // HOP * HOP, first_start)
-        # Exact first-hop contributors and its immediate successor can fill
-        # the playback reserve. Unrelated cached-window proximity does not
-        # make the obsolete request useful to this seek.
+        target_start = command.start // HOP * HOP
+        # A clipped cached target can leave the reserve short. Its missing
+        # successor completes that reserve without waiting for a later hop.
+        # Keep normal read-ahead after a full target or longer cached run.
+        if command.start != target_start and first_start == target_start + HOP:
+            last_start = first_start
+        else:
+            last_start = max(target_start, first_start) + HOP
         if (cancel is None or pending.source.source_format != "f32le"
                 or pending.command.source_generation != command.source_generation
-                or first_start <= pending_start <= target_start + HOP):
+                or first_start <= pending_start <= last_start):
             return
         with self._condition:
             if self._command == command and not self._closed and not pending.future.done():

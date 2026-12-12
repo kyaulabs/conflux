@@ -269,26 +269,35 @@ def supported_logit_ranges(mask, first, last, gaps):
 
 
 def nearby_downbeat_beats(beats, peaks, limit):
-    supported = set()
+    distances, tied = {}, set()
     for peak in peaks:
         after = bisect_left(beats, peak)
-        nearest = min(range(max(0, after - 1), min(len(beats), after + 1)),
-                      key=lambda index: abs(beats[index] - peak))
-        if abs(beats[nearest] - peak) <= limit + 1e-12:
-            supported.add(beats[nearest])
-    return supported
+        # Compare on the source clock. Subtracting seconds can break an
+        # exact tie differently after shifting the whole passage one tick.
+        if (0 < after < len(beats) and
+                2 * round(peak * RATE) == round(beats[after - 1] * RATE) + round(beats[after] * RATE)):
+            tied.update(beats[after - 1:after + 1])
+            continue
+        nearest = min(beats[max(0, after - 1):after + 1], key=lambda beat: abs(beat - peak))
+        distances[nearest] = min(distances.get(nearest, math.inf), abs(nearest - peak))
+    supported = {beat for beat, distance in distances.items() if distance <= limit + 1e-12}
+    return supported, tied.difference(distances)
 
 
 def supported_downbeats(postprocessor, beats, proposed, logits):
     # Using the same head as the beat input returns its peaks before snapping.
     positive, _ = postprocessor(logits, logits)
-    supported = nearby_downbeat_beats(beats, positive, .150)
+    supported, tied_only = nearby_downbeat_beats(beats, positive, .150)
+    # Weak evidence may corroborate a distant assignment, but it cannot
+    # decide which neighbor a midpoint was meant to label.
+    proposed = [time for time in proposed if time not in tied_only]
     if any(time not in supported for time in proposed):
         # A lower (25%) threshold can corroborate an existing nearby label.
         # It cannot generate new downbeats or move a timestamp.
         corroboration = logits + math.log(3)
         weaker, _ = postprocessor(corroboration, corroboration)
-        supported.update(nearby_downbeat_beats(beats, weaker, .070))
+        corroborated, _ = nearby_downbeat_beats(beats, weaker, .070)
+        supported.update(corroborated)
     return [time for time in proposed if time in supported]
 
 

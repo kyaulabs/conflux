@@ -335,6 +335,39 @@ void openingTempoEditRetainsPendingSuffix()
     control->allowance.store(sourceFrames);
     finish(cursor);
     require(control->epoch.load() == suffix, "The retained stem suffix was requested again");
+
+    // Restart at zero so the complete cached opening earns a short
+    // suffix allowance. Jumping directly to its end loses that head start.
+    const auto prior = control->epoch.load();
+    control->allowance.store(8 * LiveStemBuffer::blockFrames);
+    source.discontinuity(source.context, 0);
+    cursor = 0;
+    read(source, cursor, output);
+    await([&] { return control->epoch.load() != prior && control->target.load() == reserve &&
+                       control->published.load() == reserve + control->allowance.load(); });
+    const auto replay = control->epoch.load();
+    // A small jog no longer has a full cached reserve, but the raw PCM
+    // after the opening still starts at the same source frame.
+    for (const auto position : {4800U, 0U}) {
+        source.discontinuity(source.context, position);
+        cursor = position;
+        read(source, cursor, output);
+        const auto step = control->observations.load();
+        await([&] { return control->observations.load() > step; });
+        require(control->epoch.load() == replay && control->published.load() == reserve + control->allowance.load(),
+                "Changing the cached replay length restarted the same stem request");
+    }
+    source.discontinuity(source.context, reserve);
+    const auto start = control->observations.load();
+    await([&] {
+        const auto result = source.read(source.context, reserve, output);
+        require(!result.failed && result.positionValid && !result.frames && result.nominalPosition == reserve,
+                "A direct seek to the opening boundary inherited the short suffix allowance");
+        return control->observations.load() >= start + 64;
+    });
+    control->allowance.store(sourceFrames);
+    finish(reserve);
+    require(control->epoch.load() == replay, "A boundary seek discarded the pending raw suffix");
     owner->stop();
     require(control->exited.load(), "Opening edit producer did not retire");
 }

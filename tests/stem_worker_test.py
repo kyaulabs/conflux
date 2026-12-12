@@ -2065,6 +2065,14 @@ class WorkerTest(unittest.TestCase):
             self.assertLessEqual(len(worker._weighted_windows), capacity)
 
     def test_cached_seek_cancels_distant_inference_at_first_cache_miss(self):
+        self.check_cached_seek_cancellation((_SEEK_CACHE_WINDOWS + 3) * HOP, 0)
+
+    def test_clipped_cached_seek_prioritizes_the_missing_reserve_hop(self):
+        # The last converter cell leaves only 147 raw frames. The next hop
+        # fills the reserve without waiting for the one after it.
+        self.check_cached_seek_cancellation(2 * HOP, HOP - 147)
+
+    def check_cached_seek_cancellation(self, distant, target):
         class BlockedDistantRuntime(FakeRuntime):
             def __init__(self):
                 super().__init__()
@@ -2086,7 +2094,6 @@ class WorkerTest(unittest.TestCase):
                 return super().infer(samples, request_id)
 
         raw = self.root / "cached-prefix-distant-inference.f32"
-        distant = (_SEEK_CACHE_WINDOWS + 3) * HOP
         with raw.open("wb") as stream:
             for _ in range((_SEEK_CACHE_WINDOWS + 6) // 2):
                 self.audio.astype("<f4").tofile(stream)
@@ -2107,10 +2114,10 @@ class WorkerTest(unittest.TestCase):
         blocked = self.event(worker, "started", far)
         self.assertEqual((blocked["request_id"], blocked["window_start_frame"]), (2, distant))
         try:
-            nearby = worker.seek(0)
+            nearby = worker.seek(target)
             prefix = self.event(worker, "chunk", nearby)
             self.assertTrue(prefix["inference_reused"])
-            np.testing.assert_array_equal(prefix["samples"], expected[0]["samples"])
+            np.testing.assert_array_equal(prefix["samples"], expected[0]["samples"][:, target:])
             self.assertTrue(fake.cancelled.wait(2), "obsolete work blocked the first cache miss")
             started = self.event(worker, "started", nearby)
             self.assertEqual(started["window_start_frame"], HOP)
