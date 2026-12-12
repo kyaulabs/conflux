@@ -601,7 +601,7 @@ Item {
                     return
                 const candidate = value
                 restoringAcknowledgement = true
-                if (surface.canControl && Number.isFinite(candidate)
+                if (enabled && visible && Number.isFinite(candidate)
                     && Math.abs(candidate - acknowledgedValue) > 1e-9)
                     surface.controller.seekSeconds(surface.deckIndex, candidate)
                 refreshAccepted()
