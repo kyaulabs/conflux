@@ -45,12 +45,15 @@ _SEEK_CACHE_OVERLAPS = 5
 _WEIGHT = np.concatenate((np.arange(1, WINDOW // 2 + 1, dtype=np.float32),
                           np.arange(WINDOW - WINDOW // 2, 0, -1, dtype=np.float32)))
 _WEIGHT /= _WEIGHT.max()
+# Match interleaved stereo so each stem uses contiguous multiply and divide
+# loops without broadcasting a single weight across each pair of samples.
+_WEIGHT = _WEIGHT.repeat(CHANNELS).reshape(WINDOW, CHANNELS)
 
 
 def _weight_window(output):
     # The tail can outlive the body in the seek cache without pinning its array.
-    return (output[:, :HOP] * _WEIGHT[None, :HOP, None],
-            output[:, HOP:] * _WEIGHT[None, HOP:, None])
+    return (output[:, :HOP] * _WEIGHT[:HOP],
+            output[:, HOP:] * _WEIGHT[HOP:])
 
 
 def _first_contributing_window(frame):
@@ -1550,14 +1553,15 @@ class StemWorker:
                     continue
                 valid = min(HOP, source.frames - start)
                 hop = weighted_hop[:, :valid].copy()
-                denominator = _WEIGHT[:valid].copy()
+                denominator = _WEIGHT[:valid]
                 if previous is not None:
+                    denominator = denominator.copy()
                     overlap = min(valid, OVERLAP)
                     hop[:, :overlap] += previous[:, :overlap]
                     denominator[:overlap] += _WEIGHT[HOP:HOP + overlap]
                 complete_body = previous is not None
                 previous = overlap_tail
-                hop /= denominator[None, :, None]
+                hop /= denominator
                 # audio.cpp restores the track-wide mono mean to EACH source.
                 hop *= source.std
                 hop += source.mean
