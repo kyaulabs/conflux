@@ -239,6 +239,32 @@ class HarmonyWorkerTest(unittest.TestCase):
                 self.assertEqual((rows[0]['candidates'][0]['tonic'],
                                   rows[0]['candidates'][0]['mode']), (0, 'Major'))
 
+    def test_one_silent_frame_does_not_double_weight_the_final_chord(self):
+        length = h.FFT + h.HOP
+        time = np.arange(length // 2) / h.RATE
+
+        def chord(root):
+            wave = sum(np.sin(2 * np.pi * 440 * 2**((root + step - 69) / 12) * time)
+                       for step in (0, 4, 7)) * .03
+            fade = np.linspace(0, 1, 240)
+            wave[:240] *= fade
+            wave[-240:] *= fade[::-1]
+            return wave
+
+        # C to D can turn an abstention into an estimate. C to B can
+        # change the estimated key. The added silence supplies no new chord.
+        for second in (50, 59):
+            with self.subTest(second=second):
+                mono = np.concatenate((chord(48), chord(second)))
+                pcm = np.column_stack((mono, .7 * mono)).astype("<f4")
+                _, (aligned,), _ = records(pcm)
+                _, (extended,), _ = records(np.pad(pcm, ((0, 1), (0, 0))))
+                self.assertEqual(extended["end_frame"], length + 1)
+                self.assertEqual(extended["status"], aligned["status"])
+                for field in ("tonic", "mode"):
+                    self.assertEqual(extended["candidates"][0][field], aligned["candidates"][0][field])
+                np.testing.assert_allclose(extended["chroma"], aligned["chroma"], atol=1e-4, rtol=0)
+
     def test_unknown_short_tail_is_retained_without_padding_or_extrapolation(self):
         _,rows,end=records(np.concatenate((cadence(),np.zeros((13,2),dtype='<f4'))))
         self.assertEqual((rows[1]['first_frame'],rows[1]['end_frame']),(192000,192013))
