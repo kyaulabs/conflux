@@ -561,7 +561,7 @@ def exact_pulse_repetition(stereo, beat_seconds):
                for end in (min(start + block_frames, len(stereo) - lag),))
 
 
-def filter_repeated_pulse_downbeats(stereo, beats, downbeats, gaps):
+def filter_repeated_pulse_downbeats(stereo, beats, downbeats, gaps, *, signal_bounds=None):
     """Withhold bar labels only on a verified, identical-pulse passage."""
     if not downbeats or len(beats) < 13:
         return downbeats
@@ -569,11 +569,15 @@ def filter_repeated_pulse_downbeats(stereo, beats, downbeats, gaps):
         return []
     beat_frames = source_beat_frames(beats, len(stereo))
     rejected = set()
+    signal_first, signal_last = signal_bounds if signal_bounds is not None else (0, len(stereo) - 1)
     start = 0
     for stop, next_start in (*gaps, (len(stereo), len(stereo))):
         first = bisect_left(beat_frames, start)
         last = bisect_left(beat_frames, stop, lo=first)
-        passage = stereo[start:stop]
+        # Compare only supported audio, while keeping the decoder's edge
+        # margin in the set of bar labels belonging to this passage.
+        origin = max(start, signal_first)
+        passage = stereo[origin:min(stop, signal_last + 1)]
         start = next_start
         if last - first < 13:
             continue
@@ -581,12 +585,11 @@ def filter_repeated_pulse_downbeats(stereo, beats, downbeats, gaps):
         if lead is None:
             continue
         end = len(passage) - first_nonzero_frame(passage[::-1])
-        if not gaps and lead == 0 and end == len(passage):
+        if not gaps and lead == 0 and end == len(stereo):
             continue  # This is the same full-file check already run above.
-        origin = stop - len(passage) + lead
-        first_audible = bisect_left(beat_frames, origin, first, last)
-        after_audible = bisect_left(beat_frames, stop - len(passage) + end, first_audible, last)
-        relative = [(frame - origin) / RATE for frame in beat_frames[first_audible:after_audible]]
+        first_audible = bisect_left(beat_frames, origin + lead, first, last)
+        after_audible = bisect_left(beat_frames, origin + end, first_audible, last)
+        relative = [(frame - origin - lead) / RATE for frame in beat_frames[first_audible:after_audible]]
         if exact_pulse_repetition(passage[lead:end], relative):
             rejected.update(beats[first:last])
     return [time for time in downbeats if time not in rejected]
@@ -934,7 +937,8 @@ def run(source_dir, model_path, frames, stream):
     signal_last = last - dither_edge_length(span[::-1])
     seconds, down_seconds = decode_source_events(postprocessor, beat, downbeat, mask,
                                                 signal_first, signal_last, gaps)
-    down_seconds = filter_repeated_pulse_downbeats(stereo, seconds, down_seconds, gaps)
+    down_seconds = filter_repeated_pulse_downbeats(stereo, seconds, down_seconds, gaps,
+                                                   signal_bounds=(signal_first, signal_last))
     seconds, down_seconds = remove_fast_subdivisions(
         seconds, down_seconds, beat, downbeat,
         supported_logit_ranges(mask, signal_first, signal_last, gaps))

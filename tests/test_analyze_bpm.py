@@ -426,6 +426,45 @@ class AnalyzeBpmTest(unittest.TestCase):
                     self.assertEqual(len(cores), 1)
                 self.assertEqual(bpm.filter_repeated_pulse_downbeats(stereo, beats, downbeats, cores), expected)
 
+    def test_dither_padding_does_not_supply_bar_evidence(self):
+        import numpy as np
+
+        period = bpm.RATE // 2
+        pulse = np.zeros((period, 2), dtype="<f4")
+        pulse[:4000, 0] = .15
+        pulse[-4000:, 1] = -.15
+        flat = np.tile(pulse, (16, 1))
+        accented = flat.copy()
+        for start in range(0, len(accented), 4 * period):
+            accented[start:start + period] *= 1.5
+
+        rng = np.random.default_rng(441)
+        shape = (4 * bpm.RATE + 131, 2)
+        pad = (bpm.DITHER_FLOOR * (rng.random(shape) - rng.random(shape))).astype("<f4")
+        rest = np.zeros((4 * bpm.RATE, 2), dtype="<f4")
+        for label, leading, music, trailing, expected in (
+            ("leading", pad, flat, pad[:0], []),
+            ("trailing", pad[:0], flat, pad[71:], []),
+            ("both", pad, flat, pad[71:], []),
+            ("accented", pad, accented, pad[71:], [0, 4, 8, 12]),
+            ("after rest", pad, np.concatenate((flat, rest, accented)), pad[71:], [24, 28, 32, 36]),
+        ):
+            with self.subTest(label=label):
+                stereo = np.concatenate((leading, music, trailing))
+                first = bpm.dither_edge_length(stereo)
+                last = len(stereo) - 1 - bpm.dither_edge_length(stereo[::-1])
+                self.assertEqual((first, last + 1), (len(leading), len(leading) + len(music)))
+                gaps = bpm.interior_silence_cores(stereo, 0, len(stereo) - 1)
+                ticks = list(range(16))
+                if gaps:
+                    ticks.extend(range(24, 40))
+                # Keep the model clock on its original grid despite off-grid padding.
+                offset = round(first * bpm.FPS / bpm.RATE) / bpm.FPS
+                beats = [offset + index * .5 for index in ticks]
+                bars = bpm.filter_repeated_pulse_downbeats(stereo, beats, beats[::4], gaps,
+                                                            signal_bounds=(first, last))
+                self.assertEqual(bars, [offset + index * .5 for index in expected])
+
     def test_exact_pulse_repetition_searches_past_clipped_peak_ambiguity(self):
         import numpy as np
 
