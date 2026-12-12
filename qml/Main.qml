@@ -833,6 +833,9 @@ ApplicationWindow {
                             Layout.minimumWidth: 116
                             Layout.minimumHeight: 44
                             onClicked: library.load(0)
+                            function accessiblePressAction() {
+                                if (enabled && !pressed) clicked()
+                            }
                             Accessible.name: "Load Deck A"
                         }
                     }
@@ -886,6 +889,9 @@ ApplicationWindow {
                             Layout.minimumWidth: 116
                             Layout.minimumHeight: 44
                             onClicked: library.load(1)
+                            function accessiblePressAction() {
+                                if (enabled && !pressed) clicked()
+                            }
                             Accessible.name: "Load Deck B"
                         }
                     }
@@ -1084,6 +1090,9 @@ ApplicationWindow {
                                     Layout.minimumWidth: 140
                                     Layout.minimumHeight: 44
                                     onClicked: deckController.importCueSheet(library.selectedId, window.localUrl(cuePath.text))
+                                    function accessiblePressAction() {
+                                        if (enabled && !pressed) clicked()
+                                    }
                                     Accessible.name: "Import cue sheet for selected library track"
                                 }
                             }

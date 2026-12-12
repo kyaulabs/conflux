@@ -3519,8 +3519,10 @@ private slots:
             << QVariantMap{{"action", "cueJump"}, {"deck", 0}, {"id", source}, {"index", 0}};
         QTest::newRow("jump-B") << QByteArray("libraryCue0JumpB")
             << QVariantMap{{"action", "cueJump"}, {"deck", 1}, {"id", source}, {"index", 0}};
-        QTest::newRow("load") << QByteArray("deck0Load")
+        QTest::newRow("load-A") << QByteArray("deck0Load")
             << QVariantMap{{"action", "libraryLoad"}, {"deck", 0}, {"id", source}};
+        QTest::newRow("load-B") << QByteArray("deck1Load")
+            << QVariantMap{{"action", "libraryLoad"}, {"deck", 1}, {"id", source}};
         QTest::newRow("import") << QByteArray("libraryCueImport")
             << QVariantMap{{"action", "cueImport"}, {"id", source}, {"url", QUrl::fromLocalFile("/home/demo/source.cue")}};
         QTest::newRow("select") << QByteArray("libraryTrack1") << QVariantMap{};
