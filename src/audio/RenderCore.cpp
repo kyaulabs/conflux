@@ -771,6 +771,10 @@ bool RenderCore::apply(const Command& command) noexcept
     case Command::Type::Play: return setPlaying(command.deck, true);
     case Command::Type::Pause: return setPlaying(command.deck, false);
     case Command::Type::TogglePlayback: return setPlaying(command.deck, !isPlaying(command.deck));
+    case Command::Type::SeekNextCue:
+        // Playback or an earlier queued seek may have passed this estimate.
+        return command.deck < deckCount && command.frame > sourceFrame(command.deck) &&
+            !scratchState(command.deck).active && seek(command.deck, command.frame);
     case Command::Type::Seek: return seek(command.deck, command.frame);
     case Command::Type::DeckGain:
         return validGainCommand(command) && setDeckGain(command.deck, gainCommandTarget(command, deckGain(command.deck)));

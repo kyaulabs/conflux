@@ -341,6 +341,19 @@ bool commandsAndRejectedState()
                       "paused owner command state did not produce clocked silence");
 
     const auto pcmA = source(1024, 3), pcmB = source(997, 11);
+    RenderCore navigation(pcmA, pcmB);
+    passed &= require(navigation.apply({Type::Seek, 0, 512}), "earlier seek failed");
+    const auto position = state(navigation);
+    const auto revision = navigation.transportRevision(0);
+    passed &= require(!navigation.apply({Type::SeekNextCue, 0, 300}) &&
+                          !navigation.apply({Type::SeekNextCue, 0, 512}) &&
+                          state(navigation) == position && navigation.transportRevision(0) == revision,
+                      "stale next cue rewound or restarted the deck");
+    passed &= require(navigation.apply({Type::Pause, 0}) && navigation.apply({Type::SeekNextCue, 0, 768}) &&
+                          navigation.sourceFrame() == 768 && !navigation.isPlaying() &&
+                          navigation.sourceFrame(1) == position.cursor[1],
+                      "forward cue changed playback or the other deck");
+
     RenderCore actual(pcmA, pcmB), untouched(pcmA, pcmB);
     passed &= require(actual.setCrossfader(.25F) && untouched.setCrossfader(.25F), "rejected-state crossfader setup failed");
     const auto reject = [&](const auto& operation) {

@@ -1027,6 +1027,7 @@ public:
     {
         using Type = RenderCore::Command::Type;
         switch (command.type) {
+        case Type::SeekNextCue:
         case Type::ScratchBegin:
         case Type::ScratchMove:
         case Type::ScratchEnd:

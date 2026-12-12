@@ -48,6 +48,26 @@ struct VocalActivityMap {
     static constexpr std::uint64_t windowFrames = 9600;
     std::vector<VocalActivity> windows;
 
+    // Source-frame estimates from complete 200 ms windows.
+    [[nodiscard]] std::vector<std::uint64_t> entryFrames() const
+    {
+        std::vector<std::uint64_t> result;
+        for (std::size_t index = 3; index + 2 < windows.size(); ++index) {
+            // Three known windows on either side, with at most one unknown
+            // in between. Keep the start of the first active window as the cue.
+            const auto before = index - (windows[index - 1] == VocalActivity::Unknown ? 1 : 0);
+            if (before >= 3 &&
+                windows[before - 3] == VocalActivity::Inactive &&
+                windows[before - 2] == VocalActivity::Inactive &&
+                windows[before - 1] == VocalActivity::Inactive &&
+                windows[index] == VocalActivity::Active &&
+                windows[index + 1] == VocalActivity::Active &&
+                windows[index + 2] == VocalActivity::Active)
+                result.push_back(index * windowFrames);
+        }
+        return result;
+    }
+
     [[nodiscard]] VocalActivity at(std::uint64_t sourceFrame) const noexcept
     {
         const auto index = sourceFrame / windowFrames;

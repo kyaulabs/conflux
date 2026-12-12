@@ -113,7 +113,7 @@ DeckController::PreparedPcm::PreparedPcm(audio::PreparedAudio audio)
 }
 
 DeckController::PreparedPcm::PreparedPcm(std::array<audio::PreparedAudio, 4> stems, library::VocalActivityMap vocals)
-    : vocalActivity(std::move(vocals))
+    : vocalActivity(std::move(vocals)), vocalEntries(vocalActivity.entryFrames())
 {
     const auto commonFrames = stems.front().frames();
     if (!commonFrames || commonFrames > audio::PreparedAudio::defaultMaxPreparedBytes / 8)
@@ -421,6 +421,10 @@ QVariantList DeckController::decks() const
                              clips_[deck] && clips_[deck]->stemBank() ? "drums" : ""},
             {"stemBank", state_.stemBank[deck]},
             {"liveStems", clips_[deck] && clips_[deck]->live()},
+            {"nextVocalEntrySeconds", [&] {
+                const auto frame = nextVocalEntry(deck);
+                return frame ? *frame / double(audio::RenderCore::sampleRate) : -1.;
+            }()},
             {"tempo", QVariantMap{
                 {"supported", state_.tempo[deck].supported}, {"percent", state_.tempo[deck].percent},
                 {"appliedPercent", state_.tempo[deck].appliedPercent}, {"keyLock", state_.tempo[deck].keyLock},
@@ -565,6 +569,34 @@ QString DeckController::vocalActivityAt(int deck, qulonglong sourceFrame) const
     if (state == library::VocalActivity::Active) return "Active";
     if (state == library::VocalActivity::Inactive) return "Inactive";
     return "Unknown";
+}
+
+std::optional<std::uint64_t> DeckController::nextVocalEntry(std::size_t deck) const
+{
+    if (deck >= clips_.size() || !clips_[deck] || replacing_[deck] ||
+        state_.sourceReadError[deck] || sourceIds_[deck].isEmpty())
+        return std::nullopt;
+    const auto& clip = *clips_[deck];
+    const auto next = std::upper_bound(clip.vocalEntries.begin(), clip.vocalEntries.end(), state_.sourceFrame[deck]);
+    if (next == clip.vocalEntries.end() || *next >= clip.frames()) return std::nullopt;
+    return *next;
+}
+
+bool DeckController::jumpToNextVocalEntry(int deck, const QString& sourceId, const QString& sourceGeneration)
+{
+    if (closing_ || !ready_ || !session_ || deck < 0 || deck >= int(clips_.size()) ||
+        scratchBusy(deck) || sourceId.isEmpty() || sourceId != sourceIds_[deck] ||
+        sourceGeneration != QString::number(state_.sourceGeneration[deck]))
+        return false;
+    const auto frame = nextVocalEntry(std::size_t(deck));
+    if (!frame) return false;
+
+    audio::RenderCore::Command command;
+    command.type = audio::RenderCore::Command::Type::SeekNextCue;
+    command.deck = std::uint32_t(deck);
+    command.frame = *frame;
+    command.sourceGeneration = state_.sourceGeneration[deck];
+    return submit(command);
 }
 
 std::uint64_t DeckController::retainedPcmBytes() const
