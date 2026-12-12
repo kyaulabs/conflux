@@ -2343,13 +2343,27 @@ void runAvailabilityChange(const std::filesystem::path& directory, RouteReportin
     wait([&]{ return unavailableChannels(session.routingSnapshot(), cue.name()) == 0; }, "The restored route was not observed");
     require(!session.routingSnapshot().cueReady, "Route restoration leaves cue muted until explicit selection");
     cue.validateSamples(false);
+    require(cue.received(0) == silenceAt[0] && cue.received(1) == silenceAt[1],
+        "Restoring availability alone keeps both cue channels silent until reselection");
     require(session.reconfigureCue(routing), "Explicit reselection accepted after availability returns");
     wait([&] { return session.routingSnapshot().cueReady; }, "Reselection did not publish cue readiness");
     std::this_thread::sleep_for(60ms);
+    // The same receiver observed the intentional mute. Snapshot its counters
+    // while disarmed so that only gaps in the restored stream count here.
+    const std::array zerosBefore{cue.zerosAfterSignal(0), cue.zerosAfterSignal(1)};
+    const std::array unreadableBefore{cue.unreadableAfterSignal(0), cue.unreadableAfterSignal(1)};
     cue.validateSamples(true);
     wait([&] { return cue.received(0) > silenceAt[0] + 4096 && cue.received(1) > silenceAt[1] + 4096; },
         "Reselection did not restore usable stereo cue PCM");
-    require(cue.wrong()==0 && master.wrong()==0, "Restored cue and continuing master PCM are exact");
+    cue.validateSamples(false);
+    require(cue.wrong()==0 && master.wrong()==0, "Restored cue and continuing master nonzero samples are exact");
+    for (std::size_t channel = 0; channel < 2; ++channel) {
+        const auto zeros = cue.zerosAfterSignal(channel) - zerosBefore[channel];
+        const auto unreadable = cue.unreadableAfterSignal(channel) - unreadableBefore[channel];
+        require(!executionDeadlineGate || (!zeros && !unreadable),
+            "Restored cue channel " + std::to_string(channel) + " silent frames " + std::to_string(zeros) +
+            ", unreadable frames " + std::to_string(unreadable));
+    }
     require(session.requestRecorder(nullptr), "Recorder detach accepted");
     wait([&]{ return !session.recorderChangePending() && !session.recorderAttached(); }, "Recorder did not detach");
     recorder.stop();
