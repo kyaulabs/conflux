@@ -20,7 +20,7 @@ import sys
 RATE, CHANNELS, MAX_FRAMES = 48000, 2, 33554432
 WINDOW, FFT, HOP = 192000, 32768, 16384
 MAX_OUTPUT = 128*1024
-RECIPE = "local-chroma-krumhansl-v5"
+RECIPE = "local-chroma-krumhansl-v6"
 # C-relative semitone order. These are raw profile weights, not probabilities.
 MAJOR = (6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88)
 MINOR = (6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17)
@@ -39,6 +39,14 @@ def read_exact(stream,count):
         if not block:raise ValueError("Truncated prepared PCM")
         raw.extend(block)
     return raw
+
+
+def peak_band(frequencies, low):
+    # Peak detection and interpolation need a neighbor on either side.
+    # Only the interior bins may contribute peaks or chroma.
+    first = frequencies.searchsorted(low)
+    stop = frequencies.searchsorted(3520, side="right")
+    return slice(first - 1, stop + 1)
 
 
 def periodic_pitch(power, frequencies, *, anchor_pitch=None):
@@ -111,7 +119,7 @@ def harmonic_peaks(samples):
     signal = samples.astype(np.float64)
     signal -= signal.mean(axis=0)
     bins = np.fft.rfftfreq(length, 1 / RATE)
-    band = (bins >= 25) & (bins <= 3520)
+    band = peak_band(bins, 25)
     power = (np.abs(np.fft.rfft(signal * np.hanning(length)[:, None], axis=0)) ** 2).sum(axis=1)[band]
     peaks = np.flatnonzero((power[1:-1] > power[:-2]) & (power[1:-1] >= power[2:])) + 1
     if not len(peaks):
@@ -199,9 +207,9 @@ def window_result(raw,first,end):
         result['reason']='silence';return result
     hann=np.hanning(FFT)
     frequencies=np.fft.rfftfreq(FFT,1/RATE)
-    selected=(frequencies>=55)&(frequencies<=3520)
+    selected=peak_band(frequencies, 55)
     band_frequencies=frequencies[selected]
-    pitch=np.rint(69+12*np.log2(band_frequencies/440)).astype(np.int64)%12
+    pitch=np.rint(69+12*np.log2(band_frequencies[1:-1]/440)).astype(np.int64)%12
     starts=list(range(0,len(samples)-FFT+1,HOP))
     if starts[-1]!=len(samples)-FFT:starts.append(len(samples)-FFT)
     evidence=[]
@@ -210,8 +218,8 @@ def window_result(raw,first,end):
         block-=block.mean(axis=0)
         left=np.abs(np.fft.rfft(block[:,0]*hann))**2
         right=np.abs(np.fft.rfft(block[:,1]*hann))**2
-        power=((left+right)*.5)[selected]
-        values=np.bincount(pitch,weights=power,minlength=12)
+        power=(left[selected]+right[selected])*.5
+        values=np.bincount(pitch,weights=power[1:-1],minlength=12)
         total=float(values.sum())
         if total>0:
             tonic=periodic_pitch(power,band_frequencies)
