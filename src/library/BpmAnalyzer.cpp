@@ -574,9 +574,11 @@ constexpr double framesPerMinute = 60. * 48000.;
 constexpr std::uint32_t minimumTempoPeriod = 7200;
 constexpr std::uint32_t maximumTempoPeriod = 144000;
 
-double steadyLocalPeriod(const std::vector<BpmBeat>& beats, std::size_t interval, double adjacent) noexcept
+double steadyLocalPeriod(const std::vector<BpmBeat>& beats, std::size_t interval, double adjacent,
+                         std::size_t maxIntervals = 10) noexcept
 {
-    constexpr std::size_t maxIntervals = 10, minIntervals = 8, before = 4;
+    constexpr std::size_t minIntervals = 8;
+    const auto before = (maxIntervals - 1) / 2;
     constexpr std::uint32_t modelTick = 48000U / 50U;
     if (beats.size() <= minIntervals) return adjacent;
 
@@ -618,7 +620,17 @@ double steadyLocalPeriod(const std::vector<BpmBeat>& beats, std::size_t interval
         if (high < low) return adjacent;
     }
     const auto middle = (low + high) / 2.;
-    return high - low <= .01 * middle ? middle : adjacent;
+    if (high - low <= .01 * middle) return middle;
+
+    // A lone extra tick in a fast steady clock can put the adjacent
+    // period outside every feasible fit. Try one longer window only in
+    // that case, requiring support on both sides of the query. At
+    // 25 gaps the uncertainty is at most 2/25 of a tick, or 1% of
+    // the shortest admitted eight-tick interval.
+    if (maxIntervals == 10 && intervals == 10 && interval > start && interval + 1 < start + intervals &&
+        (adjacent < low || adjacent > high))
+        return steadyLocalPeriod(beats, interval, adjacent, 25);
+    return adjacent;
 }
 
 // When the long steady fit falls back to one interval, reduce model-grid

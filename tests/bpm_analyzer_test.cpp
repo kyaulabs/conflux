@@ -960,6 +960,46 @@ private slots:
         }
     }
 
+    void localTempoRefinesAnIsolatedLongGapOnAFastSteadyClock()
+    {
+        // At 187 BPM one gap rounds to 17 ticks among 16-tick neighbors.
+        // Reading that gap alone would show 176.47 BPM during steady playback.
+        library::BpmEstimate estimate;
+        estimate.analysisFrames = 300000;
+        for (unsigned i = 0; i < 18; ++i)
+            estimate.beats.push_back({unsigned(std::nearbyint(i * 3000. / 187.)) * 960U});
+
+        const library::BpmTiming timing(estimate);
+        const auto first = estimate.beats[11].frame;
+        const auto end = estimate.beats[12].frame;
+        const auto interval = timing.at(first);
+        const auto direct = library::localTempoAt(estimate, end - 1);
+        QVERIFY(interval && direct);
+        QCOMPARE(interval->firstFrame, first);
+        QCOMPARE(interval->endFrame, end);
+        QVERIFY(std::abs(interval->bpm - 187.) < .6);
+        QCOMPARE(direct->bpm, interval->bpm);
+    }
+
+    void localTempoRetainsAnIsolatedTempoStepAtEitherEdge()
+    {
+        // Without support on both sides, the shorter opening and closing
+        // beats could be genuine tempo changes.
+        library::BpmEstimate estimate;
+        estimate.analysisFrames = 400000;
+        estimate.beats.push_back({0});
+        for (unsigned i = 0; i <= 35; ++i)
+            estimate.beats.push_back({(8U + 9U * i) * 960U});
+        estimate.beats.push_back({estimate.beats.back().frame + 8U * 960U});
+
+        const library::BpmTiming timing(estimate);
+        for (const auto index : {0U, 36U}) {
+            const auto interval = timing.at(estimate.beats[index].frame);
+            QVERIFY(interval);
+            QCOMPARE(interval->bpm, 375.);
+        }
+    }
+
     void localTempoFitsShortMeasuredRunsWithoutMovingEitherEdge()
     {
         library::BpmEstimate estimate;
