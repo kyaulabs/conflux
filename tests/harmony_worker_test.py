@@ -138,6 +138,30 @@ class HarmonyWorkerTest(unittest.TestCase):
                 self.assertEqual((result["first_frame"], result["end_frame"]), (0, h.WINDOW))
                 self.assertEqual(len(result["candidates"]), 2)
 
+    def test_interval_peaks_include_band_edges_but_exclude_their_neighbors(self):
+        time = np.arange(h.WINDOW) / h.RATE
+        for low, high, expected in ((25., 3520., [25., 440., 3520.]),
+                                    (24.75, 3520.25, [440.])):
+            with self.subTest(low=low, high=high):
+                tones = sum(np.sin(2 * np.pi * frequency * time) for frequency in (low, 440., high))
+                center, power = h.harmonic_peaks(np.column_stack((tones, -.7 * tones)))
+                np.testing.assert_allclose(center[power > .01 * power.max()], expected, atol=.01, rtol=0)
+
+    def test_single_note_with_partial_at_chroma_band_edge(self):
+        # A1 sits on the lower edge. At the other end the fifth harmonic
+        # of the higher note peaks in the last included frequency bin.
+        for fundamental in (55., 703.7):
+            with self.subTest(fundamental=fundamental):
+                time = np.arange(h.WINDOW) / h.RATE
+                tone = .04 * sum(gain * np.sin(2 * np.pi * fundamental * partial * time)
+                                 for partial, gain in ((1, 1.), (3, .7), (5, .6)))
+                _, rows, _ = records(np.column_stack((tone, -.72 * tone)).astype("<f4"))
+                result, = rows
+                self.assertEqual((result["status"], result["reason"]),
+                                 ("Ambiguous", "single-pitch-evidence"))
+                self.assertEqual(len(result["candidates"]), 2)
+                self.assertEqual(result["confidence"], "Unknown")
+
     def test_detuned_unison_voices_do_not_supply_a_musical_key(self):
         time = np.arange(h.WINDOW) / h.RATE
         for midi, spread, tail_seconds in ((21, 7, 3.95), (36, 12, 2.5), (48, 20, 1.5), (60, 25, .7)):

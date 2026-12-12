@@ -170,6 +170,9 @@ if MODE.startswith('support-'):
     if MODE == 'support-missing': del events[1]['unmeasured_before']
     if MODE == 'support-numeric': events[2]['unmeasured_before'] = 1
     if MODE == 'support-first': events[0]['unmeasured_before'] = True
+    if MODE in ('support-none', 'support-none-unknown'):
+        for event in events[1:]: event['unmeasured_before'] = True
+        if MODE == 'support-none-unknown': value['bpm'] = None
 if MODE == 'event-bool-frame': events[0]['frame'] = False
 if MODE == 'event-negative': events[0]['frame'] = -1
 if MODE == 'event-fractional': events[0]['frame'] = .5
@@ -718,7 +721,7 @@ private slots:
              "event-exponent", "event-float-spelling", "event-over-line", "missing-event", "extra-event",
              "blank-row", "unterminated", "trailing-bytes"})
             QTest::newRow(mode) << QByteArray(mode);
-        for (const auto* mode : {"support-missing", "support-numeric", "support-first"})
+        for (const auto* mode : {"support-missing", "support-numeric", "support-first", "support-none"})
             QTest::newRow(mode) << QByteArray(mode);
     }
     void invalidWorkerResults()
@@ -1243,6 +1246,26 @@ private slots:
             for (const auto frame : {124800U, 4800U, 28799U}) {
                 QVERIFY(timing.at(frame));
                 QCOMPARE(timing.at(frame)->bpm, 120.);
+            }
+        }
+        QCOMPARE(fixture.invocations(), 1);
+    }
+
+    void unmeasuredIntervalsPreserveBeatMarkersWithoutAnEstimate()
+    {
+        Fixture fixture("support-none-unknown", 172800);
+        fixture.prepareCacheIdentity();
+        const auto cache = fixture.cacheRoot();
+        for (bool cached : {false, true}) {
+            const auto estimate = library::analyzeBpmCached(*fixture.pcm, fixture.engine, cache);
+            QCOMPARE(estimate.status, QString("Unknown"));
+            QCOMPARE(estimate.cacheHit, cached);
+            QVERIFY(!estimate.bpm && estimate.error.isEmpty());
+            QCOMPARE(estimate.beats.size(), std::size_t(7));
+            QVERIFY(estimate.beats[4].downbeat);
+            for (std::size_t i = 1; i < estimate.beats.size(); ++i) {
+                QVERIFY(estimate.beats[i].unmeasuredBefore);
+                QVERIFY(!library::localTempoAt(estimate, estimate.beats[i - 1].frame));
             }
         }
         QCOMPARE(fixture.invocations(), 1);

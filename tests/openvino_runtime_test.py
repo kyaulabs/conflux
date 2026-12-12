@@ -189,7 +189,7 @@ class ProtocolTest(unittest.TestCase):
 
 
 class TransformTest(unittest.TestCase):
-    def test_input_buffers_clear_between_requests(self):
+    def test_transform_buffers_clear_between_requests(self):
         try:
             import numpy as np
         except ImportError:
@@ -205,10 +205,26 @@ class TransformTest(unittest.TestCase):
         original = {role: samples.copy() for role, samples in inputs.items()}
         original_normalization = tuple(normalization)
 
+        # Reconstruct while the input scratch still contains a nonzero
+        # Nyquist bin. Only stem zero should have audio in either channel.
+        freq = np.zeros(MODULE["FREQ_SHAPE"], dtype=np.float32)
+        time = np.zeros(MODULE["TIME_SHAPE"], dtype=np.float32)
+        freq[0, 0, 1, 10] = 1
+        time[0, 1, 0] = .25
+        output = transform.graph_output(freq, time, np.array([0, 1, 0, 1], dtype=np.float32))
+        self.assertTrue(np.any(output[0, :, 0]))
+        np.testing.assert_array_equal(output[0, :, 1], time[0, 1])
+        self.assertFalse(np.any(output[1:]))
+        for role, samples in inputs.items():
+            np.testing.assert_array_equal(samples, original[role])
+        saved = output.copy()
+
         silence, silent_normalization = transform.graph_inputs(np.zeros_like(signal))
         for samples in silence.values():
             self.assertFalse(np.any(samples))
         self.assertTrue(all(value == 0 for value in silent_normalization))
+        self.assertFalse(np.any(transform.graph_output(freq, time, silent_normalization)))
+        np.testing.assert_array_equal(output, saved)
 
         repeated, normalization = transform.graph_inputs(signal)
         for role, samples in repeated.items():

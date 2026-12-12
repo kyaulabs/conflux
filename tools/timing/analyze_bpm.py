@@ -370,12 +370,12 @@ def subdivision_slots(frames, origin, period, start):
     return grid
 
 
-def subdivision_bar_peak(frame, logits):
-    tick = frame // SUBDIVISION_TICK
-    return max(logits[max(0, tick - 1):tick + 2])
+def fast_subdivisions_in_span(frames, downbeats, beat_logits, bar_logits, first_tick, end_tick):
+    def bar_peak(frame):
+        # Keep the same source bounds as the decoder, including the last beat.
+        tick = frame // SUBDIVISION_TICK
+        return max(bar_logits[max(first_tick, tick - 1):min(end_tick, tick + 2)])
 
-
-def fast_subdivisions_in_span(frames, downbeats, beat_logits, bar_logits):
     rejected = set()
     confirmed_through = -1
     # A proposed subdivision needs three distinct events between its primary
@@ -408,15 +408,15 @@ def fast_subdivisions_in_span(frames, downbeats, beat_logits, bar_logits):
             # the old bar. Require clear support for the old phase and no
             # positive downbeat peak at either of those new bar starts.
             if (len(bar_marks) != 2 or len(half_bars) != 2
-                    or not all(subdivision_bar_peak(frame, bar_logits) > 0 for frame in bar_marks)
-                    or any(subdivision_bar_peak(frame, bar_logits) > 0 for frame in half_bars)):
+                    or not all(bar_peak(frame) > 0 for frame in bar_marks)
+                    or any(bar_peak(frame) > 0 for frame in half_bars)):
                 break
             # Two decoded and independently supported downbeats one fast bar
             # apart can establish a new phase even if the old phase persists.
             original_phase = 2 * bar_phase % 4
             shifted_bars = {slot for slot, frame in grid.items()
                             if slot % 4 != original_phase and frame in downbeats
-                            and subdivision_bar_peak(frame, bar_logits) > 0}
+                            and bar_peak(frame) > 0}
             if any(slot < 2 * stop and slot + 4 in shifted_bars for slot in shifted_bars):
                 break
             mid = [index for index in range(2 * start + 1, 2 * stop, 2)
@@ -456,7 +456,7 @@ def remove_fast_subdivisions(beats, downbeats, beat_logits, bar_logits, ranges):
     for start, stop in ranges:
         first = bisect_left(frames, start * SUBDIVISION_TICK)
         last = bisect_left(frames, stop * SUBDIVISION_TICK, first)
-        rejected.update(fast_subdivisions_in_span(frames[first:last], bar_frames, beat_logits, bar_logits))
+        rejected.update(fast_subdivisions_in_span(frames[first:last], bar_frames, beat_logits, bar_logits, start, stop))
     if not rejected:
         return beats, downbeats
     return ([time for time, frame in zip(beats, frames, strict=True) if frame not in rejected],
@@ -647,10 +647,13 @@ def short_steady_period(beat_frames):
     return period if high - low <= .01 * period else None
 
 
+MIN_EDGE_INTERVALS = 12
+
+
 def edge_quantized_period(beat_frames, periods, short):
     """Fit a steady clock whose rounded intervals straddle a tempo limit."""
     tick = RATE // FPS
-    if len(beat_frames) < 13 or short not in periods or short + tick not in periods:
+    if len(periods) < MIN_EDGE_INTERVALS or short not in periods or short + tick not in periods:
         return None
     # Limit pairwise work on a long track. Use the full duration in the
     # fit and check phase compatibility on every beat before using it.
@@ -714,9 +717,22 @@ def summarize_beats(seconds, frames, gap_starts=(), *, silent_cores=()):
         segment = list(run)
         end = position + len(segment)
         if band is not None:
-            fitted = edge_quantized_period(beat_frames[position:end + 1], segment, band)
+            start, stop = position, end
+            fitted = edge_quantized_period(beat_frames[start:stop + 1], segment, band)
+            if fitted is None and band == fast_short and fast_short in segment:
+                # A steady 375 BPM passage shares the eight-tick gap with
+                # rounded faster clocks. Keep a sustained plateau at either
+                # end measured directly and try the remaining clock once.
+                leading = segment.index(fast_short)
+                trailing = segment[::-1].index(fast_short)
+                if leading >= MIN_EDGE_INTERVALS:
+                    start += leading
+                if trailing >= MIN_EDGE_INTERVALS:
+                    stop -= trailing
+                if start != position or stop != end:
+                    fitted = edge_quantized_period(beat_frames[start:stop + 1], periods[start:stop], band)
             if fitted is not None:
-                summary_periods[position:end] = [fitted if fastest <= fitted <= slowest else None] * len(segment)
+                summary_periods[start:stop] = [fitted if fastest <= fitted <= slowest else None] * (stop - start)
         position = end
     measured = [period for period in summary_periods if period is not None]
     if not measured:
@@ -730,15 +746,14 @@ def summarize_beats(seconds, frames, gap_starts=(), *, silent_cores=()):
 
 def unmeasured_intervals(beat_frames, silent_cores):
     """Identify adjacent predicted intervals without source-local tempo support."""
-    if len(beat_frames) == 2:
-        silent_cores = tuple(silent_cores)
-        first, last = beat_frames
-        if any(first <= begin < end <= last for begin, end in silent_cores):
-            # The only interval spans a confirmed break. Neither passage
-            # supplies a period that can support a tempo estimate.
-            return [False, True]
     unmeasured = [False] * len(beat_frames)
     silent_cores = tuple(silent_cores)
+    # Split at the same long rests used by the decoder. Shorter local
+    # rests can occur between successive beats of a supported slow pulse.
+    boundaries = {0, len(beat_frames)}
+    for begin, end in silent_cores:
+        if end - begin + 2 * SILENCE_MARGIN_FRAMES >= MIN_INTERIOR_SILENCE:
+            boundaries.add(bisect_left(beat_frames, end))
     for core, (begin, end) in enumerate(silent_cores):
         first = bisect_left(beat_frames, begin)
         last = bisect_left(beat_frames, end)
@@ -749,6 +764,14 @@ def unmeasured_intervals(beat_frames, silent_cores):
         # A nearby break bounds each audible flank. Include a beat at
         # the start of a rest because its preceding interval is still audible.
         left_end = bisect_right(beat_frames, begin, lo=first)
+        # A lone audible beat on each side cannot establish a tempo.
+        # Additional detections inside the rest supply no clock either.
+        if (left_end > 0 and last < len(beat_frames)
+                and left_end - 1 in boundaries and last + 1 in boundaries):
+            for index in range(left_end, last + 1):
+                unmeasured[index] = True
+        elif 0 < last < len(beat_frames) and left_end == last and last in boundaries:
+            unmeasured[last] = True
         left_start = max(0, left_end - 4)
         if core:
             left_start = bisect_left(beat_frames, silent_cores[core - 1][1], left_start, left_end)
@@ -808,13 +831,16 @@ def encode_result(frames, pcm_sha256, bpm, beat_seconds, downbeat_seconds, silen
             (bpm is not None and (type(bpm) not in (int, float) or not 20 <= bpm <= 400 or
                                  not math.isfinite(bpm) or beat_count < 2 or round(bpm, 1) != bpm))):
         raise ValueError("invalid BPM summary output")
+    unmeasured = unmeasured_intervals(beat_frames, silent_cores)
+    if bpm is not None and all(unmeasured[1:]):
+        raise ValueError("BPM estimate has no measured interval")
     value = {"schema": 3, "recipe": RECIPE, "frames": frames,
              "pcm_sha256": pcm_sha256, "bpm": bpm, "beat_count": beat_count}
     raw = bytearray((json.dumps(value, allow_nan=False, separators=(",", ":")) + "\n").encode("ascii"))
     if len(raw) > MAX_OUTPUT_BYTES:
         raise ValueError("BPM timing output exceeds output limit")
     downbeats = set(downbeat_frames)
-    for frame, unsupported in zip(beat_frames, unmeasured_intervals(beat_frames, silent_cores), strict=True):
+    for frame, unsupported in zip(beat_frames, unmeasured, strict=True):
         event = {"frame": frame, "downbeat": frame in downbeats, "unmeasured_before": unsupported}
         raw.extend((json.dumps(event, allow_nan=False, separators=(",", ":")) + "\n").encode("ascii"))
         if len(raw) > MAX_OUTPUT_BYTES:

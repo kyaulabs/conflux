@@ -271,15 +271,16 @@ class _Session:
         self.generation = generation
 
     def poll(self):
+        """Consume at most one event and report progress, even for stale telemetry."""
         worker_closed = self.worker.statistics().get("closed", False)
         full = all(lease is not None for lease in self.leases)
         if full and not worker_closed:
-            return  # Slots remain immutable; controls can still seek/cancel/ACK.
+            return False  # Slots remain immutable; controls can still seek/cancel/ACK.
         event = self.worker.poll(0)
         if event is None:
             if self.worker.statistics().get("closed", False):
                 raise RuntimeError("service worker stopped unexpectedly")
-            return
+            return False
         if (not isinstance(event, dict) or not _integer(event.get("generation"), 1)
                 or event["generation"] > self.generation):
             raise RuntimeError("invalid service worker event generation")
@@ -302,13 +303,13 @@ class _Session:
             self.runtime_generation = generation
             self.retired_fault = 0
             self.wire.emit(receipt)
-            return
+            return True
         if generation != self.generation or not self.active:
             # The worker reaps a failed runtime before publishing a replacement.
             # Only a superseded fault can authorize a new runtime receipt.
             if kind == "error" and self.runtime_generation <= generation < self.generation:
                 self.retired_fault = max(self.retired_fault, generation)
-            return
+            return True
         if kind == "source_ready":
             mean, std = event.get("mean"), event.get("std")
             if (self.runtime_ready is None or self.source_ready
@@ -350,6 +351,7 @@ class _Session:
             raise RuntimeError("stem service worker failed: " + (message[:1024] if isinstance(message, str) else "invalid error"))
         elif kind not in ("control", "discarded"):
             raise RuntimeError("unexpected service worker telemetry")
+        return True
 
     def _chunk(self, event):
         count = min(HOP - self.next_frame % HOP, self.frames - self.next_frame)
@@ -491,6 +493,7 @@ def serve_f32(source_f32, directory, runtime, model, *, backend="vulkan", thread
                        "model": {"sha256": model_pin.digest, "bytes": model_pin.size},
                        "runtime": {"sha256": runtime_pin.digest, "bytes": runtime_pin.size},
                        "limits": asdict(limits), "reservation_bytes": reserved})
+            progressed = False
             while True:
                 if stop is not None and stop.is_set():
                     reason = "signal"
@@ -498,7 +501,11 @@ def serve_f32(source_f32, directory, runtime, model, *, backend="vulkan", thread
                 if time.monotonic() >= deadline:
                     raise TimeoutError("stem service deadline exceeded")
                 session.verify_signatures()
-                wire.step(0 if b"\n" in wire.input else min(0.02, max(0, deadline - time.monotonic())))
+                # An internal or obsolete event leaves no reply to wake the
+                # selector. Check commands before polling the next event, but
+                # keep the normal wait for idle workers and backed-up pipes.
+                immediate = b"\n" in wire.input or (progressed and not wire.output)
+                wire.step(0 if immediate else min(0.02, max(0, deadline - time.monotonic())))
                 closing = False
                 for command in wire.commands():
                     if session.command(command):
@@ -511,7 +518,7 @@ def serve_f32(source_f32, directory, runtime, model, *, backend="vulkan", thread
                     break
                 if wire.eof and b"\n" not in wire.input:
                     raise ValueError("truncated service command at EOF")
-                session.poll()
+                progressed = session.poll()
         except BaseException as error:
             primary = error
         finally:

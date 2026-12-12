@@ -596,9 +596,14 @@ Item {
                 restoringAcknowledgement = previousGuard
             }
             onValueChanged: {
-                // Custom pointer previews have one separate release commit.
-                if (!inputReady || restoringAcknowledgement || seekInput.gestureActive)
+                if (!inputReady || restoringAcknowledgement)
                     return
+                if (seekInput.gestureActive) {
+                    // An accessible value write must not replace the held preview.
+                    if (value !== seekInput.previewValue)
+                        value = seekInput.previewValue
+                    return
+                }
                 const candidate = value
                 restoringAcknowledgement = true
                 if (enabled && visible && Number.isFinite(candidate)
@@ -625,6 +630,7 @@ Item {
                 preventStealing: true
                 Accessible.ignored: true
                 property bool gestureActive: false
+                property real previewValue: 0
                 property int touchId: -1
                 property string gestureSource: ""
                 property string gestureGeneration: ""
@@ -637,6 +643,10 @@ Item {
                         position = 1 - position
                     return Math.max(seek.from, Math.min(seek.to, seek.valueAt(position)))
                 }
+                function updatePreview(pointerX) {
+                    previewValue = valueAtPointer(pointerX)
+                    seek.value = previewValue
+                }
                 function beginGesture(pointerX, contactId) {
                     if (gestureActive)
                         return
@@ -645,7 +655,7 @@ Item {
                     gestureGeneration = surface.sourceGeneration
                     touchId = contactId
                     gestureActive = true
-                    seek.value = valueAtPointer(pointerX)
+                    updatePreview(pointerX)
                 }
                 function cancelGesture() {
                     gestureActive = false
@@ -662,7 +672,7 @@ Item {
                 onPressed: mouse => beginGesture(mouse.x, -1)
                 onPositionChanged: mouse => {
                     if (pressed && gestureActive && touchId < 0)
-                        seek.value = valueAtPointer(mouse.x)
+                        updatePreview(mouse.x)
                 }
                 onReleased: mouse => { if (touchId < 0) releaseGesture(mouse.x) }
                 onCanceled: { if (touchId < 0) cancelGesture() }
@@ -694,7 +704,7 @@ Item {
                 onUpdated: points => {
                     const point = heldTouch(points)
                     if (point)
-                        seek.value = seekInput.valueAtPointer(point.x)
+                        seekInput.updatePreview(point.x)
                 }
                 onReleased: points => {
                     const point = heldTouch(points)

@@ -1176,12 +1176,16 @@ class WorkerTest(unittest.TestCase):
         from tools.stems.worker import _FINALIZED_HOPS
 
         target = 3
-        count = target + 1 + _FINALIZED_HOPS
         raw = self.root / "full-memory-rewind.f32"
-        np.resize(self.audio, (count * HOP, CHANNELS)).astype("<f4").tofile(raw)
-        for offset, needed, interrupt in ((OVERLAP // 2, 2, False), (OVERLAP, 1, False),
-                                          (OVERLAP // 2, 2, True), (OVERLAP, 1, True)):
-            with self.subTest(offset=offset, interrupt=interrupt):
+        # Exercise a missing successor as well. Saving the preroll must
+        # not evict completed audio just beyond that gap.
+        cases = ((1, OVERLAP // 2, False), (1, OVERLAP, False),
+                 (1, OVERLAP // 2, True), (1, OVERLAP, True), (2, OVERLAP // 2, False))
+        for gap, offset, interrupt in cases:
+            with self.subTest(gap=gap, offset=offset, interrupt=interrupt):
+                count = target + gap + _FINALIZED_HOPS
+                np.resize(self.audio, (count * HOP, CHANNELS)).astype("<f4").tofile(raw)
+                needed = gap + int(offset < OVERLAP)
                 worker, backend = self.worker(FakeRuntime(blocked=True), max_ready=1, _finalized_replay=True)
                 backend.release(count)
                 initial = worker.load_f32(raw)
@@ -1194,21 +1198,23 @@ class WorkerTest(unittest.TestCase):
                 self.event(worker, "complete", initial)
                 if interrupt:
                     # Finish an obsolete request behind both contributors after
-                    # the new rewind has been requested, with no free cache space.
+                    # the new rewind has been requested, with every hop slot full.
                     worker.seek(HOP + OVERLAP)
                     self.assertTrue(backend.wait_call(count + 1))
-                calls = backend.calls
                 frame = target * HOP + offset
-                replay = worker.seek(frame)
-                backend.release(count)
-                for index, digest in enumerate(expected, target):
-                    chunk = self.event(worker, "chunk", replay)
-                    self.assertEqual(chunk["frame_start"], max(frame, index * HOP))
-                    self.assertEqual(hashlib.sha256(chunk["samples"].tobytes()).digest(), digest)
-                self.event(worker, "complete", replay)
-                self.assertEqual(backend.calls - calls, needed)
-                with worker._condition:
-                    self.assertLessEqual(worker._replay_cache_bytes_locked(), _CACHE_PCM_BYTES)
+                # Repeat the two-hop rewind to prove its lead-in survived.
+                for requests in ((needed, gap) if gap == 2 else (needed,)):
+                    calls = backend.calls
+                    replay = worker.seek(frame)
+                    backend.release(count)
+                    for index, digest in enumerate(expected, target):
+                        chunk = self.event(worker, "chunk", replay)
+                        self.assertEqual(chunk["frame_start"], max(frame, index * HOP))
+                        self.assertEqual(hashlib.sha256(chunk["samples"].tobytes()).digest(), digest)
+                    self.event(worker, "complete", replay)
+                    self.assertEqual(backend.calls - calls, requests)
+                    with worker._condition:
+                        self.assertLessEqual(worker._replay_cache_bytes_locked(), _CACHE_PCM_BYTES)
                 worker.close()
 
     def test_return_seek_keeps_active_reply_and_full_replay_suffix(self):
@@ -2330,32 +2336,40 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(self.collect(worker, latest), [])
         worker.close()
 
-    def test_adjacent_seek_reuses_parked_window_as_overlap(self):
+    def test_adjacent_seek_reuses_parked_window_as_overlap_or_successor(self):
         raw = self.root / "adjacent-parked-overlap.f32"
-        self.audio.astype("<f4").tofile(raw)
+        frames = 3 * HOP + 137
+        fixture(self.root / "adjacent.wav", frames).astype("<f4").tofile(raw)
         reference, _ = self.worker()
         expected = np.concatenate([chunk["samples"] for chunk in
                                    self.collect(reference, reference.load_f32(raw))], axis=1)
 
-        for before_parking in (False, True):
-            with self.subTest(before_parking=before_parking):
+        # A forward seek needs the completed window as its overlap. A
+        # rewind to the preceding converter cell needs it as its next hop.
+        for frame, before_parking in ((3 * HOP + 37, False), (3 * HOP + 37, True),
+                                      (2 * HOP - 147, False), (2 * HOP - 147, True)):
+            with self.subTest(frame=frame, before_parking=before_parking):
                 worker, fake = self.worker(FakeRuntime(blocked=True), max_ready=1)
-                opened = worker.load_f32(raw, start_frame=len(self.audio))
+                opened = worker.load_f32(raw, start_frame=frames)
                 self.assertEqual(self.collect(worker, opened), [])
-                original = worker.seek(HOP + OVERLAP)
+                original = worker.seek(2 * HOP + OVERLAP)
                 parked = self.event(worker, "started", original)
-                self.assertEqual((parked["request_id"], parked["window_start_frame"]), (1, HOP))
+                self.assertEqual((parked["request_id"], parked["window_start_frame"]), (1, 2 * HOP))
                 self.assertTrue(fake.wait_call(1))
 
                 old_wait = worker._wait_inference
                 reply_received = threading.Event()
                 resume = threading.Event()
-                first_seek = worker.seek(HOP + 17)
+                adoptions = 0
 
                 def stop_between_reply_and_parking(command=None, **kwargs):
+                    nonlocal adoptions
                     result = old_wait(command, **kwargs)
-                    if (before_parking and command is not None and command.generation == first_seek
-                            and kwargs.get("adopt") and not kwargs.get("keep_pending")):
+                    if command is not None and command.generation == first_seek and kwargs.get("adopt"):
+                        # The producer first waits for the cold seek, then
+                        # takes the completed target to make room for preroll.
+                        adoptions += 1
+                    if before_parking and adoptions == 2 and not reply_received.is_set():
                         reply_received.set()
                         if not resume.wait(3):
                             raise TimeoutError("test did not release completed target")
@@ -2365,30 +2379,30 @@ class WorkerTest(unittest.TestCase):
                 # than hoping to hit a timing window with a short sleep.
                 try:
                     with patch.object(worker, "_wait_inference", stop_between_reply_and_parking):
+                        first_seek = worker.seek(2 * HOP + 147)
                         fake.release()
                         if before_parking:
                             self.assertTrue(reply_received.wait(3))
                         else:
                             pending = self.event(worker, "started", first_seek)
-                            self.assertEqual((pending["request_id"], pending["window_start_frame"]), (2, 0))
+                            self.assertEqual((pending["request_id"], pending["window_start_frame"]), (2, HOP))
                             self.assertTrue(pending["preroll"])
                             self.assertTrue(fake.wait_call(2))
-                        frame = 2 * HOP + 37
                         final = worker.seek(frame)
                         resume.set()
-                        if not before_parking:
-                            fake.release()  # Finish the obsolete opening request.
-
-                        target = self.event(worker, "started", final)
-                        self.assertEqual(target["window_start_frame"], 2 * HOP,
-                                         "The completed overlap was separated again")
-                        expected_calls = 2 if before_parking else 3
-                        self.assertEqual(target["request_id"], expected_calls)
-                        fake.release()
-                        chunk, = self.collect(worker, final)
-                        self.assertEqual((chunk["frame_start"], chunk["request_id"], fake.calls),
-                                         (frame, expected_calls, expected_calls))
-                        np.testing.assert_array_equal(chunk["samples"], expected[:, frame:])
+                        fake.release(3)
+                        chunks = self.collect(worker, final)
+                        if frame < 2 * HOP:
+                            self.assertEqual([c["frames"] for c in chunks], [147, HOP, 137])
+                            self.assertEqual([c["request_id"] for c in chunks], [2, 1, 3])
+                            self.assertEqual(fake.calls, 3)
+                        else:
+                            expected_calls = 2 if before_parking else 3
+                            self.assertEqual([c["request_id"] for c in chunks], [expected_calls])
+                            self.assertEqual(fake.calls, expected_calls)
+                        self.assertEqual(chunks[0]["frame_start"], frame)
+                        actual = np.concatenate([c["samples"] for c in chunks], axis=1)
+                        np.testing.assert_array_equal(actual, expected[:, frame:])
                 finally:
                     resume.set()
                     worker.close(timeout=.05)

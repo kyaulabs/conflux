@@ -570,6 +570,39 @@ class ServiceTest(unittest.TestCase):
         harness.event("accepted", identifier=harness.ack(chunk))
         harness.close_clean()
 
+    def test_queued_latest_seek_does_not_wait_between_obsolete_events(self):
+        class BurstWorker(FakeWorker):
+            def seek(self, frame):
+                generation = super().seek(frame)
+                # The real worker retains old telemetry across a seek.
+                self.events.extendleft(({"event": "discarded", "generation": generation - 1},
+                                        {"event": "control", "generation": generation}))
+                return generation
+
+        harness = Harness(self, 64, worker_factory=BurstWorker)
+        waits = []
+        step = service._Wire.step
+
+        def observe(wire, timeout):
+            if timeout and not wire.output and harness.workers[0].events:
+                waits.append(timeout)
+            step(wire, timeout)
+
+        with patch.object(service._Wire, "step", observe):
+            harness.start()
+            harness.event("ready")
+            harness.event("accepted", identifier=harness.send("load", frame=0))
+            original = harness.event("chunk")
+            harness.event("accepted", identifier=harness.send("seek", frame=17))
+            current = harness.event("chunk")
+            self.assertEqual(current["generation"], 2)
+            self.assert_chunk(harness, current, 17, 47, True)
+            self.assert_chunk(harness, original, 0, 64, True)
+            for chunk in (original, current):
+                harness.event("accepted", identifier=harness.ack(chunk))
+            harness.close_clean()
+        self.assertEqual(waits, [])
+
     def test_pinned_f32_source_is_not_read_again_before_first_window(self):
         class Backend:
             def start(self):

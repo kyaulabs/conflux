@@ -82,6 +82,34 @@ class AnalyzeBpmTest(unittest.TestCase):
             beats, [tick / bpm.FPS for tick in bar_ticks], beat_logits, bar_logits, span),
             ([tick / bpm.FPS for tick in primary], [tick / bpm.FPS for tick in old_bars]))
 
+    def test_excluded_downbeat_peak_cannot_confirm_a_new_bar_phase(self):
+        ticks = list(range(0, 169, 14)) + list(range(175, 302, 7))
+        bar_ticks = [0, 56, 112, 168, 224, 273, 301]
+        for start in (0, 17):
+            with self.subTest(start=start):
+                def times(values):
+                    return [(start + tick) / bpm.FPS for tick in values]
+
+                beats, bars = times(ticks), times(bar_ticks)
+                beat_logits = [-9.] * (start + 303)
+                bar_logits = beat_logits.copy()
+                for tick in ticks:
+                    beat_logits[start + tick] = 4.
+                # The final peak snaps to beat 301 but is two ticks away.
+                for tick in bar_ticks[:-1] + [299]:
+                    bar_logits[start + tick] = 4.
+                spans = [(start, start + 302)]
+                expected = (times([t for t in ticks if t not in range(175, 280, 14)]),
+                            times([t for t in bar_ticks if t != 273]))
+                for excluded in (-9., 4.):
+                    bar_logits[start + 302] = excluded
+                    self.assertEqual(bpm.remove_fast_subdivisions(beats, bars, beat_logits, bar_logits, spans),
+                                     expected)
+                # Support one tick before the final beat is inside the passage.
+                bar_logits[start + 300] = 4.
+                self.assertEqual(bpm.remove_fast_subdivisions(beats, bars, beat_logits, bar_logits, spans),
+                                 (beats, bars))
+
     def test_long_subdivision_passage_rechecks_each_window(self):
         period = .275
         anchor_beats = 13
@@ -184,6 +212,20 @@ class AnalyzeBpmTest(unittest.TestCase):
         excessive = clock(48, target=415, start_tick=350)
         self.assertEqual(bpm.summarize_beats(intro + excessive, 30 * bpm.RATE, (6 * bpm.RATE,)),
                          (120., len(intro) + len(excessive)))
+
+    def test_fast_limit_next_to_a_steady_375_bpm_passage(self):
+        # At 50 Hz both passages use eight-tick gaps. A failed shared
+        # fit must not discard the seven-tick half of the faster clock.
+        for target, expected in ((400, 400.), (395, 395.), (415, 375.)):
+            fast = [round(.31 + i * 60 * bpm.FPS / target) for i in range(97)]
+            ticks = fast + [fast[-1] + 8 * n for n in range(1, 25)]
+            for reverse in (False, True):
+                with self.subTest(target=target, reverse=reverse):
+                    sequence = [ticks[-1] - tick for tick in reversed(ticks)] if reverse else ticks
+                    beats = [tick / bpm.FPS for tick in sequence]
+                    summary, count = bpm.summarize_beats(beats, 30 * bpm.RATE)
+                    self.assertEqual(count, len(beats))
+                    self.assertAlmostEqual(summary, expected, delta=.5)
 
     def test_quantized_slow_clocks_respect_the_supported_range(self):
         def clock(count, target, phase):
@@ -814,6 +856,10 @@ class AnalyzeBpmTest(unittest.TestCase):
         beats = [.14, 2.8]
         for label, times, gaps, expected, withheld in (
             ("confirmed break", beats, cores, None, [False, True]),
+            ("one detection inside", [.14, 1.46, 2.8], cores, None, [False, True, True]),
+            ("several detections inside", [.14, .78, 1.46, 2.12, 2.8], cores,
+             None, [False, True, True, True, True]),
+            ("same three beats on audible samples", [.14, 1.46, 2.8], [], 45.1, [False] * 3),
             ("same timestamps without a confirmed break", beats, [], 22.6, [False, False]),
             ("break begins at the second beat", [0., .27], cores, 222.2, [False, False]),
             ("supported slow pulse train", [index * 2.5 for index in range(8)],
@@ -830,6 +876,33 @@ class AnalyzeBpmTest(unittest.TestCase):
                 self.assertEqual([row["frame"] for row in events], bpm.source_beat_frames(times, frames))
                 self.assertEqual([row["downbeat"] for row in events], [True] + [False] * (len(times) - 1))
                 self.assertEqual([row["unmeasured_before"] for row in events], withheld)
+
+    def test_isolated_pairs_do_not_gain_tempo_across_decoder_breaks(self):
+        import numpy as np
+
+        rate = bpm.RATE
+        for label, second, rest, expected, withheld in (
+            ("two unsupported pairs", [7.14, 9.8], True, None, [False, True, True, True]),
+            ("audible second pair", [7.14, 7.64], False, 120., [False, True, True, False]),
+        ):
+            with self.subTest(label=label):
+                stereo = np.full((11 * rate, 2), .1, dtype="<f4")
+                stereo[rate // 5:27 * rate // 10] = 0
+                stereo[33 * rate // 10:68 * rate // 10] = 0
+                if rest:
+                    stereo[72 * rate // 10:97 * rate // 10] = 0
+                gaps = bpm.interior_silence_cores(stereo, 0, len(stereo) - 1)
+                self.assertEqual(len(gaps), 1)
+                cores = bpm.interior_silence_cores(stereo, 0, len(stereo) - 1, bpm.MIN_LOCAL_SILENCE)
+                beats = [.14, 2.8] + second
+                tempo, count = bpm.summarize_beats(beats, len(stereo), (gaps[0][0],), silent_cores=cores)
+                self.assertEqual((tempo, count), (expected, 4))
+                raw = bpm.encode_result(len(stereo), "a" * 64, tempo, beats, beats[::2], cores)
+                header, *events = map(json.loads, raw.splitlines())
+                self.assertEqual(header["bpm"], expected)
+                self.assertEqual([event["frame"] for event in events], bpm.source_beat_frames(beats, len(stereo)))
+                self.assertEqual([event["downbeat"] for event in events], [True, False, True, False])
+                self.assertEqual([event["unmeasured_before"] for event in events], withheld)
 
     def test_wholly_silent_interval_ending_at_out_is_unmeasured(self):
         import numpy as np
@@ -1096,6 +1169,10 @@ class AnalyzeBpmTest(unittest.TestCase):
         self.assertEqual(header["bpm"], 180.0)
         frames = [event["frame"] for event in events]
         self.assertEqual([60 * bpm.RATE / (b - a) for a, b in zip(frames, frames[1:])], [120.0, 240.0])
+
+    def test_output_rejects_estimate_without_a_measured_interval(self):
+        with self.assertRaises(ValueError):
+            bpm.encode_result(3 * bpm.RATE, "a" * 64, 24., [0., 2.5], [0.], [(4800, 115200)])
 
     def test_output_rejects_invalid_summary_events_and_downbeat_membership(self):
         digest = hashlib.sha256(b"fixture").hexdigest()

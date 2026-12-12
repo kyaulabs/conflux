@@ -45,12 +45,15 @@ _SEEK_CACHE_OVERLAPS = 5
 _WEIGHT = np.concatenate((np.arange(1, WINDOW // 2 + 1, dtype=np.float32),
                           np.arange(WINDOW - WINDOW // 2, 0, -1, dtype=np.float32)))
 _WEIGHT /= _WEIGHT.max()
+# Match interleaved stereo so each stem uses contiguous multiply and divide
+# loops without broadcasting a single weight across each pair of samples.
+_WEIGHT = _WEIGHT.repeat(CHANNELS).reshape(WINDOW, CHANNELS)
 
 
 def _weight_window(output):
     # The tail can outlive the body in the seek cache without pinning its array.
-    return (output[:, :HOP] * _WEIGHT[None, :HOP, None],
-            output[:, HOP:] * _WEIGHT[None, HOP:, None])
+    return (output[:, :HOP] * _WEIGHT[:HOP],
+            output[:, HOP:] * _WEIGHT[HOP:])
 
 
 def _first_contributing_window(frame):
@@ -672,10 +675,12 @@ class _FinalizedHops:
             self.clear()
         if start in self.hops:
             return False
-        successor_retained = start + HOP in self.hops
+        # The overlap only feeds a following hop. At EOF no seek can use
+        # it, so leave those bytes available for a missing preroll instead.
+        keep_tail = start + HOP < source.frames and start + HOP not in self.hops
         if self.hops and start < max(self.hops):
             # Fill unused space on rewind without displacing the retained suffix.
-            extra = samples.nbytes + (0 if successor_retained else tail.nbytes)
+            extra = samples.nbytes + (tail.nbytes if keep_tail else 0)
             prior_tail = self.tails.get(start - HOP)
             if prior_tail is not None:
                 extra -= prior_tail.nbytes
@@ -685,7 +690,7 @@ class _FinalizedHops:
         self.source = source
         self.hops[start] = request_id, samples
         self.tails.pop(start - HOP, None)
-        if not successor_retained:
+        if keep_tail:
             self.tails[start] = tail
         if len(self.hops) > _FINALIZED_HOPS:
             self.evict_earliest()
@@ -1310,9 +1315,12 @@ class StemWorker:
         full = start != 0 and len(self._weighted_windows) >= _SEEK_CACHE_WINDOWS
         run = self._finalized_hops
         # Preroll, clipped targets and late replies share the PCM budget.
-        # Even the dedicated opening slot must leave room for the next hop.
-        if (playback_start is not None and run is not None and run.hops
-                and min(run.hops) == playback_start + HOP and self._weighted_window_locked(start) is None):
+        # Protect the immediate successor. A preroll only needs its tail,
+        # so avoid evicting a later completed suffix for its unused body too.
+        first = min(run.hops) if run is not None and run.hops else None
+        protect_next = playback_start is not None and first == playback_start + HOP
+        preroll = first is not None and start + HOP == playback_start and playback_start < first
+        if (protect_next or (preroll and not full)) and self._weighted_window_locked(start) is None:
             spare = _CACHE_PCM_BYTES - self._replay_cache_bytes_locked()
             if start in self._weighted_overlaps:
                 spare += self._weighted_overlaps[start][1].nbytes
@@ -1322,7 +1330,11 @@ class StemWorker:
             elif weighted[0].nbytes + weighted[1].nbytes > spare:
                 if weighted[1].nbytes <= spare:
                     self._remember_overlap_locked(start, source, weighted[1])
-                return
+                    return
+                # With no room for even a tail, prefer a repeatable seek
+                # unless it would displace the very next playback hop.
+                if protect_next:
+                    return
         self._weighted_overlaps.pop(start, None)
         if start == 0:
             # Cached playback resumes within this first model window. Keep
@@ -1411,15 +1423,14 @@ class StemWorker:
             return request_id, weighted, time.monotonic(), {"inference_reused": True}
         pending = self._pending_inference
         if (preroll and self._matches_window(pending, command, source, target_window * HOP)
-                and self._wait_inference(command, adopt=True) is not None):
-            # Release the native exchange for preroll. A newer seek
-            # can still use this reply as its target or overlap.
+                and self._wait_inference(command, adopt=True, keep_pending=True) is not None):
+            # Transfer the completed target under the control lock. If a
+            # newer seek won, leave it pending so that seek can still use
+            # the reply as its target, overlap or immediate successor.
             with self._condition:
-                latest = self._command
-                if (self._closed or latest is None or latest.source_generation != command.source_generation
-                        or latest.start >= source.frames
-                        or not _window_contributes_to_seek(target_window, latest.start)):
+                if self._closed or self._command != command:
                     raise _Superseded
+                self._retire_inference_locked(pending.event["request_id"])
                 previous_target = self._retained_target
                 self._retained_target = pending
             if previous_target is not None and previous_target is not pending:
@@ -1550,14 +1561,15 @@ class StemWorker:
                     continue
                 valid = min(HOP, source.frames - start)
                 hop = weighted_hop[:, :valid].copy()
-                denominator = _WEIGHT[:valid].copy()
+                denominator = _WEIGHT[:valid]
                 if previous is not None:
+                    denominator = denominator.copy()
                     overlap = min(valid, OVERLAP)
                     hop[:, :overlap] += previous[:, :overlap]
                     denominator[:overlap] += _WEIGHT[HOP:HOP + overlap]
                 complete_body = previous is not None
                 previous = overlap_tail
-                hop /= denominator[None, :, None]
+                hop /= denominator
                 # audio.cpp restores the track-wide mono mean to EACH source.
                 hop *= source.std
                 hop += source.mean

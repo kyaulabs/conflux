@@ -826,6 +826,102 @@ private slots:
         });
     }
 
+    void directSeekToEofDoesNotEnableOpeningReplay()
+    {
+        checked([&] {
+            QTemporaryDir directory; const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
+            constexpr auto frames = 2 * hop;
+            writeSource(source, frames);
+            const auto fixture = conflux::test::makeStemServiceFixture(directory.path(), "gate-after-first");
+            auto reference = references(directory.path(), frames);
+            auto track = PreparedTrackStore(root, limits(true)).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            const auto handle = track.observations;
+            require(handle && track.playback->configureStemRamps(0) && track.playback->prime(0, std::chrono::seconds(30)),
+                    "Cannot prime the first hop before an explicit EOF seek");
+            RenderCore core(track.playback->sourceRef(), peer()); selectRole(core, 0);
+            std::vector<Observation> rows;
+            // Wait for each acceptance so the rewind cannot coalesce with the EOF seek.
+            const auto seek = [&](std::uint64_t target, std::uint64_t generation, std::uint64_t anchor) {
+                require(core.seek(0, target) && await([&] {
+                    drainObservations(handle, rows);
+                    return std::ranges::any_of(rows, [&](const auto& row) {
+                        if (row.kind != ObservationKind::CommandAccepted || row.workerGeneration != generation) return false;
+                        require(row.outputFirst48000 == target && row.inputFirst44100 == anchor,
+                                "Direct EOF seek incorrectly qualified the opening for replay");
+                        return true;
+                    });
+                }), "Missing accepted seek generation");
+            };
+            seek(track.outputFrames, 2, frames);
+            seek(0, 3, 0);
+            require(compareBlock(core, reference[0], 17) == 0 && !track.playback->errorCode(),
+                    "Rewind skipped the new source lease after an explicit EOF seek");
+            touch(fixture.marker(".release"));
+            require(await([&] { return compareBlock(core, reference[0], 17) == 17; }), "Rewind failed to resume exact PCM");
+            stop(track); assertGone(fixture.marker(".started"));
+            require(!handle->counters().droppedRecords && rootNames(root).isEmpty(), "Explicit EOF seek leaked a job or lost observations");
+        });
+    }
+
+    void replayFromEofReusesOpeningAndContinuesAtReserve()
+    {
+        checked([&] {
+            using conflux::audio::StemRateConverter;
+            QTemporaryDir directory; const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
+            // One lease covers the full first pass. Hold every replay lease
+            // until the player has rendered the entire saved opening.
+            constexpr auto frames = hop;
+            writeSource(source, frames);
+            const auto fixture = conflux::test::makeStemServiceFixture(directory.path(), "gate-after-first");
+            auto reference = references(directory.path(), frames);
+            auto track = PreparedTrackStore(root, limits(true)).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            const auto handle = track.observations;
+            require(bool(handle), "Missing replay observations");
+            const auto plan = StemRateConverter::countFrames(frames, limits(true).maxPreparedBytes / 8);
+            require(track.outputFrames == reference[0].frames() && track.outputFrames > PreparedPlayback::liveReserveFrames,
+                    "Replay fixture needs a complete opening and a converted suffix");
+            require(track.playback->configureStemRamps(0) && track.playback->prime(0, std::chrono::seconds(30)),
+                    "Cannot prime replay opening");
+            RenderCore core(track.playback->sourceRef(), peer());
+            const auto playToEnd = [&](unsigned role) {
+                while (core.sourceFrame(0) < track.outputFrames)
+                    require(await([&] { return compareBlock(core, reference[role], 1024) != 0; }), "Replay fixture stalled");
+                require(core.sourceFrame(0) == track.outputFrames && compareBlock(core, reference[role], 17) == 0 &&
+                        !track.playback->errorCode(), "Replay lost the exact EOF boundary");
+            };
+            selectRole(core, 0);
+            playToEnd(0);
+            require(core.seek(0, 0) && core.sourceFrame(0) == 0, "Cannot replay from EOF");
+            selectRole(core, 3); // A different solo must use the original unmixed stems.
+            require(await([&] { return compareBlock(core, reference[3], 1024) == 1024; }),
+                    "Replay waited for a new lease despite the saved opening");
+            while (core.sourceFrame(0) < PreparedPlayback::liveReserveFrames)
+                require(compareBlock(core, reference[3], 1024) == 1024, "Replay stalled within its opening");
+            require(compareBlock(core, reference[3], 17) == 0 && core.sourceFrame(0) == PreparedPlayback::liveReserveFrames,
+                    "Replay substituted audio beyond the saved opening");
+            touch(fixture.marker(".release"));
+            playToEnd(3);
+            stop(track); assertGone(fixture.marker(".started"));
+            std::vector<Observation> rows; drainObservations(handle, rows);
+            require(!handle->counters().droppedRecords && rootNames(root).isEmpty(), "Replay lost observations or leaked a job");
+            const auto anchor = StemRateConverter(plan, PreparedPlayback::liveReserveFrames).inputStartFrame();
+            std::uint64_t epoch = 0, next = 0;
+            for (const auto& row : rows) {
+                if (row.kind == ObservationKind::CommandAccepted && row.workerGeneration == 2) {
+                    require(!epoch && row.outputFirst48000 == 0 && row.inputFirst44100 == anchor,
+                            "Replay must start output at zero and resume conversion at the opening boundary");
+                    epoch = row.providerEpoch;
+                }
+                if (!epoch || row.kind != ObservationKind::PacketAccepted) continue;
+                require(row.workerGeneration == 2 && row.providerEpoch == epoch && row.outputFirst48000 == next &&
+                        row.outputFrames48000, "Replay packets crossed generations or skipped output");
+                next += row.outputFrames48000;
+                require(row.final == (next == track.outputFrames), "Replay final packet differs from true EOF");
+            }
+            require(epoch && next == track.outputFrames, "Replay did not cover the whole source");
+        });
+    }
+
     void observationOverflowDoesNotStopPcmAndFinalOrdinalsExposeLoss()
     {
         checked([&] {

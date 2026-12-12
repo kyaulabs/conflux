@@ -147,11 +147,12 @@ class AudioTransform:
         freq = freq.reshape(4, 2, 2, BINS, LANES)
         time = time.reshape(4, 2, FRAMES)
         output = np.empty((4, FRAMES, 2), dtype=np.float32)
-        bins = np.empty((2, LANES, BINS + 1), dtype=np.complex64)
+        # The FFT scratch is retired once graph_inputs has copied both inputs.
+        bins = self.spectrum
         bins[..., -1] = 0
-        inverse = np.empty((2, LANES, FFT), dtype=np.float32)
+        inverse = self.windowed
         accumulation = np.empty((2, TOTAL), dtype=np.float32)
-        time_pair = np.empty((2, FRAMES), dtype=np.float32)
+        time_pair = self.reflected[:, :FRAMES]
         for index, real_imag in enumerate(freq):
             for part, destination in enumerate((bins[..., :BINS].real, bins[..., :BINS].imag)):
                 np.multiply(real_imag[:, part].transpose(0, 2, 1), freq_std, out=destination)

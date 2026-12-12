@@ -1157,13 +1157,42 @@ ApplicationWindow {
                                                 focus: importedCues.keyboardDeck === index
                                                 Layout.minimumWidth: 88
                                                 Layout.minimumHeight: 44
+                                                property int heldJumpKey: 0
+                                                property bool discardClick: false
+                                                // Native Space and pointer clicks arrive on release, even
+                                                // if the Return/Enter press that owned the jump has ended.
+                                                onPressed: discardClick = heldJumpKey !== 0
+                                                onCanceled: discardClick = false
                                                 onClicked: {
+                                                    if (discardClick) {
+                                                        discardClick = false
+                                                        return
+                                                    }
                                                     importedCues.preferredDeck = index
                                                     importedCues.currentIndex = cueRow.index
                                                     deckController.jumpToImportedCue(index, library.selectedId, cueRow.index)
                                                 }
-                                                Keys.onReturnPressed: event => { if (!event.isAutoRepeat) clicked() }
-                                                Keys.onEnterPressed: event => { if (!event.isAutoRepeat) clicked() }
+                                                function acceptsJump() {
+                                                    return enabled && !pressed && !discardClick && heldJumpKey === 0
+                                                }
+                                                function accessiblePressAction() {
+                                                    if (acceptsJump()) clicked()
+                                                }
+                                                function pressJump(event) {
+                                                    if (!event.isAutoRepeat && acceptsJump()) {
+                                                        heldJumpKey = event.key
+                                                        clicked()
+                                                    }
+                                                }
+                                                Keys.onReturnPressed: event => pressJump(event)
+                                                Keys.onEnterPressed: event => pressJump(event)
+                                                Keys.onReleased: event => {
+                                                    if (!event.isAutoRepeat && heldJumpKey === event.key) {
+                                                        heldJumpKey = 0
+                                                        event.accepted = true
+                                                    }
+                                                }
+                                                onActiveFocusChanged: if (!activeFocus) heldJumpKey = 0
                                                 Accessible.focusable: enabled
                                                 Accessible.name: "Jump Deck " + modelData + " to cue " + cueRow.modelData.trackNumber + ": " + cueRow.modelData.label
                                                 Rectangle {

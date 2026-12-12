@@ -3557,6 +3557,51 @@ private slots:
         QTest::keyClick(ui_->window, Qt::Key(key));
         QTRY_COMPARE(ui_->endpoint.calls.size(), 2);
         QCOMPARE(ui_->endpoint.calls.back().toMap(), expected);
+
+        auto* accessible = QAccessible::queryAccessibleInterface(jump);
+        QVERIFY(accessible && accessible->actionInterface());
+        auto* actions = accessible->actionInterface();
+        const auto press = QAccessibleActionInterface::pressAction();
+        QVERIFY(actions->actionNames().contains(press));
+
+        // Space owns the native press through release.
+        const auto before = ui_->endpoint.calls.size();
+        QTest::keyPress(ui_->window, Qt::Key_Space);
+        QTest::keyClick(ui_->window, Qt::Key(key));
+        actions->doAction(press);
+        const auto duringSpace = ui_->endpoint.calls.size();
+        QTest::keyRelease(ui_->window, Qt::Key_Space);
+        const auto afterSpace = ui_->endpoint.calls.size();
+
+        // A pointer pressed while Return/Enter owns the jump must not
+        // seek again, even if the owner releases first.
+        const auto point = ui_->center(jump);
+        QTest::keyPress(ui_->window, Qt::Key(key));
+        actions->doAction(press);
+        const auto duringKey = ui_->endpoint.calls.size();
+        QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        QTest::keyRelease(ui_->window, Qt::Key(key));
+        QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        const auto afterPointer = ui_->endpoint.calls.size();
+
+        QCOMPARE(afterPointer - afterSpace, 1);
+        QCOMPARE(afterSpace - before, 1);
+        QCOMPARE(duringSpace, before);
+        QCOMPARE(duringKey, afterSpace + 1);
+
+        // Cancel the competing pointer outside the button. A fresh
+        // accessible press must still work on the selected deck.
+        QTest::keyPress(ui_->window, Qt::Key(key));
+        QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        QTest::keyRelease(ui_->window, Qt::Key(key));
+        const auto outside = point + QPoint(0, int(jump->height()));
+        QTest::mouseMove(ui_->window, outside);
+        QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, outside);
+        QCOMPARE(ui_->endpoint.calls.size(), before + 3);
+        actions->doAction(press);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), before + 4);
+        for (auto i = before; i < ui_->endpoint.calls.size(); ++i)
+            QCOMPARE(ui_->endpoint.calls[i].toMap(), expected);
         QVERIFY(ui_->warnings.isEmpty());
     }
 
@@ -6540,19 +6585,33 @@ private slots:
         ui_->endpoint.loadState(0, 1.0);
         ui_->endpoint.setReady(true);
         auto* seek = ui_->item("deck0Seek");
+        auto* elapsed = ui_->item("deck0Elapsed");
+        QVERIFY(seek && elapsed);
         QTRY_VERIFY(seek->isEnabled());
+        auto* accessible = QAccessible::queryAccessibleInterface(seek);
+        QVERIFY(accessible && accessible->valueInterface());
+        auto* numeric = accessible->valueInterface();
         const auto start = seek->mapToScene(QPointF(seek->width() * .25, seek->height() / 2)).toPoint();
         const auto end = seek->mapToScene(QPointF(seek->width() * .75, seek->height() / 2)).toPoint();
         QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, start);
         QTRY_VERIFY(seek->property("pressed").toBool());
         QTest::mouseMove(ui_->window, end);
+        QTRY_VERIFY(seek->property("value").toDouble() > 5.0);
+        const auto preview = seek->property("value").toDouble();
+        const auto previewTime = elapsed->property("text").toString();
+        // Qt writes the slider value directly even while the pointer owns it.
+        numeric->setCurrentValue(2.0);
+        const auto heldValue = numeric->currentValue().toDouble();
+        const auto heldTime = elapsed->property("text").toString();
         QCOMPARE(ui_->endpoint.calls.size(), 0);
         QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, end);
+        QCOMPARE(heldValue, preview);
+        QCOMPARE(heldTime, previewTime);
         QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
         const auto call = ui_->endpoint.calls.last().toMap();
         QCOMPARE(call.value("action").toString(), QString("seek"));
         QCOMPARE(call.value("deck").toInt(), 0);
-        QVERIFY(call.value("value").toDouble() > 5.0);
+        QCOMPARE(call.value("value").toDouble(), preview);
         QCOMPARE(call.value("value").toDouble(), seek->property("value").toDouble());
     }
 

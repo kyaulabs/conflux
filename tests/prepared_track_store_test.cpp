@@ -991,13 +991,20 @@ private slots:
             QVERIFY(directory.isValid());
             const auto root = directory.filePath("cache");
             const auto engine = stemEngine(directory.path(), "vocal-activity");
-            constexpr std::array levels{.0005F, .0005F, .23F, .0005F, .0135F, .0135F,
-                .0135F, .2F, .2F, .2F, .0001F, .0001F};
-            constexpr std::array expected{VocalActivity::Inactive, VocalActivity::Inactive,
-                VocalActivity::Inactive, VocalActivity::Unknown, VocalActivity::Unknown,
-                VocalActivity::Unknown, VocalActivity::Unknown, VocalActivity::Active,
-                VocalActivity::Active, VocalActivity::Active, VocalActivity::Inactive,
-                VocalActivity::Inactive};
+            using enum VocalActivity;
+            struct Interval { float vocals, backing; VocalActivity expected; };
+            constexpr std::array<Interval, 23> intervals{{
+                {.0005F, .125F, Inactive}, {.0005F, .125F, Inactive}, {.23F, .125F, Inactive},
+                {.0005F, .125F, Unknown}, {.0135F, .125F, Unknown}, {.0135F, .125F, Unknown},
+                {.0135F, .125F, Unknown}, {.2F, .125F, Active}, {.2F, .125F, Active},
+                {.2F, .125F, Active}, {.0001F, 0.F, Inactive}, {.0001F, 0.F, Inactive},
+                // Bleed clears only the absolute floor, near silence only the ratio.
+                // Neither should stretch one vocal burst into a three-window entry.
+                {.01F, .125F, Inactive}, {.0001F, 0.F, Inactive}, {.1F, .1F, Inactive},
+                {.01F, .125F, Inactive}, {.0001F, 0.F, Inactive},
+                {.01F, .125F, Inactive}, {.01F, .125F, Inactive}, {.01F, .125F, Inactive},
+                {.1F, .1F, Active}, {.1F, .1F, Active}, {.1F, .1F, Active}
+            }};
             constexpr int inputWindowFrames = 8820; // A fifth of a second at 44.1 kHz.
             for (const auto gainDb : {-12, 0, 12}) {
                 const auto gain = float(std::pow(10., gainDb / 20.));
@@ -1014,8 +1021,8 @@ private slots:
                 };
                 // The exporter fixture assigns left to vocals and divides right's
                 // power among all three instrumental stems.
-                for (std::size_t i = 0; i < levels.size(); ++i)
-                    appendInterval(levels[i], i < 10 ? .125F : 0.F, inputWindowFrames);
+                for (const auto& interval : intervals)
+                    appendInterval(interval.vocals, interval.backing, inputWindowFrames);
                 appendInterval(.25F, .25F, 1000); // Incomplete final interval.
                 wave(source, stereo, 44100);
                 const auto bank = PreparedTrackStore(root).prepareStemBank(source, engine);
@@ -1023,15 +1030,16 @@ private slots:
                 const auto cached = PreparedTrackStore(root).findPreparedStemBank(source, engine, {}, bank.artifactKey);
                 QVERIFY(cached.has_value() && cached->cacheHit);
                 for (const auto* candidate : {&bank, &*cached}) {
-                    QVERIFY(candidate->stems[3].frames() > 9600 * expected.size());
-                    for (std::size_t i = 0; i < expected.size(); ++i) {
+                    QVERIFY(candidate->stems[3].frames() > 9600 * intervals.size());
+                    QCOMPARE(candidate->vocalActivity.entryFrames(), (std::vector<std::uint64_t>{20 * 9600}));
+                    for (std::size_t i = 0; i < intervals.size(); ++i) {
                         const auto atStart = candidate->vocalActivity.at(i * 9600);
-                        if (atStart != expected[i])
+                        if (atStart != intervals[i].expected)
                             qWarning("Vocal activity fixture gain=%d dB window=%zu cached=%d", gainDb, i, candidate->cacheHit);
-                        QCOMPARE(atStart, expected[i]);
-                        QCOMPARE(candidate->vocalActivity.at((i + 1) * 9600 - 1), expected[i]);
+                        QCOMPARE(atStart, intervals[i].expected);
+                        QCOMPARE(candidate->vocalActivity.at((i + 1) * 9600 - 1), intervals[i].expected);
                     }
-                    QCOMPARE(candidate->vocalActivity.at(9600 * expected.size()), VocalActivity::Unknown);
+                    QCOMPARE(candidate->vocalActivity.at(9600 * intervals.size()), VocalActivity::Unknown);
                     QCOMPARE(candidate->vocalActivity.at(candidate->stems[3].frames()), VocalActivity::Unknown);
                 }
                 const auto leaf = bankPath(root, bank, "bass.f32");
