@@ -1179,9 +1179,11 @@ class WorkerTest(unittest.TestCase):
         count = target + 1 + _FINALIZED_HOPS
         raw = self.root / "full-memory-rewind.f32"
         np.resize(self.audio, (count * HOP, CHANNELS)).astype("<f4").tofile(raw)
-        for offset, needed in ((OVERLAP // 2, 2), (OVERLAP, 1)):
-            with self.subTest(offset=offset):
-                worker, backend = self.worker(max_ready=1, _finalized_replay=True)
+        for offset, needed, interrupt in ((OVERLAP // 2, 2, False), (OVERLAP, 1, False),
+                                          (OVERLAP // 2, 2, True), (OVERLAP, 1, True)):
+            with self.subTest(offset=offset, interrupt=interrupt):
+                worker, backend = self.worker(FakeRuntime(blocked=True), max_ready=1, _finalized_replay=True)
+                backend.release(count)
                 initial = worker.load_f32(raw)
                 expected = []
                 for index in range(count):
@@ -1190,9 +1192,15 @@ class WorkerTest(unittest.TestCase):
                         trim = offset if index == target else 0
                         expected.append(hashlib.sha256(chunk["samples"][:, trim:].tobytes()).digest())
                 self.event(worker, "complete", initial)
+                if interrupt:
+                    # Finish an obsolete request behind both contributors after
+                    # the new rewind has been requested, with no free cache space.
+                    worker.seek(HOP + OVERLAP)
+                    self.assertTrue(backend.wait_call(count + 1))
                 calls = backend.calls
                 frame = target * HOP + offset
                 replay = worker.seek(frame)
+                backend.release(count)
                 for index, digest in enumerate(expected, target):
                     chunk = self.event(worker, "chunk", replay)
                     self.assertEqual(chunk["frame_start"], max(frame, index * HOP))
@@ -1202,6 +1210,73 @@ class WorkerTest(unittest.TestCase):
                 with worker._condition:
                     self.assertLessEqual(worker._replay_cache_bytes_locked(), _CACHE_PCM_BYTES)
                 worker.close()
+
+    def test_return_seek_keeps_active_reply_and_full_replay_suffix(self):
+        from tools.stems.worker import _FINALIZED_HOPS
+
+        target = 3
+        count = target + 1 + _FINALIZED_HOPS
+        raw = self.root / "return-full-rewind.f32"
+        np.resize(self.audio, (count * HOP, CHANNELS)).astype("<f4").tofile(raw)
+        for offset, remaining in ((OVERLAP // 2, 1), (OVERLAP, 0)):
+            with self.subTest(offset=offset):
+                worker, backend = self.worker(FakeRuntime(blocked=True), max_ready=1, _finalized_replay=True)
+                backend.release(count)
+                initial = worker.load_f32(raw)
+                for index in range(count):
+                    chunk = self.event(worker, "chunk", initial)
+                    if index == target:
+                        expected = chunk["samples"][:, offset:]
+                    elif index == target + 1:
+                        successor = chunk
+                self.event(worker, "complete", initial)
+
+                frame = target * HOP + offset
+                worker.seek(frame)
+                self.assertTrue(backend.wait_call(count + 1))
+                remember = worker._remember_superseded_seek_window
+                returned = []
+
+                def return_during_handoff(*args):
+                    returned.append(worker.seek(frame))
+                    return remember(*args)
+
+                with patch.object(worker, "_remember_superseded_seek_window", side_effect=return_during_handoff):
+                    worker.seek(HOP + OVERLAP)
+                    backend.release(count)
+                    first = self.event(worker, "chunk")
+                self.assertEqual(returned, [first["generation"]])
+                np.testing.assert_array_equal(first["samples"], expected)
+                following = self.event(worker, "chunk", first["generation"])
+                self.assertEqual(following["request_id"], successor["request_id"])
+                np.testing.assert_array_equal(following["samples"], successor["samples"])
+                self.assertEqual(backend.calls, count + 1 + remaining)
+                worker.close()
+
+    def test_opening_preroll_keeps_cached_rewind_successor(self):
+        from tools.stems.worker import _FINALIZED_HOPS
+
+        raw = self.root / "opening-rewind.f32"
+        count = 2 + _FINALIZED_HOPS
+        np.resize(self.audio, (count * HOP, CHANNELS)).astype("<f4").tofile(raw)
+        worker, backend = self.worker(max_ready=1, _finalized_replay=True)
+        offset = OVERLAP // 2
+        initial = worker.load_f32(raw, start_frame=2 * HOP + offset)
+        first = self.event(worker, "chunk", initial)
+        for _ in range(3, count):
+            self.event(worker, "chunk", initial)
+        self.event(worker, "complete", initial)
+        calls = backend.calls
+
+        # Window one was the initial preroll. Only the opening is missing.
+        rewind = worker.seek(HOP + offset)
+        self.event(worker, "chunk", rewind)
+        following = self.event(worker, "chunk", rewind)
+        self.assertEqual(following["request_id"], first["request_id"])
+        np.testing.assert_array_equal(following["samples"][:, offset:], first["samples"])
+        self.assertEqual(backend.calls - calls, 1)
+        with worker._condition:
+            self.assertLessEqual(worker._replay_cache_bytes_locked(), _CACHE_PCM_BYTES)
 
     def test_full_window_cache_preserves_target_and_completed_successor(self):
         target = _SEEK_CACHE_WINDOWS + 4

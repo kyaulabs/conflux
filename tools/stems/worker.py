@@ -1303,18 +1303,12 @@ class StemWorker:
 
     def _remember_window_locked(self, start, source, request_id, weighted, *, playback_start=None):
         entry = (source, request_id, weighted)
-        if start == 0:
-            # Cached playback resumes within this first model window. Keep
-            # one opening window outside the recent non-opening slots.
-            self._opening_weighted_window = entry
-            self._trim_replay_cache_locked()
-            return
-        full = len(self._weighted_windows) >= _SEEK_CACHE_WINDOWS
+        full = start != 0 and len(self._weighted_windows) >= _SEEK_CACHE_WINDOWS
         run = self._finalized_hops
-        # An optional preroll or clipped target must not displace the next
-        # complete hop. A full window cache replaces a body and keeps a tail.
+        # Preroll, clipped targets and late replies share the PCM budget.
+        # Even the dedicated opening slot must leave room for the next hop.
         if (playback_start is not None and run is not None and run.hops
-                and min(run.hops) == playback_start + HOP and start not in self._weighted_windows):
+                and min(run.hops) == playback_start + HOP and self._weighted_window_locked(start) is None):
             spare = _CACHE_PCM_BYTES - self._replay_cache_bytes_locked()
             if start in self._weighted_overlaps:
                 spare += self._weighted_overlaps[start][1].nbytes
@@ -1325,6 +1319,13 @@ class StemWorker:
                 if weighted[1].nbytes <= spare:
                     self._remember_overlap_locked(start, source, weighted[1])
                 return
+        self._weighted_overlaps.pop(start, None)
+        if start == 0:
+            # Cached playback resumes within this first model window. Keep
+            # one opening window outside the recent non-opening slots.
+            self._opening_weighted_window = entry
+            self._trim_replay_cache_locked()
+            return
         if full and start not in self._weighted_windows:
             # A nearby rewind can need a few recomputed windows before the
             # retained suffix. Retain that suffix while filling the gap;
@@ -1338,7 +1339,6 @@ class StemWorker:
                 self._remember_overlap_locked(start, source, weighted[1])
                 return
 
-        self._weighted_overlaps.pop(start, None)
         self._weighted_windows[start] = entry
         self._weighted_windows.move_to_end(start)
         if len(self._weighted_windows) > _SEEK_CACHE_WINDOWS:
@@ -1368,28 +1368,37 @@ class StemWorker:
         with self._condition:
             if self._closed or self._source_generation != pending.command.source_generation:
                 return
+            latest = self._command
+            if latest is None:
+                return
+            target = latest.start // HOP * HOP if latest.start < source.frames else None
             if start and len(self._weighted_windows) >= _SEEK_CACHE_WINDOWS:
-                latest = self._command
-                if latest is None:
-                    return
-                if latest.start >= source.frames:
+                if target is None:
                     # Keep the most recent source windows for a rewind from EOF.
                     evict = min(self._weighted_windows)
                     if start <= evict or source.frames - start > _SEEK_CACHE_WINDOWS * HOP:
                         return
                 else:
                     first = _first_contributing_window(latest.start) * HOP
-                    target = latest.start // HOP * HOP
                     # A clipped cold hop may still need its completed successor
                     # to fill the playback reserve. Pin the first-hop contributors.
                     if not first <= start <= target + HOP:
                         return
                     evict = next(window for window in self._weighted_windows if not first <= window <= target)
                 self._evict_window_locked(evict)
-            self._remember_window_locked(start, source, pending.event["request_id"], weighted)
-            # Give unconsumed work lower priority than normally published windows.
-            if start:
+            # A newer seek can arrive during validation. Protect its reserve
+            # even when a weighted slot is free but the byte budget is full.
+            self._remember_window_locked(start, source, pending.event["request_id"], weighted,
+                                         playback_start=target)
+            # Admission can keep only the overlap or decline this reply.
+            if start in self._weighted_windows:
                 self._weighted_windows.move_to_end(start, last=False)
+            elif (self._retained_target is None and target is not None
+                  and _window_contributes_to_seek(start // HOP, latest.start)
+                  and not self._has_cached_contributor_locked(start, source, start < target)):
+                # A return seek can need the reply we just declined. Keep it
+                # in the existing handoff slot without displacing a successor.
+                self._retained_target = pending
 
     def _weighted_for_window(self, command, source, start, target_window, preroll, cached):
         if (cached is not None and cached[0] is source
