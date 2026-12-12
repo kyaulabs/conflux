@@ -1172,6 +1172,110 @@ class WorkerTest(unittest.TestCase):
         for i, chunk in enumerate(repeat):
             np.testing.assert_array_equal(chunk["samples"], first[i]["samples"][:, 1 if i == 0 else 0:])
 
+    def test_rewind_keeps_completed_reserve_in_full_memory(self):
+        from tools.stems.worker import _FINALIZED_HOPS
+
+        target = 3
+        count = target + 1 + _FINALIZED_HOPS
+        raw = self.root / "full-memory-rewind.f32"
+        np.resize(self.audio, (count * HOP, CHANNELS)).astype("<f4").tofile(raw)
+        for offset, needed in ((OVERLAP // 2, 2), (OVERLAP, 1)):
+            with self.subTest(offset=offset):
+                worker, backend = self.worker(max_ready=1, _finalized_replay=True)
+                initial = worker.load_f32(raw)
+                expected = []
+                for index in range(count):
+                    chunk = self.event(worker, "chunk", initial)
+                    if index >= target:
+                        trim = offset if index == target else 0
+                        expected.append(hashlib.sha256(chunk["samples"][:, trim:].tobytes()).digest())
+                self.event(worker, "complete", initial)
+                calls = backend.calls
+                frame = target * HOP + offset
+                replay = worker.seek(frame)
+                for index, digest in enumerate(expected, target):
+                    chunk = self.event(worker, "chunk", replay)
+                    self.assertEqual(chunk["frame_start"], max(frame, index * HOP))
+                    self.assertEqual(hashlib.sha256(chunk["samples"].tobytes()).digest(), digest)
+                self.event(worker, "complete", replay)
+                self.assertEqual(backend.calls - calls, needed)
+                with worker._condition:
+                    self.assertLessEqual(worker._replay_cache_bytes_locked(), _CACHE_PCM_BYTES)
+                worker.close()
+
+    def test_full_window_cache_preserves_target_and_completed_successor(self):
+        target = _SEEK_CACHE_WINDOWS + 4
+        raw = self.root / "replace-overlap.f32"
+        np.resize(self.audio, ((target + 3) * HOP, CHANNELS)).astype("<f4").tofile(raw)
+        for replace_target in (False, True):
+            with self.subTest(replace_target=replace_target):
+                worker, backend = self.worker(max_ready=1, _finalized_replay=True)
+
+                def hold(generation):
+                    with worker._condition:
+                        self.assertTrue(worker._condition.wait_for(
+                            lambda: worker._chunks and worker._chunks[0]["generation"] == generation, timeout=4))
+                        return worker._chunks[0]
+
+                hold(worker.load_f32(raw))
+                frame = target * HOP + OVERLAP
+                late = worker.seek(frame)
+                first = self.event(worker, "chunk", late)
+                following = hold(late)
+                # Fill the weighted slots. The last seek either demotes the target
+                # to an overlap or keeps it and displaces a window behind the cursor.
+                for index in range(1, _SEEK_CACHE_WINDOWS):
+                    hold(worker.seek(index * HOP + OVERLAP))
+                last = target + 2 if replace_target else _SEEK_CACHE_WINDOWS
+                hold(worker.seek(last * HOP + OVERLAP))
+                if replace_target:
+                    restored = hold(worker.seek(frame))
+                    self.assertNotEqual(restored["request_id"], first["request_id"])
+                calls = backend.calls
+                repeat = worker.seek(frame if replace_target else frame - 1)
+                repeated = self.event(worker, "chunk", repeat)
+                next_hop = hold(repeat)
+                self.assertEqual(backend.calls - calls, 0 if replace_target else 1)
+                self.assertEqual(next_hop["request_id"], following["request_id"])
+                np.testing.assert_array_equal(repeated["samples"][:, -first["frames"]:], first["samples"])
+                np.testing.assert_array_equal(next_hop["samples"], following["samples"])
+                worker.close()
+
+    def test_rewind_keeps_immediate_disk_only_successor(self):
+        from tools.stems.worker import _REPLAY_SLOTS
+
+        raw = self.root / "disk-reserve-rewind.f32"
+        target = _REPLAY_SLOTS * HOP
+        np.resize(self.audio, (2 * target, CHANNELS)).astype("<f4").tofile(raw)
+        worker, backend = self.worker(max_ready=1, _finalized_replay=True, _replay_directory=self.root)
+        # Occupy slot 1 without fetching hop 2. The next range starts with
+        # hop 25 in slot 0, the preferred write slot for a rewind to hop 24.
+        worker.load_f32(raw, start_frame=HOP + 17)
+        with worker._condition:
+            self.assertTrue(worker._condition.wait_for(lambda: len(worker._chunks) == 1, timeout=4))
+        late = worker.seek(target + HOP)
+        expected = self.event(worker, "chunk", late)
+        for _ in range(_REPLAY_SLOTS - 2):
+            self.event(worker, "chunk", late)
+        self.event(worker, "complete", late)
+        finalized = worker._finalized_hops
+        disk = finalized.disk
+        if disk.fd is None:
+            self.skipTest("Test filesystem lacks anonymous direct I/O")
+        self.assertIsNone(finalized.get(target + HOP, finalized.source))
+        self.assertEqual(disk.find(target + HOP).slot, 0)
+        calls = backend.calls
+        replay = worker.seek(target + OVERLAP // 2)
+        self.event(worker, "chunk", replay)
+        following = self.event(worker, "chunk", replay)
+        self.assertEqual(following["frame_start"], target + HOP)
+        np.testing.assert_array_equal(following["samples"], expected["samples"])
+        self.assertEqual(backend.calls - calls, 1)
+        self.assertEqual(following["request_id"], expected["request_id"])
+        self.assertTrue(following["inference_reused"])
+        worker.close()
+        self.assertIsNone(disk.fd)
+
     def test_rewind_reuses_completed_hop_when_replacing_its_weighted_audio(self):
         raw = self.root / "rewind-replace-weighted.f32"
         np.resize(self.audio, (36 * HOP - 7, CHANNELS)).astype("<f4").tofile(raw)

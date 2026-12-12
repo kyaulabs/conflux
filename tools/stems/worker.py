@@ -532,8 +532,12 @@ class _ReplayFile:
             if preferred not in occupied:
                 return preferred
             return next(slot for slot in range(_REPLAY_SLOTS) if slot not in occupied)
-        # The usual rolling slot follows an arbitrary seek. A restart from
-        # the opening can instead protect future hops that exist only on disk.
+        # Reserving a slot removes its old entry before the deferred write.
+        # Keep the rolling policy unless it would discard the only copy of
+        # the very next hop, or a restart already protects the forward range.
+        following = self.entries.get(start + HOP)
+        if following is not None and following.slot == preferred and following.start not in resident:
+            preserve_forward = True
         for frame, entry in self.entries.items():
             can_replace = (frame < start or frame in resident) if preserve_forward else entry.slot == preferred
             if can_replace:
@@ -1297,7 +1301,7 @@ class StemWorker:
         source, _, (_, overlap) = self._weighted_windows.pop(start)
         self._remember_overlap_locked(start, source, overlap)
 
-    def _remember_window_locked(self, start, source, request_id, weighted, *, preroll=False):
+    def _remember_window_locked(self, start, source, request_id, weighted, *, playback_start=None):
         entry = (source, request_id, weighted)
         if start == 0:
             # Cached playback resumes within this first model window. Keep
@@ -1305,14 +1309,32 @@ class StemWorker:
             self._opening_weighted_window = entry
             self._trim_replay_cache_locked()
             return
-        if start not in self._weighted_windows and len(self._weighted_windows) >= _SEEK_CACHE_WINDOWS:
+        full = len(self._weighted_windows) >= _SEEK_CACHE_WINDOWS
+        run = self._finalized_hops
+        # An optional preroll or clipped target must not displace the next
+        # complete hop. A full window cache replaces a body and keeps a tail.
+        if (playback_start is not None and run is not None and run.hops
+                and min(run.hops) == playback_start + HOP and start not in self._weighted_windows):
+            spare = _CACHE_PCM_BYTES - self._replay_cache_bytes_locked()
+            if start in self._weighted_overlaps:
+                spare += self._weighted_overlaps[start][1].nbytes
+            if full:
+                if spare < weighted[1].nbytes and len(self._weighted_overlaps) < _SEEK_CACHE_OVERLAPS:
+                    return
+            elif weighted[0].nbytes + weighted[1].nbytes > spare:
+                if weighted[1].nbytes <= spare:
+                    self._remember_overlap_locked(start, source, weighted[1])
+                return
+        if full and start not in self._weighted_windows:
             # A nearby rewind can need a few recomputed windows before the
             # retained suffix. Retain that suffix while filling the gap;
             # otherwise every insertion evicts the next reusable window.
             # Preroll supplies only an overlap, so count distance from the seek target.
             first_cached = min(self._weighted_windows)
-            replay_start = start + HOP if preroll else start
-            if 0 < first_cached - replay_start <= _SEEK_CACHE_WINDOWS * HOP:
+            if playback_start is None:
+                playback_start = start
+            if ((start < playback_start and playback_start in self._weighted_windows)
+                    or 0 < first_cached - playback_start <= _SEEK_CACHE_WINDOWS * HOP):
                 self._remember_overlap_locked(start, source, weighted[1])
                 return
 
@@ -1510,14 +1532,7 @@ class StemWorker:
                         with self._condition:
                             if self._closed or self._command != command:
                                 raise _Superseded
-                            target = self._weighted_window_locked(start + HOP)
-                            # An already-ready target and its forward suffix keep
-                            # the full slots. A repeat seek only needs this tail.
-                            has_room = len(self._weighted_windows) < _SEEK_CACHE_WINDOWS
-                            if start == 0 or has_room or target is None or target[0] is not source:
-                                self._remember_window_locked(start, source, request_id, weighted, preroll=True)
-                            else:
-                                self._remember_overlap_locked(start, source, overlap_tail)
+                            self._remember_window_locked(start, source, request_id, weighted, playback_start=start + HOP)
                             self._retire_inference_locked(request_id)
                     continue
                 valid = min(HOP, source.frames - start)
@@ -1578,7 +1593,7 @@ class StemWorker:
                             self._weighted_overlaps.pop(start, None)
                             self._trim_replay_cache_locked()
                     else:
-                        self._remember_window_locked(start, source, request_id, weighted)
+                        self._remember_window_locked(start, source, request_id, weighted, playback_start=start)
                     self._retire_inference_locked(request_id)
                 self._chunks.append(event)
                 next_hop_eligible_at = time.monotonic()
