@@ -92,18 +92,17 @@ VocalActivityMap classifyVocalActivity(const std::array<std::vector<double>, 4>&
     map.windows.reserve(vocals.size());
     for (std::size_t i = 0; i < vocals.size(); ++i) {
         const std::array neighbors{i == 0 ? i : i - 1, i, std::min(i + 1, vocals.size() - 1)};
-        std::array<double, 3> vocalDb, ratioDb;
+        std::array<double, 3> margins;
         for (std::size_t j = 0; j < neighbors.size(); ++j) {
             const auto window = neighbors[j];
-            vocalDb[j] = db(vocals[window]);
+            const auto vocalDb = db(vocals[window]);
             const auto instrumental = drums[window] + bass[window] + other[window];
-            ratioDb[j] = vocalDb[j] - db(instrumental);
+            // Require both thresholds in the same interval. Otherwise quiet
+            // gaps and instrumental bleed can jointly promote a brief burst.
+            margins[j] = std::min(vocalDb - db(instrumental) + 18., vocalDb + 55.);
         }
-        // Separate three-window medians suppress brief bleed and keep near-silence
-        // from appearing vocal when all four prepared stems have little energy.
-        std::ranges::sort(vocalDb);
-        std::ranges::sort(ratioDb);
-        const auto margin = std::min(ratioDb[1] + 18., vocalDb[1] + 55.);
+        std::ranges::sort(margins);
+        const auto margin = margins[1];
         auto state = VocalActivity::Unknown;
         if (margin < -2.) state = VocalActivity::Inactive;
         if (margin > 2.) state = VocalActivity::Active;
