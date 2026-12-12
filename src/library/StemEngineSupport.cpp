@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -81,16 +82,50 @@ void writeAll(int descriptor, const char* data, std::size_t count, std::stop_tok
     }
 }
 
+VocalActivityMap classifyVocalActivity(const std::array<std::vector<double>, 4>& stemPower)
+{
+    const auto& [drums, bass, other, vocals] = stemPower;
+    if (!std::ranges::all_of(stemPower, [&](const auto& stem) { return stem.size() == vocals.size(); }))
+        throw std::invalid_argument("Prepared stem power geometry differs");
+    const auto db = [](double power) { return 10. * std::log10(std::max(power, 1e-12)); };
+    VocalActivityMap map;
+    map.windows.reserve(vocals.size());
+    for (std::size_t i = 0; i < vocals.size(); ++i) {
+        const std::array neighbors{i == 0 ? i : i - 1, i, std::min(i + 1, vocals.size() - 1)};
+        std::array<double, 3> margins;
+        for (std::size_t j = 0; j < neighbors.size(); ++j) {
+            const auto window = neighbors[j];
+            const auto vocalDb = db(vocals[window]);
+            const auto instrumental = drums[window] + bass[window] + other[window];
+            // Require both thresholds in the same interval. Otherwise quiet
+            // gaps and instrumental bleed can jointly promote a brief burst.
+            margins[j] = std::min(vocalDb - db(instrumental) + 18., vocalDb + 55.);
+        }
+        std::ranges::sort(margins);
+        const auto margin = margins[1];
+        auto state = VocalActivity::Unknown;
+        if (margin < -2.) state = VocalActivity::Inactive;
+        if (margin > 2.) state = VocalActivity::Active;
+        map.windows.push_back(state);
+    }
+    return map;
+}
+
 // Read exactly the captured size, never chase a growing source to EOF. All
 // callers own the descriptor throughout; pread does not consume decoder offset.
 static Scan scanFile(int descriptor, std::uint64_t bytes, std::stop_token stop,
-                     std::uint64_t frames, int copyTo, bool littleEndian, bool collectPeaks)
+                     std::uint64_t frames, int copyTo, bool littleEndian, bool collectPeaks,
+                     bool collectPower = false)
 {
     QCryptographicHash hash(QCryptographicHash::Sha256);
     Scan result;
     if (frames && collectPeaks) result.peaks.assign(std::min<std::uint64_t>(512, frames), 0.F);
     std::array<float, 8192> buffer{};
     float maximum = 0;
+    constexpr std::size_t activityWindowSamples = 2 * VocalActivityMap::windowFrames;
+    std::size_t windowSamples = 0;
+    double windowPower = 0;
+    if (collectPower) result.windowPower.reserve(frames / VocalActivityMap::windowFrames);
     for (std::uint64_t position = 0; position < bytes;) {
         const auto wanted = std::size_t(std::min<std::uint64_t>(sizeof(buffer), bytes - position));
         auto* data = reinterpret_cast<char*>(buffer.data());
@@ -116,6 +151,16 @@ static Scan scanFile(int descriptor, std::uint64_t bytes, std::stop_token stop,
                 const auto left = sample(index * 2), right = sample(index * 2 + 1);
                 if (!std::isfinite(left) || !std::isfinite(right))
                     throw std::invalid_argument("Prepared cache contains non-finite PCM");
+                if (collectPower) {
+                    windowPower += double(left) * left;
+                    windowPower += double(right) * right;
+                    windowSamples += 2;
+                    if (windowSamples == activityWindowSamples) {
+                        result.windowPower.push_back(windowPower / activityWindowSamples);
+                        windowSamples = 0;
+                        windowPower = 0;
+                    }
+                }
                 if (collectPeaks) {
                     const auto peak = std::max(std::abs(left), std::abs(right));
                     const auto frame = position / frameBytes + index;
@@ -142,9 +187,20 @@ Scan scan(int descriptor, std::uint64_t bytes, std::stop_token stop,
     return scanFile(descriptor, bytes, stop, frames, copyTo, littleEndian, true);
 }
 
+Scan scanPreparedStem(int descriptor, std::uint64_t frames, std::stop_token stop)
+{
+    return scanFile(descriptor, frames * frameBytes, stop, frames, -1, false, true, true);
+}
+
 QByteArray finitePcmDigest(int descriptor, std::uint64_t frames, std::stop_token stop)
 {
     return scanFile(descriptor, frames * frameBytes, stop, frames, -1, false, false).sha256;
+}
+
+void requireExpectedSource(const QByteArray& digest, const QString& expected)
+{
+    if (!expected.isEmpty() && QString::fromLatin1(digest) != expected)
+        throw PreparedSourceMismatch("Source changed; import this file again before loading its library entry.");
 }
 
 void verifySource(int descriptor, const struct stat& before, const QByteArray& digest, std::stop_token stop)
@@ -153,6 +209,15 @@ void verifySource(int descriptor, const struct stat& before, const QByteArray& d
     const auto observed = scan(descriptor, std::uint64_t(before.st_size), stop).sha256;
     if (observed != digest || !unchanged(before, statusOf(descriptor)))
         throw std::runtime_error("Audio source changed during preparation");
+}
+
+void verifySource(const QString& path, int descriptor, const struct stat& before,
+                  const QByteArray& digest, std::stop_token stop)
+{
+    verifySource(descriptor, before, digest, stop);
+    struct stat current{};
+    if (stat(QFile::encodeName(path).constData(), &current) != 0 || !unchanged(before, current))
+        throw PreparedSourceMismatch("Audio source path changed during preparation");
 }
 
 EngineFile pinStemFile(const QString& path, bool small, std::stop_token stop)
@@ -258,11 +323,28 @@ bool OwnedStemProcess::finish() noexcept
         return groupsGone_;
     }
 
-void validateDescription(const QJsonObject& object, const EngineFiles& files)
+bool bundledOpenVino(const StemEngine& engine, const EngineFiles& files)
 {
+    const QFileInfo runtime(files[3].path);
+    return engine.backend == "cpu" && runtime.absolutePath() == QFileInfo(files[2].path).absolutePath() &&
+        (runtime.fileName() == "openvino_runtime.py" || runtime.fileName() == "conflux-stem-runtime-openvino");
+}
+
+static bool validRuntimeRevision(const QJsonValue& value)
+{
+    const auto revision = value.toString().toLatin1();
+    return revision.size() == 40 && std::ranges::all_of(revision, [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+void validateDescription(const QJsonObject& object, const StemEngine& engine, const EngineFiles& files)
+{
+    const auto bundled = bundledOpenVino(engine, files);
     const auto version = object.value("numpy_version").toString();
     const QJsonObject input{{"format", "f32le"}, {"sample_rate", 44100}, {"channels", 2}};
-    if (object.size() != 10 || object.value("schema") != QJsonValue(1) ||
+    if (object.size() != (bundled ? 11 : 10) || object.value("schema") != QJsonValue(1) ||
+        (bundled && !validRuntimeRevision(object.value("runtime_revision"))) ||
         object.value("helper_sha256") != files[1].identity.value("sha256") ||
         object.value("worker_sha256") != files[2].identity.value("sha256") || version.isEmpty() || version.size() > 128 ||
         object.value("input").toObject() != input || object.value("window_frames") != QJsonValue(343980) ||
@@ -272,18 +354,17 @@ void validateDescription(const QJsonObject& object, const EngineFiles& files)
         throw std::invalid_argument("Stem exporter description differs from its fixed contract or source identities");
 }
 
-void validateRuntimeReady(const QJsonObject& ready, const StemEngine& engine)
+void validateRuntimeReady(const QJsonObject& ready, const StemEngine& engine, const QJsonObject& description)
 {
     QJsonArray roles;
     for (const auto* role : stemRoles) roles.append(QString::fromLatin1(role));
-    const auto revision = ready.value("revision").toString().toLatin1();
-    const bool revisionValid = revision.size() == 40 && std::ranges::all_of(revision, [](char c) {
-        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-    });
+    const auto revision = ready.value("revision");
     if (ready.size() != 9 || ready.value("sample_rate") != QJsonValue(44100) || ready.value("channels") != QJsonValue(2) ||
         ready.value("segment_frames") != QJsonValue(343980) || ready.value("stems").toArray() != roles ||
         ready.value("backend") != QJsonValue(engine.backend) || ready.value("threads") != QJsonValue(engine.threads) ||
-        !revisionValid || (ready.value("weight_storage") != QJsonValue("native") && ready.value("weight_storage") != QJsonValue("f32")) ||
+        !validRuntimeRevision(revision) ||
+        (description.contains("runtime_revision") && description.value("runtime_revision") != revision) ||
+        (ready.value("weight_storage") != QJsonValue("native") && ready.value("weight_storage") != QJsonValue("f32")) ||
         (ready.value("fence_wait_mode") != QJsonValue("blocking") && ready.value("fence_wait_mode") != QJsonValue("upstream-hybrid")))
         throw std::invalid_argument("Stem export runtime ready contract differs");
 }

@@ -32,12 +32,21 @@ struct stat statusOf(int);
 bool unchanged(const struct stat&, const struct stat&);
 bool hexDigest(const QByteArray&);
 void writeAll(int, const char*, std::size_t, std::stop_token);
-struct Scan { QByteArray sha256; std::vector<float> peaks; };
+struct Scan {
+    QByteArray sha256;
+    std::vector<float> peaks;
+    std::vector<double> windowPower;
+};
 // Existing native PCM scan/copy. Wire input explicitly selects F32LE decoding.
 Scan scan(int, std::uint64_t, std::stop_token, std::uint64_t frames = 0, int copyTo = -1,
           bool littleEndian = false);
+// Native prepared stem leaf. Measures power from the same bytes as the digest.
+Scan scanPreparedStem(int, std::uint64_t frames, std::stop_token);
+VocalActivityMap classifyVocalActivity(const std::array<std::vector<double>, 4>& stemPower);
 QByteArray finitePcmDigest(int, std::uint64_t frames, std::stop_token);
+void requireExpectedSource(const QByteArray& digest, const QString& expected);
 void verifySource(int, const struct stat&, const QByteArray&, std::stop_token);
+void verifySource(const QString& path, int, const struct stat&, const QByteArray&, std::stop_token);
 struct EngineFile {
     QString path, invocation;
     std::unique_ptr<Descriptor> descriptor;
@@ -49,13 +58,14 @@ EngineFile pinStemFile(const QString&, bool small, std::stop_token);
 void verifyStemFile(const EngineFile&, std::stop_token);
 EngineFiles pinEngine(const StemEngine&, std::stop_token);
 void verifyEngine(const EngineFiles&, std::stop_token);
-void validateDescription(const QJsonObject&, const EngineFiles&);
+bool bundledOpenVino(const StemEngine&, const EngineFiles&);
+void validateDescription(const QJsonObject&, const StemEngine&, const EngineFiles&);
 // Existing cache identity, from already pinned operands and a validated
 // exporter description. No file/process work or alternate identity recipe.
 QJsonObject pipelineIdentity();
 QJsonObject stemPipeline(const StemEngine&, const EngineFiles&, const QJsonObject& describe);
 QByteArray preparedArtifactKey(const QByteArray& sourceSha256, const QJsonObject& pipeline);
-void validateRuntimeReady(const QJsonObject&, const StemEngine&);
+void validateRuntimeReady(const QJsonObject&, const StemEngine&, const QJsonObject& description);
 // Private shared lifecycle only. Each caller retains its own bounded protocol
 // or one-shot output loop. The service/native inherit this one owned session.
 class OwnedStemProcess {

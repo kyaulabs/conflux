@@ -14,7 +14,7 @@ PRIVATE_MODES = ('--private-live-stems-controls', '--private-live-stems-controls
 
 class NativeModeAdmissionTests(unittest.TestCase):
     def invoke(self, mode, seconds='120', *, private=False, host=False,
-               runtime_kind='missing_socket'):
+               runtime_kind='missing_socket', backend='vulkan'):
         with tempfile.TemporaryDirectory(prefix='conflux-native-admission-') as temporary:
             root = Path(temporary)
             root.chmod(0o700)
@@ -29,7 +29,8 @@ class NativeModeAdmissionTests(unittest.TestCase):
                 runtime = link
             env = dict(os.environ, QT_QPA_PLATFORM='offscreen', QT_QUICK_BACKEND='software',
                 XDG_RUNTIME_DIR=str(runtime), PIPEWIRE_RUNTIME_DIR=str(runtime),
-                PIPEWIRE_REMOTE='conflux-private-routing-missing', XDG_CACHE_HOME=str(output / 'cache'))
+                PIPEWIRE_REMOTE='conflux-private-routing-missing', XDG_CACHE_HOME=str(output / 'cache'),
+                CONFLUX_TEST_STEM_BACKEND=backend)
             for key in ('CONFLUX_PRIVATE_ROUTING_CHECK', 'CONFLUX_ALLOW_HOST_SOAK'):
                 env.pop(key, None)
             if private:
@@ -70,6 +71,45 @@ class NativeModeAdmissionTests(unittest.TestCase):
         for mode in ('--live-stems-controls', '--live-stems-controls-normal-redraw'):
             with self.subTest(mode=mode):
                 self.invoke(mode, host=True)
+
+    def test_hour_screen_modes_reject_offscreen_and_private_requests(self):
+        for mode in ('--live-stems-hour-screen', '--live-stems-hour-screen-background'):
+            with self.subTest(mode=mode):
+                self.invoke(mode, '540', host=True)
+                self.invoke(mode, '540', private=True)
+
+    def test_cpu_hour_modes_reach_the_native_platform_guard(self):
+        for mode, seconds in (('--live-stems-hour', '3600'), ('--live-stems-hour-background', '3600'),
+                              ('--live-stems-hour-screen', '540'), ('--live-stems-hour-screen-background', '540')):
+            with self.subTest(mode=mode):
+                host = self.invoke(mode, seconds, host=True, backend='cpu')
+                self.assertIn('Qt platform disagrees with the playback mode', host.stderr)
+                private = self.invoke(mode, seconds, private=True, backend='cpu')
+                self.assertIn('Stem backend is unavailable for this playback mode', private.stderr)
+        blocked = self.invoke('--live-stems', host=True, backend='cpu')
+        self.assertIn('Stem backend is unavailable for this playback mode', blocked.stderr)
+
+    def test_cpu_controls_keep_host_and_private_mode_boundaries(self):
+        host = self.invoke('--live-stems-controls', host=True, backend='cpu')
+        self.assertIn('Qt platform disagrees with the playback mode', host.stderr)
+        private = self.invoke('--private-live-stems-controls', private=True, backend='cpu')
+        self.assertIn('Explicit owned private PipeWire runtime/socket required', private.stderr)
+        for mode, options in (
+            ('--live-stems-controls', {'private': True, 'seconds': '1'}),
+            ('--live-stems-controls-normal-redraw', {'host': True}),
+            ('--private-live-stems-controls', {'host': True}),
+            ('--private-live-stems-controls-normal-redraw', {'private': True}),
+        ):
+            with self.subTest(mode=mode, options=options):
+                blocked = self.invoke(mode, backend='cpu', **options)
+                self.assertIn('Stem backend is unavailable for this playback mode', blocked.stderr)
+        for mode, options in (('--live-stems-controls', {'host': True}),
+                              ('--private-live-stems-controls', {'private': True})):
+            for seconds in ('119', '121'):
+                with self.subTest(mode=mode, seconds=seconds):
+                    blocked = self.invoke(mode, seconds, backend='cpu', **options)
+                    self.assertNotIn('Qt platform disagrees', blocked.stderr)
+                    self.assertNotIn('Explicit owned private PipeWire', blocked.stderr)
 
     def test_generated_public_modes_keep_the_ten_second_bound(self):
         for mode in ('--live-stems-controls', '--live-stems-controls-normal-redraw'):

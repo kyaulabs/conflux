@@ -10,6 +10,7 @@
 #include <QCryptographicHash>
 #include <QDataStream>
 #include <QDir>
+#include <QEvent>
 #include <QEventLoop>
 #include <QFile>
 #include <QJsonArray>
@@ -26,6 +27,7 @@
 #include <QtConcurrent/QtConcurrentRun>
 #include <QtEndian>
 
+#include "PipeWireInputSamples.hpp"
 #include <pipewire/filter.h>
 #include <pipewire/pipewire.h>
 #include <algorithm>
@@ -44,6 +46,7 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <poll.h>
 #include <stdexcept>
 #include <string>
@@ -81,6 +84,29 @@ bool save(const QString& path, const QJsonObject& value)
     return file.write(bytes) == bytes.size() && file.commit();
 }
 
+void addStoppedTiming(QJsonObject& detail, const conflux::DeckController& controller)
+{
+    QJsonArray rows;
+    for (const auto& timing : controller.completedTiming()) {
+        const auto& counters = timing.counters;
+        rows.append(QJsonObject{
+            {"callbacks", qint64(counters.callbacks)}, {"max_execution_ns", qint64(counters.maxExecutionNs)},
+            {"deadline_misses", qint64(counters.deadlineMisses)},
+            {"driver_discontinuities", qint64(counters.graphDiscontinuities)},
+            {"driver_xrun_recovery_flags", qint64(counters.xrunRecoveryFlags)},
+            {"graph_quantum_min", qint64(counters.graphQuantumMin)},
+            {"graph_quantum_max", qint64(counters.graphQuantumMax)},
+            {"driver_position_observed", counters.graphPositionObserved},
+            {"capabilities", QJsonObject{{"cycle", timing.capabilities.cycle},
+                {"discontinuity_flag", qint64(timing.capabilities.discontinuityFlag)},
+                {"xrun_recovery_flag", qint64(timing.capabilities.xrunRecoveryFlag)}}}});
+    }
+    detail["completed_sessions_after_diagnostic_shutdown"] = qint64(controller.completedSessions());
+    detail["stopped_timing"] = rows;
+    detail["stopped_timing_scope"] = "Stopped-session totals include callbacks after the assertion. "
+        "Execution timing does not measure scheduler lateness. Unavailable driver flag masks do not establish zero events.";
+}
+
 void writeFixture(const QString& path, qint16 left, qint16 right, std::uint32_t totalFrames = fixtureFrames,
                   std::uint32_t sampleRate = 48000)
 {
@@ -111,9 +137,13 @@ void writeFixture(const QString& path, qint16 left, qint16 right, std::uint32_t 
         throw std::runtime_error("Cannot finish private PCM fixture");
 }
 
+constexpr std::uint64_t cueProbeFrames = 1024;
+
 class Sink {
 public:
-    explicit Sink(std::string name, float tolerance = 0.F) : name_(std::move(name)), tolerance_(tolerance)
+    explicit Sink(std::string name, float tolerance = 0.F,
+                  std::uint64_t validationFrames = std::numeric_limits<std::uint64_t>::max())
+        : name_(std::move(name)), tolerance_(tolerance), validationFrames_(validationFrames)
     {
         loop_ = pw_thread_loop_new(name_.c_str(), nullptr);
         if (!loop_) throw std::runtime_error("Cannot create private sink loop");
@@ -141,21 +171,64 @@ public:
     Sink(const Sink&) = delete;
     Sink& operator=(const Sink&) = delete;
     const std::string& name() const { return name_; }
-    void validate(bool value) { armed_.store(value, std::memory_order_release); }
+    void disconnect() noexcept { stop(); }
+    void setActive(bool active)
+    {
+        pw_thread_loop_lock(loop_);
+        const int result = pw_filter_set_active(filter_, active);
+        pw_thread_loop_unlock(loop_);
+        if (result < 0) throw std::runtime_error("Cannot change private sink activation");
+    }
+    void validate(bool value, bool channelsReversed = false)
+    {
+        if (value) channelsReversed_.store(channelsReversed, std::memory_order_relaxed);
+        armed_.store(value, std::memory_order_release);
+    }
     bool observingValidation() const { return observedArmed_.load(std::memory_order_acquire); }
     std::uint64_t received(std::size_t channel) const { return received_[channel].load(); }
     std::uint64_t processed(std::size_t channel) const { return processed_[channel].load(std::memory_order_acquire); }
+    std::uint64_t receiverClockChanges() const { return receiverClockChanges_.load(); }
+    QJsonObject firstReceiverClockChange() const
+    {
+        if (!clockChangeReady_.load(std::memory_order_acquire)) return {};
+        return {{"start", clockJson(firstClockChange_[0])}, {"end", clockJson(firstClockChange_[1])}};
+    }
+    // Read only after both channels have completed and acknowledged disarm.
+    QJsonObject cueSampleTrace() const
+    {
+        const auto channel = [&](std::size_t index) {
+            return QString::fromLatin1(trace_[index].data(), traceSize_[index]);
+        };
+        return {{"left", channel(0)}, {"right", channel(1)},
+                {"legend", "| callback start, . expected, 0 silence, ! other mismatch, ? unreadable"}};
+    }
     QJsonObject firstMismatch() const
     {
         if (!mismatchReady_.load(std::memory_order_acquire)) return {};
-        return {{"graph_position", qint64(mismatch_.position)}, {"graph_nsec", qint64(mismatch_.nsec)},
+        QJsonObject detail{{"graph_position", qint64(mismatch_.start.position)}, {"graph_nsec", qint64(mismatch_.start.nsec)},
+            {"receiver_clock_at_entry", clockJson(mismatch_.start)}, {"receiver_clock_at_mismatch", clockJson(mismatch_.observed)},
+            {"receiver_clock_at_return", clockJson(mismatch_.end)}, {"receiver_clock_changed", mismatch_.start != mismatch_.end ||
+                mismatch_.start != mismatch_.observed},
             {"checked_before_callback", qint64(mismatch_.checked)}, {"channel", int(mismatch_.channel)},
             {"first_bad_frame", int(mismatch_.frame)}, {"callback_frames", int(mismatch_.frames)},
-            {"first_value", QString::number(mismatch_.first, 'g', 9)},
-            {"last_value", QString::number(mismatch_.last, 'g', 9)}};
+            {"checked_frames", int(mismatch_.checkedFrames)},
+            {"buffer_present", mismatch_.bufferPresent}, {"readable_input", mismatch_.readable},
+            {"mapped_bytes", qint64(mismatch_.maxsize)},
+            {"chunk_bytes", qint64(mismatch_.size)}, {"chunk_offset", qint64(mismatch_.offset)},
+            {"chunk_stride", mismatch_.stride}, {"chunk_flags", mismatch_.flags}};
+        if (mismatch_.readable) {
+            detail["first_value"] = QString::number(mismatch_.first, 'g', 9);
+            detail["last_value"] = QString::number(mismatch_.last, 'g', 9);
+            detail["last_checked_value"] = QString::number(mismatch_.lastChecked, 'g', 9);
+            detail["tail_changed"] = std::bit_cast<std::uint32_t>(mismatch_.last) !=
+                                     std::bit_cast<std::uint32_t>(mismatch_.lastChecked);
+        }
+        return detail;
     }
     std::uint64_t wrong() const { return wrong_.load(); }
     std::uint64_t zeros() const { return zeros_.load(); }
+    std::uint64_t clockBreaks(std::size_t channel) const { return clockBreaks_[channel].load(); }
+    std::uint64_t missingGraphFrames(std::size_t channel) const { return missingGraphFrames_[channel].load(); }
 private:
     void stop() noexcept
     {
@@ -165,33 +238,130 @@ private:
         if (started_) { pw_thread_loop_unlock(loop_); pw_thread_loop_stop(loop_); }
         pw_thread_loop_destroy(loop_); loop_ = nullptr; started_ = false;
     }
+    struct ReceiverClock {
+        std::uint32_t id = 0;
+        std::uint64_t position = 0, nsec = 0;
+        bool operator==(const ReceiverClock&) const noexcept = default;
+    };
+    static ReceiverClock readClock(const spa_io_clock& clock) noexcept
+    {
+        return {std::atomic_ref<const std::uint32_t>(clock.id).load(std::memory_order_relaxed),
+                std::atomic_ref<const std::uint64_t>(clock.position).load(std::memory_order_relaxed),
+                std::atomic_ref<const std::uint64_t>(clock.nsec).load(std::memory_order_relaxed)};
+    }
+    static QJsonObject clockJson(const ReceiverClock& clock)
+    {
+        return {{"driver_id", qint64(clock.id)}, {"graph_position", qint64(clock.position)}, {"graph_nsec", qint64(clock.nsec)}};
+    }
+    void stageMismatch(bool& pending, ReceiverClock start, const spa_io_clock& clock,
+                       std::size_t channel, std::uint32_t frame, std::uint32_t frames,
+                       std::uint32_t checked, bool bufferPresent, const spa_data* plane,
+                       const float* samples, float sample) noexcept
+    {
+        if (pending || mismatchReady_.load(std::memory_order_relaxed)) return;
+        const auto* chunk = plane ? plane->chunk : nullptr;
+        // Compare an early look at the checked tail with the detector's
+        // eventual read of that same frame, even in a clipped callback.
+        const auto tail = samples && frame + 1 < checked ?
+            std::atomic_ref<const float>(samples[checked - 1]).load(std::memory_order_relaxed) : sample;
+        mismatch_ = {start, readClock(clock), {},
+            received_[channel].load(std::memory_order_relaxed), std::uint32_t(channel), frame, frames, checked,
+            plane ? plane->maxsize : 0, chunk ? chunk->size : 0, chunk ? chunk->offset : 0,
+            chunk ? chunk->stride : 0, chunk ? chunk->flags : 0, bufferPresent, samples != nullptr,
+            sample, tail, 0.F};
+        pending = true;
+    }
     static void process(void* data, spa_io_position* position) noexcept
     {
         auto& self = *static_cast<Sink*>(data);
-        if (!position || position->clock.duration > 65536) return;
+        if (!position || !position->clock.duration || position->clock.duration > 65536) return;
         const auto frames = std::uint32_t(position->clock.duration);
+        const auto entryClock = readClock(position->clock);
+        const auto graphFrame = entryClock.position;
+        bool mismatchPending = false;
         const bool armed = self.armed_.load(std::memory_order_acquire);
+        const bool channelsReversed = self.channelsReversed_.load(std::memory_order_relaxed);
+        const bool bounded = self.validationFrames_ != std::numeric_limits<std::uint64_t>::max();
+        if (armed && !self.wasArmed_) {
+            self.remaining_.fill(self.validationFrames_);
+            self.traceSize_.fill(0);
+            self.nextValidatedFrame_.fill(std::nullopt);
+        }
+        self.wasArmed_ = armed;
         std::array<std::uint64_t, 2> received{}, processed{};
         for (std::size_t channel = 0; channel < self.ports_.size(); ++channel) {
-            const auto* samples = static_cast<const float*>(pw_filter_get_dsp_buffer(self.ports_[channel], frames));
-            if (!samples) continue;
-            processed[channel] = frames;
-            if (!armed) continue;
+            auto* port = self.ports_[channel];
+            auto* buffer = pw_filter_dequeue_buffer(port);
+            // A bounded stereo probe checks one graph interval for both
+            // channels, including callbacks with a missing input buffer.
+            if (!buffer && !bounded) continue;
+            const auto* view = buffer ? buffer->buffer : nullptr;
+            const auto* plane = view && view->n_datas == 1 ? view->datas : nullptr;
+            const auto* samples = conflux::experiments::pipeWireInputSamples(plane, frames);
+            if (samples) processed[channel] = frames;
+            const auto checked = armed ? std::uint32_t(std::min<std::uint64_t>(frames, self.remaining_[channel])) : 0U;
+            char* trace = nullptr;
+            if (checked && self.validationFrames_ == cueProbeFrames) {
+                trace = self.trace_[channel].data() + self.traceSize_[channel];
+                *trace++ = '|';
+                self.traceSize_[channel] += checked + 1;
+            }
+            if (checked && bounded) {
+                auto& next = self.nextValidatedFrame_[channel];
+                if (next && graphFrame != *next) {
+                    self.clockBreaks_[channel].fetch_add(1, std::memory_order_relaxed);
+                    if (graphFrame > *next)
+                        self.missingGraphFrames_[channel].fetch_add(graphFrame - *next, std::memory_order_relaxed);
+                }
+                next = graphFrame + checked;
+            }
             std::uint64_t wrong = 0, zeros = 0;
-            for (std::size_t frame = 0; frame < frames; ++frame) {
-                zeros += samples[frame] == 0.F;
-                const bool bad = !std::isfinite(samples[frame]) || std::abs(samples[frame] - expected[channel]) > self.tolerance_;
-                wrong += bad;
-                if (bad && !self.mismatchReady_.load(std::memory_order_relaxed)) {
-                    self.mismatch_ = {position->clock.position, position->clock.nsec,
-                        self.received_[channel].load(std::memory_order_relaxed), std::uint32_t(channel),
-                        frame, frames, samples[frame], samples[frames - 1]};
-                    self.mismatchReady_.store(true, std::memory_order_release);
+            if (checked && !samples) {
+                // Missing or invalid input fails the PCM check without reading
+                // stale bytes or counting unread samples as silence.
+                wrong = checked;
+                if (trace) std::fill_n(trace, checked, '?');
+                self.stageMismatch(mismatchPending, entryClock, position->clock,
+                                   channel, 0, frames, checked, buffer != nullptr, plane, nullptr, 0.F);
+            } else {
+                for (std::uint32_t frame = 0; frame < checked; ++frame) {
+                    // Count and report the same value read from the shared PipeWire buffer.
+                    const auto sample = std::atomic_ref<const float>(samples[frame]).load(std::memory_order_relaxed);
+                    zeros += sample == 0.F;
+                    const auto wanted = expected[channelsReversed ? 1 - channel : channel];
+                    const bool bad = !std::isfinite(sample) || std::abs(sample - wanted) > self.tolerance_;
+                    wrong += bad;
+                    if (trace) trace[frame] = sample == 0.F ? '0' : bad ? '!' : '.';
+                    if (bad) self.stageMismatch(mismatchPending, entryClock, position->clock,
+                                                channel, frame, frames, checked, true, plane, samples, sample);
+                    if (mismatchPending && self.mismatch_.channel == channel && frame + 1 == checked)
+                        self.mismatch_.lastChecked = sample;
                 }
             }
-            self.wrong_.fetch_add(wrong, std::memory_order_relaxed);
-            self.zeros_.fetch_add(zeros, std::memory_order_relaxed);
-            received[channel] = frames;
+            if (buffer) (void)pw_filter_queue_buffer(port, buffer);
+            if (checked) {
+                self.wrong_.fetch_add(wrong, std::memory_order_relaxed);
+                self.zeros_.fetch_add(zeros, std::memory_order_relaxed);
+                self.remaining_[channel] -= checked;
+                received[channel] = checked;
+            }
+        }
+        const bool measuredBoundedBlock = bounded && (received[0] || received[1]);
+        if (measuredBoundedBlock || mismatchPending) {
+            // A delayed receiver may read a later payload under its entry
+            // timestamp, even while the mapped extent is still readable.
+            const auto returnClock = readClock(position->clock);
+            if (mismatchPending) {
+                self.mismatch_.end = returnClock;
+                self.mismatchReady_.store(true, std::memory_order_release);
+            }
+            if (measuredBoundedBlock && returnClock != entryClock) {
+                if (!self.clockChangeReady_.load(std::memory_order_relaxed)) {
+                    self.firstClockChange_ = {entryClock, returnClock};
+                    self.clockChangeReady_.store(true, std::memory_order_release);
+                }
+                self.receiverClockChanges_.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         // Counts acknowledge both channels' completed sample/error checks.
         // Disarming is observed only after any previously armed work finishes.
@@ -208,21 +378,55 @@ private:
     }
     std::string name_;
     const float tolerance_;
+    const std::uint64_t validationFrames_;
+    // Callback-owned budgets restart only after an acknowledged disarm.
+    std::array<std::uint64_t, 2> remaining_{};
+    // At most one callback marker per checked sample, even at quantum 1.
+    std::array<std::array<char, 2 * cueProbeFrames>, 2> trace_{};
+    std::array<std::size_t, 2> traceSize_{};
+    std::array<std::optional<std::uint64_t>, 2> nextValidatedFrame_{};
+    std::array<std::atomic<std::uint64_t>, 2> clockBreaks_{}, missingGraphFrames_{};
+    bool wasArmed_ = false;
     std::array<void*, 2> ports_{};
     std::array<std::atomic<std::uint64_t>, 2> received_{}, processed_{};
+    std::array<ReceiverClock, 2> firstClockChange_{};
+    std::atomic<bool> clockChangeReady_{false};
+    std::atomic<std::uint64_t> receiverClockChanges_{0};
     struct Mismatch {
-        std::uint64_t position = 0, nsec = 0, checked = 0;
-        std::uint32_t channel = 0, frame = 0, frames = 0;
-        float first = 0, last = 0;
+        ReceiverClock start, observed, end;
+        std::uint64_t checked = 0;
+        std::uint32_t channel = 0, frame = 0, frames = 0, checkedFrames = 0;
+        std::uint32_t maxsize = 0, size = 0, offset = 0;
+        std::int32_t stride = 0, flags = 0;
+        bool bufferPresent = false, readable = false;
+        float first = 0, last = 0, lastChecked = 0;
     } mismatch_;
     std::atomic<bool> mismatchReady_{false};
     std::atomic<std::uint64_t> wrong_{0}, zeros_{0};
-    std::atomic<bool> armed_{false};
+    std::atomic<bool> armed_{false}, channelsReversed_{false};
     std::atomic<bool> observedArmed_{false};
     pw_thread_loop* loop_ = nullptr;
     pw_filter* filter_ = nullptr;
     bool started_ = false;
 };
+
+std::array<QString, 2> stereoSinkPorts(conflux::DeckController& controller, const Sink& sink)
+{
+    std::array<QString, 2> keys;
+    const auto node = QString::fromStdString(sink.name());
+    for (const auto& value : controller.audioRouting()["ports"].toList()) {
+        const auto port = value.toMap();
+        if (port["nodeName"].toString() != node) continue;
+        if (port["portName"] == "input_0" && port["channel"] == "FL") keys[0] = port["key"].toString();
+        if (port["portName"] == "input_1" && port["channel"] == "FR") keys[1] = port["key"].toString();
+    }
+    return keys;
+}
+
+bool hasStereoPair(const std::array<QString, 2>& ports)
+{
+    return !ports[0].isEmpty() && !ports[1].isEmpty();
+}
 
 QJsonObject inspectStemRecording(const QString& path, std::uint64_t prefixFrames, std::uint64_t expectedFrames,
                                  float expectedGain = 1.F, bool excludeRebuildMiddle = false,
@@ -314,22 +518,19 @@ void runStemController(const std::filesystem::path& output, const QString& fixtu
     options.stemEngine = engine;
     conflux::DeckController controller(options);
     Sink sink("conflux-stem-controller-master-" + std::to_string(::getpid()), 1e-6F);
+    Sink routeCue("conflux-stem-controller-route-cue-" + std::to_string(::getpid()));
     // Instrumented functional checks still inspect every steady recorded frame.
     // They report downstream virtual-sink discrepancies separately: maintaining
     // that graph's wall-clock deadlines is a different qualification.
     const auto sinkMatches = [&] { return functionalOnly || (!sink.wrong() && !sink.zeros()); };
     controller.refreshAudioRouting();
-    QString left, right;
+    std::array<QString, 2> masterPorts, cuePorts;
     wait([&] {
-        for (const auto& value : controller.audioRouting()["ports"].toList()) {
-            const auto port = value.toMap();
-            const auto prefix = QString::fromStdString(sink.name()) + " · input_";
-            if (port["label"].toString() == prefix + "0 [FL]") left = port["key"].toString();
-            if (port["label"].toString() == prefix + "1 [FR]") right = port["key"].toString();
-        }
-        return !left.isEmpty() && !right.isEmpty() && controller.libraryReady();
+        masterPorts = stereoSinkPorts(controller, sink);
+        cuePorts = stereoSinkPorts(controller, routeCue);
+        return hasStereoPair(masterPorts) && hasStereoPair(cuePorts) && controller.libraryReady();
     }, "Stem controller private routing/library discovery timed out");
-    controller.configureAudioRouting(left, right, {}, {});
+    controller.configureAudioRouting(masterPorts[0], masterPorts[1], {}, {});
     require(controller.stemsAvailable() && controller.error().isEmpty(),
             "Explicit local stem engine is available on the private master-only pair");
     controller.loadStemDeck(0, QUrl::fromLocalFile(a));
@@ -363,7 +564,7 @@ void runStemController(const std::filesystem::path& output, const QString& fixtu
     // Keep a long advancing peer while the replacement is small enough for
     // instrumented cold preparation to finish before that peer's natural EOF.
     const auto stemTarget = QDir(fixtures).filePath("stem-controller-target.wav");
-    constexpr std::uint32_t targetFrames = 4 * 48000;
+    constexpr std::uint32_t targetFrames = 114561; // The 44.1 kHz stem round trip changes the endpoint.
     writeFixture(stemTarget, 2048, 3072, targetFrames);
     controller.importTrack(QUrl::fromLocalFile(stemTarget));
     wait([&] { return !controller.busy(); }, "Short stem target import did not finish");
@@ -452,6 +653,52 @@ void runStemController(const std::filesystem::path& output, const QString& fixtu
             controller.recording()["active"].toBool() && sinkMatches(),
             "Cached bank handoff resets only its target and retains both complete owners without restarting A or recording");
 
+    require(bank.sourceFrames[1] != targetFrames, "Prepared B and the catalog share a source with different endpoints");
+    controller.setDeckGain(1, 0.0);
+    controller.seekSeconds(1, 6400 / 48000.0);
+    wait([&] { const auto state = controller.audioState();
+        return state.sourceFrame[1] == 6400 && state.deckGain[1] == 0.F &&
+               state.lastCommandId >= controller.submittedCommands();
+    }, "Muted prepared B did not seek to the saved-CUE test position");
+    require(controller.cuePress(1), "Prepared B CUE press was not accepted");
+    wait([&] { const auto state = controller.audioState();
+        return state.cueHeld[1] && state.cueFrame[1] == 6400 && state.lastCommandId >= controller.submittedCommands();
+    }, "Prepared B did not acknowledge its native cue");
+    controller.cueRelease(1);
+    wait([&] { const auto state = controller.audioState();
+        return !state.cueHeld[1] && state.lastCommandId >= controller.submittedCommands();
+    }, "Prepared B CUE release did not acknowledge");
+    const auto saveCommands = controller.submittedCommands();
+    require(controller.saveDeckCue(1) && controller.submittedCommands() == saveCommands,
+            "Save CUE writes the original track despite prepared endpoint rounding");
+    wait([&] { return !controller.busy(); }, "Prepared B saved CUE did not finish writing");
+    const auto savedCue = controller.decks()[1].toMap()["savedCue"].toMap();
+    require(controller.libraryError().isEmpty() && savedCue["frame"].toString() == "6400",
+            "Prepared B shows the exact cue written to its original catalog row");
+    const auto sharedEnd = std::min<std::uint64_t>(targetFrames, bank.sourceFrames[1]);
+    controller.seekSeconds(1, sharedEnd / 48000.0);
+    wait([&] { const auto state = controller.audioState();
+        return state.sourceFrame[1] == sharedEnd && state.lastCommandId >= controller.submittedCommands();
+    }, "Prepared B did not reach the end of the shared source range");
+    const auto recallCommands = controller.submittedCommands();
+    require(!controller.saveDeckCue(1) && controller.error().contains("before its end") &&
+            controller.submittedCommands() == recallCommands,
+            "Prepared B rejects saving at the shorter source endpoint");
+    require(controller.recallDeckCue(1), "Prepared B can recall an interior cue from the shared source endpoint");
+    wait([&] { const auto state = controller.audioState();
+        return state.sourceFrame[1] == 6400 && state.lastCommandId == recallCommands + 1;
+    }, "Prepared B recall did not land at its exact saved frame");
+    const auto afterCue = controller.audioState();
+    require(!afterCue.playing[1] && afterCue.cueFrame[1] == 6400 && afterCue.playing[0] &&
+            afterCue.sourceGeneration[0] == bank.sourceGeneration[0] &&
+            afterCue.sourceFrame[0] - bank.sourceFrame[0] == afterCue.outputFrame - bank.outputFrame &&
+            controller.recording()["active"].toBool() && sinkMatches(),
+            "Prepared CUE recall preserves paused B and the original advancing peer and writer");
+    observations["saved_stem_cue"] = QJsonObject{{"catalog_frames", qint64(targetFrames)},
+        {"stem_frames", qint64(bank.sourceFrames[1])}, {"shared_end_frame", qint64(sharedEnd)},
+        {"recalled_frame", qint64(afterCue.sourceFrame[1])}, {"saved_without_audio_command", true},
+        {"shared_end_save_rejected", true}, {"peer_and_writer_retained", true}};
+
     const auto beforeNormal = controller.audioState();
     controller.loadLibraryTrack(1, libraryId);
     wait([&] { return !controller.busy() && !controller.audioState().stemBank[1]; }, "Bank B did not retire into normal playback");
@@ -492,10 +739,26 @@ void runStemController(const std::filesystem::path& output, const QString& fixtu
             controller.recording()["path"].toString() == recordingPath &&
             controller.recording()["acceptedFrames"].toULongLong() > recordedBeforeRoute,
             "Rejected routing retains advancing sources, selected stems, output pair, PCM charge and original writer");
+    controller.configureAudioRouting(masterPorts[0], masterPorts[1], cuePorts[0], cuePorts[1], true);
+    wait([&] { return controller.audioRouting()["cueReady"].toBool(); },
+         "Cue-only Apply during recording did not activate both cue ports");
+    controller.configureAudioRouting(masterPorts[1], masterPorts[0], {}, {}, true);
+    const auto guardedOutputFrame = controller.audioState().outputFrame;
+    wait([&] { return controller.audioState().outputFrame >= guardedOutputFrame + 1024; },
+         "Guarded master change did not leave playback running");
+    const auto guardedRouting = controller.audioRouting();
+    require(controller.error() == "Stop recording before changing the master outputs." &&
+            controller.completedSessions() == sessions && guardedRouting["cueReady"].toBool() &&
+            guardedRouting["activeMasterPorts"].toList() == QVariantList{masterPorts[0], masterPorts[1]} &&
+            controller.audioState().sourceGeneration == rejectedRoute.sourceGeneration &&
+            controller.recording()["path"].toString() == recordingPath &&
+            controller.recording()["active"].toBool() &&
+            controller.recording()["acceptedFrames"].toULongLong() > recordedBeforeRoute && sinkMatches(),
+            "Guarded Apply can restore stereo cue but rejects a master change without disturbing playback or its WAV");
     const auto beforeRoute = controller.audioState();
     const auto prefixFrames = controller.recording()["acceptedFrames"].toULongLong();
     sink.validate(false); // Explicit routing rebuild may omit wall time and ramp.
-    controller.configureAudioRouting(left, right, {}, {});
+    controller.configureAudioRouting(masterPorts[1], masterPorts[0], cuePorts[0], cuePorts[1]);
     wait([&] {
         return !controller.busy() && controller.outputReady() &&
             controller.audioState().sourceFrame[0] >= beforeRoute.sourceFrame[0] + 4096;
@@ -509,7 +772,7 @@ void runStemController(const std::filesystem::path& output, const QString& fixtu
             controller.recording()["acceptedFrames"].toULongLong() > prefixFrames,
             "Explicit routing rebuild retains the bank, acknowledged stem gains, peer transport and original recording writer");
     const auto wrongBefore = sink.wrong(), zerosBefore = sink.zeros(), receivedBefore = sink.received(0);
-    sink.validate(true);
+    sink.validate(true, true); // The new master route swaps physical channels.
     wait([&] { return sink.received(0) >= receivedBefore + 1024; }, "Post-rebuild bank samples did not arrive");
     require(functionalOnly || (sink.wrong() == wrongBefore && sink.zeros() == zerosBefore),
             "Restored bank reaches the private sink; sink sample gate applies outside functional-only mode");
@@ -883,9 +1146,9 @@ void runScratchController(const std::filesystem::path& output, const QString& a,
     wait([&] {
         for (const auto& value : controller.audioRouting()["ports"].toList()) {
             const auto port = value.toMap();
-            const auto prefix = QString::fromStdString(sink.name()) + " · input_";
-            if (port["label"].toString() == prefix + "0 [FL]") left = port["key"].toString();
-            if (port["label"].toString() == prefix + "1 [FR]") right = port["key"].toString();
+            if (port["nodeName"].toString() != QString::fromStdString(sink.name())) continue;
+            if (port["portName"] == "input_0" && port["channel"] == "FL") left = port["key"].toString();
+            if (port["portName"] == "input_1" && port["channel"] == "FR") right = port["key"].toString();
         }
         return !left.isEmpty() && !right.isEmpty();
     }, "Scratch controller private routing discovery timed out");
@@ -973,8 +1236,32 @@ void runScratchController(const std::filesystem::path& output, const QString& a,
                 "End restores the paused linear cursor at actual scratch position and revokes the old token");
         note("paused-End");
 
-        controller.setPlaying(0, true);
-        wait([&] { return healthy().playing[0]; }, "Scratch target did not acknowledge Play");
+        // All three calls occur before the next controller poll. The display
+        // still shows the old cue when the second tap arrives.
+        require(controller.hotCue(0, 0) && controller.hotCue(0, 1), "Two paused hot cues are admitted");
+        wait([&] { const auto state = healthy(); return state.hotCues[0].set[0] && state.hotCues[0].set[1]; },
+             "Scratch hot cues were not acknowledged");
+        const auto clearToken = begin();
+        const auto beforeClear = healthy();
+        const auto clearCommands = controller.submittedCommands();
+        require(controller.clearHotCue(0, 0), "Deleting a point cue during scratch is allowed");
+        const bool retapped = controller.hotCue(0, 0);
+        require(controller.endScratch(0, clearToken), "Retapping a deleted cue must preserve scratch release");
+        require(!retapped && controller.submittedCommands() == clearCommands + 2,
+                "An empty pad cannot capture a point during scratch, even before the clear is acknowledged");
+        wait([&] { const auto state = controller.audioState(); return !state.scratch[0].active && !state.hotCues[0].set[0]; },
+             "Deleting and retapping a cue stranded native scratch");
+        require(controller.hotCue(0, 0), "The deleted pad can be set again after scratch ends");
+        wait([&] { return healthy().hotCues[0].set[0]; }, "Recapturing the deleted point failed");
+        require(!healthy().playing[0], "A cleared pad captures the paused position without starting playback");
+        peerAdvanced(beforeClear, healthy()); note("clear-retap-released");
+
+        const auto recallToken = begin();
+        require(controller.clearHotCue(0, 1) && controller.hotCue(0, 0) && !controller.endScratch(0, recallToken),
+                "Clearing another pad leaves stored recall in charge of ending scratch");
+        wait([&] { const auto state = healthy(); return !state.scratch[0].active && state.playing[0] && !state.hotCues[0].set[1]; },
+             "Stored recall did not take over playback after clearing another pad");
+        note("other-pad-recalled");
         const auto playingToken = begin();
         const auto playingHeld = healthy();
         const auto submitted = controller.submittedCommands();
@@ -1028,7 +1315,7 @@ void runScratchController(const std::filesystem::path& output, const QString& a,
 
 template<class Check>
 void runEqController(const std::filesystem::path& output, const QString& a, const QString& b,
-                     Check&& require, QJsonObject& observations)
+                     bool functionalOnly, Check&& require, QJsonObject& observations)
 {
     const auto deadline = Clock::now() + std::chrono::seconds(8);
     auto await = [&](auto&& predicate, const char* message) {
@@ -1039,22 +1326,17 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
     };
     conflux::DeckController controller;
     Sink master("conflux-eq-master-" + std::to_string(::getpid()));
-    Sink cue("conflux-eq-cue-" + std::to_string(::getpid()), 1e-6F);
+    Sink nextMaster("conflux-eq-next-master-" + std::to_string(::getpid()));
+    Sink cue("conflux-eq-cue-" + std::to_string(::getpid()), 1e-6F, cueProbeFrames);
     controller.refreshAudioRouting();
-    std::array<QString, 4> ports;
+    std::array<QString, 2> masterPorts, nextMasterPorts, cuePorts;
     await([&] {
-        for (const auto& value : controller.audioRouting()["ports"].toList()) {
-            const auto port = value.toMap();
-            for (std::size_t bus = 0; bus < 2; ++bus)
-                for (std::size_t channel = 0; channel < 2; ++channel) {
-                    const auto label = QString::fromStdString(bus ? cue.name() : master.name()) +
-                        QString(" · input_%1 [%2]").arg(int(channel)).arg(channel ? "FR" : "FL");
-                    if (port["label"].toString() == label) ports[bus * 2 + channel] = port["key"].toString();
-                }
-        }
-        return std::all_of(ports.begin(), ports.end(), [](const auto& port) { return !port.isEmpty(); });
+        masterPorts = stereoSinkPorts(controller, master);
+        nextMasterPorts = stereoSinkPorts(controller, nextMaster);
+        cuePorts = stereoSinkPorts(controller, cue);
+        return hasStereoPair(masterPorts) && hasStereoPair(nextMasterPorts) && hasStereoPair(cuePorts);
     }, "EQ master/cue private pairs were not discovered");
-    controller.configureAudioRouting(ports[0], ports[1], ports[2], ports[3]);
+    controller.configureAudioRouting(masterPorts[0], masterPorts[1], cuePorts[0], cuePorts[1]);
     controller.loadDeck(0, QUrl::fromLocalFile(a));
     await([&] { return !controller.busy() && controller.outputReady(); }, "EQ A did not load");
     controller.loadDeck(1, QUrl::fromLocalFile(b));
@@ -1093,7 +1375,8 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
         return inspectStemRecording(path, prefix ? prefix : frames, frames, multiplier, rebuild);
     };
     const auto detailPath = QString::fromStdString((output / "generated-eq-controller-detail.json").string());
-    QJsonObject detail{{"scope", "Generated constant PCM; queued EQ ACK, source replacement, routing restore, analytic DC master and prefader cue samples. No musical/frequency-response, continuous-delivery, hardware or latency qualification."}};
+    QJsonObject detail{{"scope", "Generated constant PCM; queued EQ ACK, source replacement, routing restore, analytic DC master and bounded prefader cue samples with receiver positions."},
+        {"cue_clock_continuity_gate", !functionalOnly}};
     try {
         settle();
         const auto cutPath = QString::fromStdString((output / "generated-eq-cut.wav").string());
@@ -1118,9 +1401,27 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
         auto checkCue = [&] {
             const auto left = cue.received(0), right = cue.received(1);
             const auto wrongBefore = cue.wrong(), zerosBefore = cue.zeros();
+            const std::array breaksBefore{cue.clockBreaks(0), cue.clockBreaks(1)};
+            const std::array missingBefore{cue.missingGraphFrames(0), cue.missingGraphFrames(1)};
+            const auto clockChangesBefore = cue.receiverClockChanges();
             const auto processedLeft = cue.processed(0), processedRight = cue.processed(1);
             cue.validate(true);
-            await([&] { return cue.received(0) >= left + 1024 && cue.received(1) >= right + 1024; }, "Fresh equalized cue samples did not arrive");
+            await([&] { return cue.received(0) >= left + cueProbeFrames && cue.received(1) >= right + cueProbeFrames; }, "Fresh equalized cue samples did not arrive");
+            // Delay the observer deliberately: subsequent virtual callbacks must
+            // not extend this sample probe into an accidental continuity test.
+            const auto completedLeft = cue.processed(0), completedRight = cue.processed(1);
+            await([&] { return cue.processed(0) >= completedLeft + 2048 && cue.processed(1) >= completedRight + 2048; },
+                  "Cue receiver did not advance after the bounded sample probe");
+            cue.validate(false);
+            await([&] { return !cue.observingValidation(); }, "Cue sample probe did not acknowledge disarm");
+            require(cue.received(0) == left + cueProbeFrames && cue.received(1) == right + cueProbeFrames,
+                    "Delayed observer cannot extend either channel beyond its exact cue probe");
+            const auto breaksLeft = cue.clockBreaks(0) - breaksBefore[0];
+            const auto breaksRight = cue.clockBreaks(1) - breaksBefore[1];
+            // The last validated callback has no following entry to expose
+            // a clock advance while the receiver checked its samples.
+            const auto clockChanges = cue.receiverClockChanges() - clockChangesBefore;
+            const bool continuous = !breaksLeft && !breaksRight && !clockChanges;
             QJsonArray checks = detail["cue_checks"].toArray();
             checks.append(QJsonObject{{"received_left_before", qint64(left)}, {"received_right_before", qint64(right)},
                 {"received_left_after", qint64(cue.received(0))}, {"received_right_after", qint64(cue.received(1))},
@@ -1128,11 +1429,22 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
                 {"processed_left_before", qint64(processedLeft)}, {"processed_right_before", qint64(processedRight)},
                 {"processed_left_after", qint64(cue.processed(0))}, {"processed_right_after", qint64(cue.processed(1))},
                 {"first_mismatch", cue.firstMismatch()},
+                {"receiver_clock_changes", qint64(clockChanges)},
+                {"first_receiver_clock_change", cue.firstReceiverClockChange()},
                 {"wrong_samples", qint64(cue.wrong())}, {"zero_samples", qint64(cue.zeros())},
-                {"validation_acknowledged", cue.observingValidation()}, {"cue_ready", controller.audioState().cueReady},
+                {"validation_frames_per_channel", qint64(cueProbeFrames)},
+                {"sample_trace", cue.cueSampleTrace()},
+                {"clock_continuous", continuous},
+                {"clock_discontinuities", QJsonArray{qint64(breaksLeft), qint64(breaksRight)}},
+                {"missing_graph_frames", QJsonArray{qint64(cue.missingGraphFrames(0) - missingBefore[0]),
+                    qint64(cue.missingGraphFrames(1) - missingBefore[1])}},
+                {"validation_disarmed", !cue.observingValidation()}, {"cue_ready", controller.audioState().cueReady},
                 {"output_frame", qint64(controller.audioState().outputFrame)}});
             detail["cue_checks"] = checks;
             require(!cue.wrong() && !cue.zeros(), "Prefader cue contains analytic boosted PCM independently of channel/master/crossfader gains");
+            require(functionalOnly || continuous, breaksLeft || breaksRight ?
+                "Prefader cue probe skipped or repeated receiver graph frames" :
+                "Prefader cue receiver clock changed during sample validation");
         };
         checkCue();
         const auto boostPath = QString::fromStdString((output / "generated-eq-boost.wav").string());
@@ -1140,10 +1452,8 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
         await([&] { return controller.recording()["status"].toString() == "Recording" &&
             controller.recording()["acceptedFrames"].toULongLong() >= 2048; }, "Boost EQ recording did not attach");
         const auto prefix = controller.recording()["acceptedFrames"].toULongLong();
-        const auto beforeRoute = controller.audioState(); const auto sourceIds = controller.decks(); cue.validate(false);
-        // checkCue above proved a completed armed callback, so this false ACK
-        // cannot be the initial default or precede in-flight armed sample work.
-        await([&] { return !cue.observingValidation(); }, "Cue validation did not acknowledge disarm before rebuild");
+        const auto beforeRoute = controller.audioState(); const auto sourceIds = controller.decks();
+        // checkCue has completed and acknowledged disarm before any rebuild.
         detail["cue_disarmed_before_rebuild"] = QJsonObject{{"wrong", qint64(cue.wrong())},
             {"zeros", qint64(cue.zeros())}, {"processed_left", qint64(cue.processed(0))},
             {"processed_right", qint64(cue.processed(1))}, {"first_mismatch", cue.firstMismatch()}};
@@ -1151,7 +1461,7 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
         // It must not later be mistaken for settled output from the rebuilt session.
         await([&] { return controller.audioState().outputFrame >= beforeRoute.outputFrame + 8192; },
               "Old EQ session did not advance beyond the captured routing checkpoint");
-        controller.configureAudioRouting(ports[0], ports[1], ports[2], ports[3]);
+        controller.configureAudioRouting(nextMasterPorts[0], nextMasterPorts[1], cuePorts[0], cuePorts[1]);
         await([&] { return !controller.busy() && controller.outputReady() && controller.completedSessions() == sessions + 1 &&
             controller.audioState().cueReady &&
             controller.audioState().sourceFrame[0] >= beforeRoute.sourceFrame[0] + 4096; }, "EQ routing rebuild did not restore cue readiness");
@@ -1175,6 +1485,34 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
         detail["rebuild_settled_processed_left"] = qint64(cue.processed(0));
         detail["rebuild_settled_processed_right"] = qint64(cue.processed(1));
         checkCue();
+        const auto beforeSuspend = controller.audioState().outputFrame;
+        const auto recordedBeforeSuspend = controller.recording()["acceptedFrames"].toULongLong();
+        cue.setActive(false);
+        await([&] { return controller.audioState().outputFrame >= beforeSuspend + 4096; },
+              "Master did not advance while the private cue endpoint was suspended");
+        const auto holdFrame = controller.audioState().outputFrame;
+        const std::array heldCueFrames{cue.processed(0), cue.processed(1)};
+        await([&] { return controller.audioState().outputFrame >= holdFrame + 4096; },
+              "Master stopped during cue endpoint suspension");
+        const auto routing = controller.audioRouting();
+        require(controller.outputReady() && !routing["cueReady"].toBool() &&
+                routing["cueLabel"].toString() == "CUE WAITING" && routing["cueError"].toString().isEmpty() &&
+                stereoSinkPorts(controller, cue) == cuePorts &&
+                cue.processed(0) == heldCueFrames[0] && cue.processed(1) == heldCueFrames[1] &&
+                controller.recording()["acceptedFrames"].toULongLong() >= recordedBeforeSuspend + 4096,
+                "Suspended cue clears readiness and preserves endpoint identity, master and recording");
+        cue.setActive(true);
+        await([&] {
+            const auto route = controller.audioRouting();
+            return controller.audioState().cueReady && route["cueReady"].toBool() &&
+                route["cueLabel"].toString() == "CUE ROUTED" &&
+                cue.processed(0) > heldCueFrames[0] && cue.processed(1) > heldCueFrames[1];
+        }, "Resuming the same cue endpoint did not restore readiness without routing changes");
+        require(controller.completedSessions() == sessions + 1 && controller.recording()["path"].toString() == boostPath,
+                "Cue suspension and resume retain the active session and recording");
+        settle();
+        checkCue();
+        detail["cue_suspend_resume_verified"] = true;
         detail["boost_rebuild_recording"] = finishRecording(boostPath, prefix, float(boost * .125), true);
         const auto final = controller.audioState();
         require(controller.error().isEmpty() && !final.invalidBuffers && !final.rejected &&
@@ -1187,6 +1525,46 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
         detail["peer_replacement_advance"] = qint64(installed.sourceFrame[1] - beforeReplace.sourceFrame[1]);
         detail["rebuild_source_frames_before"] = QJsonArray{qint64(beforeRoute.sourceFrame[0]), qint64(beforeRoute.sourceFrame[1])};
         detail["rebuild_source_frames_after"] = QJsonArray{qint64(restored.sourceFrame[0]), qint64(restored.sourceFrame[1])};
+        // Prove the bounded oracle still rejects bad samples inside its window.
+        // Keep its cumulative mismatch latch; never clear a failed positive probe.
+        controller.setCueGain(0.);
+        await([&] { return controller.audioState().cueGain == 0.F; }, "Silent cue target was not acknowledged");
+        settle();
+        const auto negativeLeft = cue.received(0), negativeRight = cue.received(1);
+        cue.validate(true);
+        await([&] { return cue.received(0) >= negativeLeft + cueProbeFrames &&
+                          cue.received(1) >= negativeRight + cueProbeFrames; }, "Negative cue probe did not complete");
+        cue.validate(false);
+        await([&] { return !cue.observingValidation(); }, "Negative cue probe did not acknowledge disarm");
+        require(cue.received(0) == negativeLeft + cueProbeFrames && cue.received(1) == negativeRight + cueProbeFrames &&
+                cue.wrong() == 2 * cueProbeFrames && cue.zeros() == 2 * cueProbeFrames && !cue.firstMismatch().isEmpty(),
+                "Bounded cue probe rejects every intentionally silent sample on both channels");
+        detail["negative_cue_probe"] = QJsonObject{{"expected_silence", true},
+            {"sample_trace", cue.cueSampleTrace()},
+            {"checked_left_frames", qint64(cue.received(0) - negativeLeft)},
+            {"checked_right_frames", qint64(cue.received(1) - negativeRight)},
+            {"wrong_samples", qint64(cue.wrong())}, {"zero_samples", qint64(cue.zeros())},
+            {"first_mismatch", cue.firstMismatch()}};
+        // A UI Refresh can observe endpoint removal before its next audio-state drain.
+        const auto beforeCueRemoval = controller.audioState();
+        cue.disconnect();
+        QVariantMap route;
+        wait([&] {
+            controller.refreshAudioRouting();
+            route = controller.audioRouting();
+            return route["cueLabel"].toString() == "CUE MISSING";
+        }, "Cue endpoint removal was not observed", false, std::chrono::seconds(2));
+        const auto queuedAudioState = controller.audioState();
+        require(beforeCueRemoval.cueReady && queuedAudioState.cueReady &&
+                queuedAudioState.outputFrame == beforeCueRemoval.outputFrame &&
+                route["masterReady"].toBool() && !route["cueReady"].toBool(),
+                "Refreshing the removed headphone route clears cue readiness before the queued audio state drains");
+        const auto cueFaultLabel = route["cueLabel"].toString();
+        require(!route["cueError"].toString().isEmpty(),
+                "A removed cue route reports why it is unavailable before the audio snapshot drains");
+        detail["cue_unrouted_before_audio_state_drain"] = true;
+        detail["cue_route_feedback"] = QJsonObject{{"suspended", "CUE WAITING"},
+            {"resumed", "CUE ROUTED"}, {"removed", cueFaultLabel}};
         require(save(detailPath, detail), "Bounded EQ controller/sample evidence is retained");
         controller.shutdown(); observations["eq_controller"] = detail;
     } catch (const std::exception& error) {
@@ -1202,7 +1580,15 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
             {"read_errors", QJsonArray{state.sourceReadError[0], state.sourceReadError[1]}},
             {"invalid_buffers", qint64(state.invalidBuffers)}, {"rejected", qint64(state.rejected)},
             {"cue_ready", state.cueReady}};
-        (void)save(detailPath, detail); controller.shutdown(); throw;
+        detail["completed_sessions_before_diagnostic_shutdown"] = qint64(controller.completedSessions());
+        cue.validate(false);
+        (void)save(detailPath, detail);
+        try {
+            controller.shutdown();
+            addStoppedTiming(detail, controller);
+            (void)save(detailPath, detail);
+        } catch (...) {} // Preserve the original failure and sample evidence if timing collection fails.
+        throw;
     }
 }
 
@@ -1366,9 +1752,9 @@ void privateLivePair(conflux::DeckController& controller, Sink& sink, QString& l
     wait([&] {
         for (const auto& value : controller.audioRouting()["ports"].toList()) {
             const auto port = value.toMap();
-            const auto prefix = QString::fromStdString(sink.name()) + " · input_";
-            if (port["label"].toString() == prefix + "0 [FL]") left = port["key"].toString();
-            if (port["label"].toString() == prefix + "1 [FR]") right = port["key"].toString();
+            if (port["nodeName"].toString() != QString::fromStdString(sink.name())) continue;
+            if (port["portName"] == "input_0" && port["channel"] == "FL") left = port["key"].toString();
+            if (port["portName"] == "input_1" && port["channel"] == "FR") right = port["key"].toString();
         }
         return !left.isEmpty() && !right.isEmpty() && controller.libraryReady();
     }, "Live controller private routing/library did not become ready");
@@ -1406,6 +1792,13 @@ void runLiveStemController(const std::filesystem::path& output, const QString& p
     const auto sinkMatches = [&] { return functionalOnly || (!sink.wrong() && !sink.zeros()); };
     QString left, right;
     privateLivePair(controller, sink, left, right, require);
+    Sink routeCue("conflux-live-controller-route-cue-" + std::to_string(::getpid()));
+    std::array<QString, 2> cuePorts;
+    controller.refreshAudioRouting();
+    wait([&] {
+        cuePorts = stereoSinkPorts(controller, routeCue);
+        return hasStereoPair(cuePorts);
+    }, "Live route rebuild cue pair was not discovered");
     const auto source = directory.filePath("live-bass-source.wav");
     constexpr std::uint32_t liveFrames = 30 * 48000;
     writeFixture(source, 8192, -4096, 30 * 44100, 44100);
@@ -1528,7 +1921,7 @@ void runLiveStemController(const std::filesystem::path& output, const QString& p
     const auto prefixFrames = controller.recording()["acceptedFrames"].toULongLong();
     const auto seeks = trace.count(0, "command", "seek");
     sink.validate(false); // Explicit rebuild/start ramps and omitted wall time are excluded.
-    controller.configureAudioRouting(left, right, {}, {});
+    controller.configureAudioRouting(right, left, cuePorts[0], cuePorts[1]);
     wait([&] {
         if (!controller.busy() && !controller.error().isEmpty()) throw std::runtime_error(controller.error().toStdString());
         return !controller.busy() && controller.outputReady() && controller.audioState().sourceFrame[0] >= beforeRoute.sourceFrame[0] + 4096;
@@ -1537,15 +1930,16 @@ void runLiveStemController(const std::filesystem::path& output, const QString& p
     const auto routed = controller.audioState();
     require(controller.liveStemObservations(0) == liveObservations && !controller.liveStemObservations(1),
             "Consumed route rebuild retains its live observation handle and a null finite peer handle");
+    const auto routedSeeks = trace.count(0, "command", "seek") - seeks;
     require(trace.size() == 3 && trace.alive(0) && trace.count(0, "command", "load") == 1 &&
-            trace.count(0, "fixture", "runtime") == 1 && trace.count(0, "command", "seek") == seeks + 1 &&
+            trace.count(0, "fixture", "runtime") == 1 && routedSeeks <= 1 &&
             routed.stemGain[0] == bass && routed.playing[0] && routed.cueFrame[0] == cue && routed.cueSelected[0] &&
             !routed.playing[1] && !routed.stemBank[1] && routed.sourceFrame[0] < routed.sourceFrames[0] &&
             controller.completedSessions() == sessions + 1 && controller.recording()["active"].toBool() &&
             controller.recording()["path"].toString() == recordingPath,
-            "Consumed routing rebuild retains one service/runtime with one necessary seek and captured bass/cue/transport targets");
+            "Consumed routing rebuild retains one service/runtime, at most one refill seek, and captured bass/cue/transport targets");
     const auto received = sink.received(0), wrong = sink.wrong(), zeros = sink.zeros();
-    sink.validate(true);
+    sink.validate(true, true); // The new master route swaps physical channels.
     wait([&] { return sink.received(0) >= received + 1024; }, "Rebuilt live bass samples did not arrive");
     require(functionalOnly || (sink.wrong() == wrong && sink.zeros() == zeros),
             "Rebuilt bass reaches the virtual sink with the existing normal-versus-functional sample gate");
@@ -1558,6 +1952,53 @@ void runLiveStemController(const std::filesystem::path& output, const QString& p
             "Live controller finalizes every accepted master frame with healthy live source and no overflow");
     const auto wav = inspectStemRecording(recordingPath, prefixFrames, recording["writtenFrames"].toULongLong());
     sink.validate(false);
+
+    QJsonArray rebuiltTempo;
+    constexpr auto requestedTempo = 5.123;
+    for (const bool keyLock : {false, true}) {
+        if (controller.audioState().tempo[0].keyLock != keyLock) controller.toggleMasterTempo(0);
+        controller.setTempoPercent(0, requestedTempo);
+        wait([&] {
+            const auto state = controller.audioState();
+            return state.playing[0] && !state.buffering[0] && state.tempo[0].keyLock == keyLock &&
+                state.tempo[0].appliedPercent == requestedTempo &&
+                state.sourcePosition[0] != double(state.sourceFrame[0]);
+        }, "Live tempo did not reach a fractional source position");
+        controller.setPlaying(0, false);
+        wait([&] { return !controller.audioState().playing[0]; }, "Live tempo did not pause");
+        const auto before = controller.audioState();
+        require(before.tempo[0].active && before.sourcePosition[0] != double(before.sourceFrame[0]),
+                "The paused live deck has a fractional tempo position");
+        const auto workerSeeks = trace.count(0, "command", "seek");
+        const auto beforeSessions = controller.completedSessions();
+        controller.configureAudioRouting(keyLock ? right : left, keyLock ? left : right, cuePorts[0], cuePorts[1]);
+        wait([&] {
+            if (!controller.busy() && !controller.error().isEmpty())
+                throw std::runtime_error(controller.error().toStdString());
+            return !controller.busy() && controller.outputReady();
+        }, "Live tempo route did not rebuild");
+        const auto after = controller.audioState();
+        trace.capture();
+        const auto routeSeeks = trace.count(0, "command", "seek") - workerSeeks;
+        rebuiltTempo.append(QJsonObject{{"key_lock", keyLock},
+            {"before_source_position", before.sourcePosition[0]}, {"after_source_position", after.sourcePosition[0]},
+            {"before_tempo_generation", qint64(before.tempo[0].generation)},
+            {"after_tempo_generation", qint64(after.tempo[0].generation)}, {"worker_seeks", qint64(routeSeeks)}});
+        observations["live_tempo_route_rebuild"] = rebuiltTempo;
+        require(!after.playing[0] && after.sourcePosition[0] == before.sourcePosition[0] &&
+                    after.tempo[0].generation == before.tempo[0].generation && after.tempo[0].keyLock == keyLock &&
+                    after.tempo[0].percent == requestedTempo && after.stemGain[0] == bass && routeSeeks == 0 &&
+                    controller.liveStemObservations(0) == liveObservations &&
+                    controller.completedSessions() == beforeSessions + 1,
+                "Output rebuild retains the live tempo processor, stem gains and exact source position");
+        controller.setPlaying(0, true);
+        wait([&] {
+            const auto state = controller.audioState();
+            return state.playing[0] && !state.buffering[0] &&
+                state.sourcePosition[0] > after.sourcePosition[0] + 1024;
+        }, "Resumed live tempo did not advance from its retained position");
+    }
+
     controller.shutdown();
     require(trace.gone(0) && trace.gone(1) && trace.gone(2) && !controller.busy() && !controller.outputReady(),
             "Shutdown reaps all three identity-bound service children and removes their charged jobs");
@@ -1573,14 +2014,20 @@ void runLostLiveOwners(const QString& parent, Check&& require, QJsonObject& obse
 {
     QTemporaryDir directory(QDir(parent).filePath("lost-live-controller-XXXXXX"));
     require(directory.isValid(), "Constructor-loss fixtures have an independent private owner");
-    auto fixture = conflux::test::makeStemServiceFixture(directory.path(), "stale-after-seek");
+    auto fixture = conflux::test::makeStemServiceFixture(directory.path(), "stale-after-first-reserve");
     ServiceTrace trace(fixture);
     conflux::DeckController::PreparationOptions options;
     options.stemEngine = fixture.engine; options.stemServicePath = fixture.service;
     conflux::DeckController controller(options);
     Sink sink("conflux-lost-live-master-" + std::to_string(::getpid()));
+    Sink routeCue("conflux-lost-live-route-cue-" + std::to_string(::getpid()));
     QString left, right;
     privateLivePair(controller, sink, left, right, require);
+    std::array<QString, 2> cuePorts;
+    wait([&] {
+        cuePorts = stereoSinkPorts(controller, routeCue);
+        return hasStereoPair(cuePorts);
+    }, "Lost-owner route rebuild cue pair was not discovered");
     const auto a = directory.filePath("lost-live-a.wav"), b = directory.filePath("lost-live-b.wav");
     writeFixture(a, 4096, -2048, 30 * 44100, 44100); writeFixture(b, 2048, 3072, 30 * 44100, 44100);
     for (int deck = 0; deck < 2; ++deck) {
@@ -1591,14 +2038,18 @@ void runLostLiveOwners(const QString& parent, Check&& require, QJsonObject& obse
         const auto mutedAt = controller.audioState().outputFrame;
         wait([&] { return controller.audioState().outputFrame >= mutedAt + 1024; }, "Lost-owner fixture mute did not settle");
         controller.setPlaying(deck, true);
-        wait([&] { return controller.audioState().sourceFrame[deck] >= 1024; }, "Lost-owner fixture did not consume PCM");
+        // The fixture publishes one 44.1 kHz hop. Its resampled reserve is
+        // full at load, but too short to rebuild after this much consumption.
+        constexpr auto consumed = conflux::audio::PreparedPlayback::liveReserveFrames / 8;
+        wait([&] { return controller.audioState().sourceFrame[deck] >= consumed; },
+             "Lost-owner fixture did not consume enough PCM to require a refill");
         controller.setPlaying(deck, false);
         wait([&] { return !controller.audioState().playing[deck]; }, "Lost-owner fixture pause was not acknowledged");
     }
     require(trace.size() == 2 && trace.alive(0) && trace.alive(1) &&
             trace.count(0, "command", "load") == 1 && trace.count(1, "command", "load") == 1,
             "Two independent live services each render before the constructor-failure route rebuild");
-    controller.configureAudioRouting(left, right, {}, {});
+    controller.configureAudioRouting(right, left, cuePorts[0], cuePorts[1]);
     wait([&] { return !controller.busy() && !controller.error().isEmpty() && trace.gone(0) && trace.gone(1); },
          "Stale re-prime did not fail and retire both consumed owners", true, std::chrono::seconds(60));
     const auto lost = controller.decks();
@@ -1721,7 +2172,10 @@ QJsonObject snapshot(const State& s)
         {"b_starved", qint64(s.starvedFrames[1])}, {"a_playing", s.playing[0]},
         {"b_playing", s.playing[1]}, {"callbacks", qint64(s.callbacks)},
         {"invalid_buffers", qint64(s.invalidBuffers)}, {"rejected", qint64(s.rejected)},
-        {"snapshot_drops", qint64(s.snapshotDrops)}, {"ready", s.ready}};
+        {"snapshot_drops", qint64(s.snapshotDrops)}, {"ready", s.ready},
+        {"a_nominal_position", s.sourcePosition[0]}, {"a_hold_armed", s.residentHold[0].armed},
+        {"a_held", s.residentHold[0].active}, {"a_hold_ready", s.residentHold[0].ready},
+        {"a_hold_audible_frame", qint64(s.residentHold[0].audibleFrame)}};
 }
 struct Evidence {
     QString name, output, cache;
@@ -2167,16 +2621,21 @@ void scenario(const QString& output, const QString& privateRoot, bool exitScenar
 }
 
 void residentScenario(const QString& output, const QString& privateRoot, QJsonArray& results,
-                      std::string_view continuationMode = {})
+                      std::string_view continuationMode = {}, bool functionalOnly = false)
 {
-    const bool takeover = continuationMode == "takeover", cancelLookup = continuationMode == "cancel";
+    const bool processed = continuationMode == "tempo-takeover";
+    // CPU-capped/instrumented runs check ownership and consumed-frame accounting.
+    // Strict mode and the direct callback cases retain the continuity oracle.
+    const bool functionalProcessed = processed && functionalOnly;
+    const bool takeover = continuationMode == "takeover" || processed, cancelLookup = continuationMode == "cancel";
     const bool preparedContinuation = takeover || cancelLookup;
-    const auto name = QStringLiteral("resident-") + (takeover ? "takeover" : cancelLookup ? "cancel" : "hold");
+    const auto name = QStringLiteral("resident-") + (processed ? "tempo-takeover" : takeover ? "takeover" : cancelLookup ? "cancel" : "hold");
     const auto local = QDir(output).filePath(name), cacheHome = QDir(privateRoot).filePath(name);
     directory(local); directory(cacheHome);
     Evidence evidence{name, output, privateRoot};
     evidence.inspectResources = false; // Same quiescent-only accounting as continuation cases.
-    QJsonObject report{{"scenario", name}, {"qualified", false}, {"filesystem_observations", "quiescent-only"}};
+    QJsonObject report{{"scenario", name}, {"qualified", false}, {"filesystem_observations", "quiescent-only"},
+        {"affected_deck_continuity_gate", !functionalProcessed}};
     const auto a = QDir(local).filePath("live-a.wav"), b = QDir(local).filePath("normal-b.wav");
     writeFixture(a, 8192, -4096, 12 * 44100, 44100);
     writeFixture(b, 2048, -1024, 30 * 48000, 48000); // Exact bBass, no extra exporter/prepared-bank seed.
@@ -2244,21 +2703,42 @@ void residentScenario(const QString& output, const QString& privateRoot, QJsonAr
         }
         const auto exporterCalls = fixture.engine.exporterPath.chopped(3) + ".calls";
         const auto seededCalls = preparedContinuation ? digest(exporterCalls) : QString{};
+        if (processed) {
+            controller.setTempoPercent(0, 6.);
+            controller.toggleMasterTempo(0);
+            const auto tempoCommand = controller.submittedCommands();
+            await(evidence, [&] { const auto state = controller.audioState();
+                return state.lastCommandId >= tempoCommand && state.tempo[0].active &&
+                    state.tempo[0].percent == 6. && state.tempo[0].keyLock;
+            }, "Selected live BPM/Master Tempo did not reach the paused callback");
+            insist(hold()["status"] == "Cancelled" && arm(hold()) && hold()["status"] == "NextPlay",
+                "Accepted manual tempo invalidates old consent; only an explicit current ticket rearms recovery");
+            // Keep the peer's independent exact-sample recording oracle. The
+            // complementary core/callback cases check the processed A source.
+            controller.setDeckGain(0, 0.);
+            await(evidence, [&] { return controller.audioState().deckGain[0] == 0.F; },
+                "Processed test's peer-only master setup did not settle");
+        }
         const auto originalMetadata = controller.decks()[0].toMap();
         const auto retainedBefore = controller.retainedPcmBytes();
         const auto beforePreparation = controller.preparation();
         for (int role = 0; role < 4; ++role) controller.setStemGain(0, role, role == 1 ? 1. : 0.);
         await(evidence, [&] { return controller.audioState().stemGain[0] == bassOnly; }, "Bass selection was not acknowledged");
         const auto beforePlay = controller.audioState(); const auto sessions = controller.completedSessions();
-        controller.setPlaying(0, true); const auto playId = controller.submittedCommands();
+        controller.togglePlaying(0); const auto playId = controller.submittedCommands();
         insist(hold()["status"] == "Pending", "First accepted Play waits for a real callback acknowledgement");
         controller.setPlaying(1, true);
         await(evidence, [&] { const auto s = controller.audioState(); return s.residentHold[0].armed &&
-            s.sourceFrame[0] >= 8192 && s.sourceFrame[1] >= 8192; }, "First Play did not arm the approved range on the actual callback");
+            (processed ? s.sourcePosition[0] > 0 : s.sourceFrame[0] >= 8192) && s.sourceFrame[1] >= 8192 &&
+                (functionalProcessed || !s.buffering[0]);
+        }, "First Play did not arm the approved range on the actual callback");
         const auto armed = controller.audioState();
+        const auto baselineStarved = processed ? armed.starvedFrames[0] : 0;
+        evidence.actions["pre_hold_tempo_buffering_frames"] = qint64(baselineStarved);
         insist(armed.transportRevision[0] == beforePlay.transportRevision[0] + 2 && armed.lastCommandId > playId &&
             armed.sourceGeneration[0] == beforePlay.sourceGeneration[0] && armed.residentHold[0].rangeId == initial["rangeId"].toULongLong() &&
-            !armed.residentHold[0].active && !armed.buffering[0] && !armed.sourceReadError[0] && !armed.starvedFrames[0],
+            (processed || !armed.residentHold[0].active) && (functionalProcessed || !armed.buffering[0]) && !armed.sourceReadError[0] &&
+            armed.starvedFrames[0] == baselineStarved,
             "Exactly one accepted Play then guarded Arm is observed with unchanged source identity and healthy linear audio");
         evidence.actions["first_play_armed"] = QJsonObject::fromVariantMap(hold());
         const auto wav = QDir(local).filePath("master.wav");
@@ -2275,23 +2755,34 @@ void residentScenario(const QString& output, const QString& privateRoot, QJsonAr
                 controller.recording()["acceptedFrames"].toULongLong() >= recordedAtHold + holdFrames;
         }, "Resident loop/peer/recorder did not span multiple actual callbacks");
         const auto looping = controller.audioState(); continuousPeer(beforeHold, looping); continuousPeer(held, looping);
-        insist(looping.residentHold[0].active && !looping.buffering[0] && !looping.sourceReadError[0] && !looping.starvedFrames[0] &&
-            looping.sourcePosition[0] == double(held.sourceFrame[0]) && looping.residentHold[0].audibleFrame >= 48048 &&
+        evidence.actions["before_hold"] = snapshot(beforeHold);
+        evidence.actions["held"] = snapshot(held); evidence.actions["looped"] = snapshot(looping);
+        insist(looping.residentHold[0].active && (functionalProcessed || !looping.buffering[0]) &&
+            !looping.sourceReadError[0] && looping.starvedFrames[0] >= baselineStarved &&
+            (functionalProcessed || looping.starvedFrames[0] == baselineStarved) &&
+            looping.sourcePosition[0] == (processed ? held.sourcePosition[0] : double(held.sourceFrame[0])) &&
+            looping.residentHold[0].audibleFrame >= 48048 &&
             // The reported next cursor may equal OUT between reads, before wrapping.
             looping.residentHold[0].audibleFrame <= 51120 && controller.completedSessions() == sessions,
-            "Shortage repeats only the approved resident range while F is parked, peer/output continue and no A frame is starved");
+            functionalProcessed ?
+                "Processed recovery retains parked F and approved range through reported buffering while peer/output continue" :
+                "Shortage repeats only the approved resident range while F is parked, peer/output continue and no A frame is starved");
         evidence.actions["held"] = snapshot(held); evidence.actions["looping"] = QJsonObject::fromVariantMap(hold());
         const auto continuation = [&] { return controller.decks()[0].toMap()["continuation"].toMap(); };
         if (preparedContinuation) {
             await(evidence, [&] { return continuation()["status"] == "Checking" &&
                 continuation()["pending"].toBool(); }, "Active unbuffered resident range did not start a cache-only lookup");
             const auto checking = controller.audioState(); const auto attempt = continuation();
-            insist(checking.residentHold[0].active && !checking.buffering[0] && !checking.starvedFrames[0] &&
+            insist(checking.residentHold[0].active && (functionalProcessed || !checking.buffering[0]) &&
+                checking.starvedFrames[0] >= baselineStarved && (functionalProcessed || checking.starvedFrames[0] == baselineStarved) &&
                 attempt["attempts"].toULongLong() == 1 && attempt["sourceFrame"].toULongLong() == held.sourceFrame[0] &&
+                (!processed || attempt["sourcePosition"].toDouble() == held.sourcePosition[0]) &&
                 attempt["sourceGeneration"].toULongLong() == held.sourceGeneration[0] &&
                 attempt["residentHoldRangeId"].toString() == initial["rangeId"].toString() && !controller.busy() &&
                 controller.preparation() == beforePreparation,
-                "One exact range-bound attempt starts while approved audio plays, without buffering or a normal load");
+                functionalProcessed ?
+                    "One exact range-bound attempt retains F and owner during reported buffering without a normal load" :
+                    "One exact range-bound attempt starts while approved audio plays, without buffering or a normal load");
             evidence.actions["continuation_capture"] = QJsonObject::fromVariantMap(attempt);
             if (cancelLookup) {
                 insist(cancel(hold()), "An accepted exact resident Cancel revokes the in-flight lookup immediately");
@@ -2311,7 +2802,7 @@ void residentScenario(const QString& output, const QString& privateRoot, QJsonAr
             const auto settled = controller.audioState(); continuousPeer(looping, settled);
             insist(continuation()["attempts"].toULongLong() == 1 && controller.completedSessions() == sessions &&
                 controller.liveStemObservations(0) == handle && handle->setup().sourceToken == token &&
-                (cancelLookup || !settled.starvedFrames[0]) && !settled.starvedFrames[1] && !settled.sourceReadErrorObserved[0] &&
+                (cancelLookup || functionalProcessed || settled.starvedFrames[0] == baselineStarved) && !settled.starvedFrames[1] && !settled.sourceReadErrorObserved[0] &&
                 !settled.sourceReadError[0] && controller.recording()["active"].toBool() &&
                 !controller.recording()["overflowFrames"].toULongLong(),
                 "Settling retains the exact episode, observations, peer, recorder and source health");
@@ -2320,15 +2811,48 @@ void residentScenario(const QString& output, const QString& privateRoot, QJsonAr
                 insist(!mapped["liveStems"].toBool() && !mapped["residentHold"].toMap()["configured"].toBool() &&
                     settled.sourceGeneration[0] == continuation()["generation"].toULongLong() &&
                     settled.transportRevision[0] == held.transportRevision[0]+1 && settled.sourceFrames[0] == held.sourceFrames[0] &&
-                    settled.sourcePosition[0] == double(settled.sourceFrame[0]) && settled.stemGain == looping.stemGain &&
+                    (processed ? std::floor(settled.sourcePosition[0]) == double(settled.sourceFrame[0]) &&
+                        settled.tempo[0].active && settled.tempo[0].percent == 6. && settled.tempo[0].keyLock :
+                        settled.sourcePosition[0] == double(settled.sourceFrame[0])) && settled.stemGain == looping.stemGain &&
                     settled.deckGain == looping.deckGain && settled.eqGainDb == looping.eqGainDb &&
                     settled.cueFrame == looping.cueFrame && settled.cueSelected == looping.cueSelected &&
                     settled.masterGain == looping.masterGain && settled.crossfader == looping.crossfader &&
-                    settled.sourceFrame[0]-held.sourceFrame[0] <= settled.outputFrame-looping.outputFrame,
+                    (processed ? settled.sourcePosition[0]-held.sourcePosition[0] <=
+                        1.06*double(settled.outputFrame-looping.outputFrame)+1e-6 :
+                        settled.sourceFrame[0]-held.sourceFrame[0] <= settled.outputFrame-looping.outputFrame),
                     "Automatic range-bound OUT takeover preserves finite F direction, exact geometry, controls and source metadata");
                 for (const auto* key : {"name", "sourceId", "title", "artist", "album", "artworkDataUrl", "bpm", "waveform", "overviewStem"})
                     if (mapped[key] != originalMetadata[key]) throw std::runtime_error("Resident continuation changed original metadata");
-                const auto expectedRetained = retainedBefore-initial["residentBytes"].toULongLong()+settled.sourceFrames[0]*32;
+                if (processed) {
+                    await(evidence, [&] { const auto state = controller.audioState();
+                        return state.outputFrame >= settled.outputFrame+2048 &&
+                            state.sourcePosition[0] >= settled.sourcePosition[0]+1024.;
+                    }, "Prepared processor did not consume further linear audio after takeover");
+                    const auto advanced = controller.audioState(); continuousPeer(settled,advanced);
+                    const auto output = advanced.outputFrame-settled.outputFrame;
+                    const auto starved = advanced.starvedFrames[0]-settled.starvedFrames[0];
+                    insist(advanced.sourceGeneration[0] == settled.sourceGeneration[0] &&
+                        advanced.transportRevision[0] == settled.transportRevision[0] &&
+                        !advanced.residentHold[0].active && advanced.tempo[0].active &&
+                        advanced.tempo[0].percent == 6. && advanced.tempo[0].keyLock &&
+                        starved <= output && (functionalProcessed || !starved) &&
+                        std::abs(advanced.sourcePosition[0]-settled.sourcePosition[0]-double(output-starved)*1.06) < 1e-5,
+                        "Prepared continuation advances only for consumed frames at the retained tempo, without cursor skips during buffering");
+                    report["processed_advance"] = QJsonObject{
+                        {"output_frames", qint64(output)}, {"starved_frames", qint64(starved)},
+                        {"nominal_advance", advanced.sourcePosition[0]-settled.sourcePosition[0]},
+                        {"expected_nominal_advance", double(output-starved)*1.06}};
+                    report["processed_buffering"] = QJsonObject{
+                        {"at_first_play_observation_frames", qint64(baselineStarved)},
+                        {"through_settle_frames", qint64(settled.starvedFrames[0]-baselineStarved)},
+                        {"after_settle_frames", qint64(starved)}};
+                    report["affected_deck_audio_scope"] = functionalProcessed ?
+                        "Functional-only processed controller check reports A underruns and verifies parked/consumed cursor accounting; it does not qualify A continuity. Peer/recording remain exact. Strict callback and real-player gates are separate." :
+                        "No additional A underruns after initial selected-tempo startup; peer/recording remain exact. No hardware or sustained qualification.";
+                }
+                // This 3,072-frame fixture retains 3,269 processed frames at the admitted slow-tempo bound.
+                constexpr std::uint64_t heldAllocation = 202912;
+                const auto expectedRetained = retainedBefore - heldAllocation + settled.sourceFrames[0]*32;
                 await(evidence, [&] { return services.gone(0) && bound.groupGone() &&
                     controller.retainedPcmBytes() == expectedRetained; }, "Acquired old live/range ownership did not retire off-thread");
                 controller.stopRecording();
@@ -2336,9 +2860,13 @@ void residentScenario(const QString& output, const QString& privateRoot, QJsonAr
                 const auto recording = controller.recording(); const auto frames = recording["writtenFrames"].toULongLong();
                 insist(recording["status"] == "Complete" && recording["acceptedFrames"] == recording["writtenFrames"] &&
                     !recording["overflowFrames"].toULongLong(), "Resident takeover retains every accepted recorded frame");
-                current(); report["wav"] = inspectStemRecording(wav, frames, frames, 1.F, false, bothBass); current();
+                current(); report["wav"] = inspectStemRecording(wav, frames, frames, 1.F, false, processed ? bBass : bothBass); current();
+                report["processed_tempo"] = processed;
+                report["recording_scope"] = processed ? "Every peer-only master frame; A DSP/buses covered by complementary core/callback tests" :
+                    "Every selected-bass master frame through live, resident and finite sources";
                 insist(report["wav"].toObject()["checked_prefix_or_tail_frames"].toVariant().toULongLong() == frames,
-                    "Every stereo sample through live, held and finite OUT takeover matches the selected-bass oracle");
+                    processed ? "Every master stereo sample matches the unchanged peer during processed source takeover" :
+                        "Every stereo sample through live, held and finite OUT takeover matches the selected-bass oracle");
             } else {
                 insist(settled.sourceGeneration[0] == held.sourceGeneration[0] &&
                     controller.decks()[0].toMap()["liveStems"].toBool() && !settled.residentHold[0].armed &&
@@ -2366,11 +2894,14 @@ void residentScenario(const QString& output, const QString& privateRoot, QJsonAr
                 !counters.invalidClockReads && counters.attemptedRecords == evidence.ordinal &&
                 !controller.busy() && !controller.outputReady() && controller.completedSessions() == sessions+1 &&
                 !stoppedAudio.starvedFrames[1] && controller.completedStarvedFrames() == stoppedAudio.starvedFrames[0] &&
-                (cancelLookup ? stoppedAudio.starvedFrames[0] == settled.starvedFrames[0] : !stoppedAudio.starvedFrames[0]) &&
+                (cancelLookup ? stoppedAudio.starvedFrames[0] == settled.starvedFrames[0] :
+                    functionalProcessed ? stoppedAudio.starvedFrames[0] >= settled.starvedFrames[0] :
+                    stoppedAudio.starvedFrames[0] == baselineStarved) &&
                 controller.completedReadFailures() == 0 && controller.completedRejected() == 0 && controller.completedInvalidBuffers() == 0 &&
                 finalRecording["status"] == "Complete" && finalRecording["acceptedFrames"] == finalRecording["writtenFrames"] &&
                 !finalRecording["overflowFrames"].toULongLong(),
                 "Both outcomes retire exact owned jobs, drain every recorded frame and count observed health exactly once");
+            if (processed) report["processed_buffering_after_stop_frames"] = qint64(stoppedAudio.starvedFrames[0]);
             report["passed"] = true; evidence.write(true); evidence.controller = nullptr;
             insist(QDir(cacheHome).removeRecursively() && !QFileInfo::exists(cacheHome), "Only retired resident continuation cache is removed");
             results.append(report); return;
@@ -2451,9 +2982,16 @@ void residentScenario(const QString& output, const QString& privateRoot, QJsonAr
         controller.setPlaying(0, false); controller.setPlaying(1, false);
         await(evidence, [&] { const auto s = controller.audioState(); return !s.playing[0] && !s.playing[1]; },
             "Both exact owners did not pause before deterministic routing reconstruction");
+        Sink routeCue("conflux-resident-route-cue-" + std::to_string(::getpid()));
+        std::array<QString, 2> cuePorts;
+        controller.refreshAudioRouting();
+        await(evidence, [&] {
+            cuePorts = stereoSinkPorts(controller, routeCue);
+            return hasStereoPair(cuePorts);
+        }, "Resident route rebuild cue pair was not discovered");
         const auto oldSession = hold()["outputSession"].toString();
         const auto beforeRebuild = controller.audioState();
-        controller.configureAudioRouting(left, right, {}, {});
+        controller.configureAudioRouting(right, left, cuePorts[0], cuePorts[1]);
         await(evidence, [&] {
             if (!controller.busy() && !controller.error().isEmpty()) throw std::runtime_error(controller.error().toStdString());
             return !controller.busy() && controller.outputReady();
@@ -2503,7 +3041,7 @@ void residentScenario(const QString& output, const QString& privateRoot, QJsonAr
     }
 }
 
-enum class ContinuationCase { Takeover, Miss, Cancel, Stop, Foreground, ResidentHold, ResidentTakeover, ResidentCancel };
+enum class ContinuationCase { Takeover, Miss, Cancel, Stop, Foreground, ResidentHold, ResidentTakeover, ResidentCancel, ResidentTempoTakeover };
 void continuationScenario(const QString& output, const QString& privateRoot,
                           ContinuationCase kind, QJsonArray& results)
 {
@@ -2593,6 +3131,12 @@ void continuationScenario(const QString& output, const QString& privateRoot,
         const auto sessions = controller.completedSessions();
         const auto priorStarved = controller.completedStarvedFrames(), priorFailures = controller.completedReadFailures();
         const auto retainedBefore = controller.retainedPcmBytes();
+        // Create the fixture lock before playback. Qt may sync the lock file
+        // to disk, which would block snapshot polling during the check.
+        if (kind != ContinuationCase::Miss) {
+            insist(gate.tryLock(0), "Owned prepared-cache lock gates only the automatic lookup after setup");
+            locked = true;
+        }
         std::uint64_t retiredStarved = 0, retiredFailures = 0;
         controller.setPlaying(0, true); controller.setPlaying(1, true);
         await(evidence, [&] { const auto s = controller.audioState(); return s.playing[0] && s.playing[1] &&
@@ -2608,10 +3152,6 @@ void continuationScenario(const QString& output, const QString& privateRoot,
             await(evidence, [&] { return controller.recording()["status"].toString() == "Recording" &&
                 controller.recording()["acceptedFrames"].toULongLong() >= holdFrames; },
                 "Continuation master recorder did not attach before failure");
-        }
-        if (kind != ContinuationCase::Miss) {
-            insist(gate.tryLock(0), "Owned prepared-cache lock gates only the automatic lookup after setup");
-            locked = true;
         }
         insist(services.alive(0) && services.count(0, "fixture", "complete") == 0,
             "Induced failure targets the exact incomplete active fixture service");
@@ -2896,10 +3436,11 @@ int run(int argc, char** argv, bool functionalOnly, std::optional<ContinuationCa
         pw_init(nullptr, nullptr);
         if (continuationOnly) {
             if (*continuationCase == ContinuationCase::ResidentHold || *continuationCase == ContinuationCase::ResidentTakeover ||
-                *continuationCase == ContinuationCase::ResidentCancel)
+                *continuationCase == ContinuationCase::ResidentCancel || *continuationCase == ContinuationCase::ResidentTempoTakeover)
                 residentScenario(QString::fromStdString(output.string()), privateRoot, results,
+                    *continuationCase == ContinuationCase::ResidentTempoTakeover ? "tempo-takeover" :
                     *continuationCase == ContinuationCase::ResidentTakeover ? "takeover" :
-                    *continuationCase == ContinuationCase::ResidentCancel ? "cancel" : "");
+                    *continuationCase == ContinuationCase::ResidentCancel ? "cancel" : "", functionalOnly);
             else continuationScenario(QString::fromStdString(output.string()), privateRoot, *continuationCase, results);
         } else {
             scenario(QString::fromStdString(output.string()), privateRoot, false, results);
@@ -3093,11 +3634,11 @@ int main(int argc, char** argv)
         checks.append(message);
     };
     try {
-        bool functionalOnly = false, liveFailureOnly = false;
+        bool functionalOnly = false, liveFailureOnly = false, recordingOutputLossOnly = false;
         QString uiControlsBinary, uiControlsSha;
         bool uiControlsRequested = false, normalRedraw = false;
         std::optional<liveFailure::ContinuationCase> continuationCase;
-        const auto usage = "Usage: preparation-controller-check PRIVATE_RUNTIME EMPTY_RECORDING_DIR [--functional-only] [--live-failure-only | --continuation-case {takeover,miss,cancel,stop,foreground,resident-hold,resident-takeover,resident-cancel} | --ui-controls-soak ABSOLUTE_BINARY SHA256]";
+        const auto usage = "Usage: preparation-controller-check PRIVATE_RUNTIME EMPTY_RECORDING_DIR [--functional-only] [--recording-output-loss-only | --live-failure-only | --continuation-case {takeover,miss,cancel,stop,foreground,resident-hold,resident-takeover,resident-cancel,resident-tempo-takeover} | --ui-controls-soak ABSOLUTE_BINARY SHA256]";
         if (argc < 3) throw std::runtime_error(usage);
         for (int argument = 3; argument < argc; ++argument) {
             const std::string_view option(argv[argument]);
@@ -3109,6 +3650,7 @@ int main(int argc, char** argv)
                 uiControlsBinary = QString::fromLocal8Bit(argv[++argument]);
                 uiControlsSha = QString::fromLocal8Bit(argv[++argument]);
             }
+            else if (option == "--recording-output-loss-only") recordingOutputLossOnly = true;
             else if (option == "--live-failure-only") liveFailureOnly = true;
             else if (option == "--continuation-case") {
                 if (continuationCase || ++argument == argc) throw std::runtime_error(usage);
@@ -3121,10 +3663,13 @@ int main(int argc, char** argv)
                 else if (value == "resident-hold") continuationCase = liveFailure::ContinuationCase::ResidentHold;
                 else if (value == "resident-takeover") continuationCase = liveFailure::ContinuationCase::ResidentTakeover;
                 else if (value == "resident-cancel") continuationCase = liveFailure::ContinuationCase::ResidentCancel;
+                else if (value == "resident-tempo-takeover") continuationCase = liveFailure::ContinuationCase::ResidentTempoTakeover;
                 else throw std::runtime_error(usage);
             } else throw std::runtime_error(usage);
         }
-        if (liveFailureOnly && continuationCase) throw std::runtime_error(usage);
+        if ((liveFailureOnly && continuationCase) ||
+            (recordingOutputLossOnly && (liveFailureOnly || continuationCase || uiControlsRequested)))
+            throw std::runtime_error(usage);
         if (uiControlsRequested) {
             if (liveFailureOnly || continuationCase) throw std::runtime_error(usage);
             return uiControlsFixture(argc, argv, uiControlsBinary, uiControlsSha, functionalOnly, normalRedraw);
@@ -3153,23 +3698,24 @@ int main(int argc, char** argv)
         writeFixture(b, 2048, 3072);
         pw_init(nullptr, nullptr);
         Sink sink("conflux-preparation-controller-master-" + std::to_string(::getpid()));
+        Sink routeCue("conflux-preparation-controller-route-cue-" + std::to_string(::getpid()));
         // Functional mode checks every rendered master frame in the owned WAV.
         // The downstream virtual graph's scheduling remains separate telemetry.
         const auto sinkMatches = [&] { return functionalOnly || (!sink.wrong() && !sink.zeros()); };
         conflux::DeckController controller;
         controller.refreshAudioRouting();
-        QString left, right;
+        std::array<QString, 2> masterPorts, cuePorts;
         wait([&] {
-            for (const auto& value : controller.audioRouting()["ports"].toList()) {
-                const auto port = value.toMap();
-                const auto label = port["label"].toString();
-                const auto prefix = QString::fromStdString(sink.name()) + " · input_";
-                if (label == prefix + "0 [FL]") left = port["key"].toString();
-                if (label == prefix + "1 [FR]") right = port["key"].toString();
-            }
-            return !left.isEmpty() && !right.isEmpty();
-        }, "Private stereo sink discovery timed out");
-        controller.configureAudioRouting(left, right, {}, {});
+            masterPorts = stereoSinkPorts(controller, sink);
+            cuePorts = stereoSinkPorts(controller, routeCue);
+            return hasStereoPair(masterPorts) && hasStereoPair(cuePorts);
+        }, "Private master/cue stereo sink discovery timed out");
+        controller.configureAudioRouting(masterPorts[0], masterPorts[1], {}, {});
+        bool reverseMaster = false;
+        const auto rebuildMasterRoute = [&] {
+            reverseMaster = !reverseMaster;
+            controller.configureAudioRouting(masterPorts[reverseMaster], masterPorts[!reverseMaster], {}, {});
+        };
         require(controller.error().isEmpty(), "Exact private master pair is configured with cue disabled");
         controller.loadDeck(0, QUrl::fromLocalFile(a));
         try {
@@ -3203,6 +3749,171 @@ int main(int argc, char** argv)
         controller.setPlaying(0, true);
         wait([&] { return controller.audioState().playing[0] && controller.audioState().sourceFrame[0] >= 4096; },
              "A transport did not advance");
+        if (recordingOutputLossOnly) {
+            const auto awaitSamples = [&](const QString& path) {
+                controller.startRecording(QUrl::fromLocalFile(path));
+                wait([&] {
+                    const auto state = controller.recording();
+                    return state["status"].toString() == "Recording" && state["acceptedFrames"].toULongLong() >= 1024;
+                }, "Generated recording did not start");
+            };
+            const auto inspect = [&](const QString& path) {
+                wait([&] { return !controller.recording()["active"].toBool(); }, "Generated recording did not finalize");
+                const auto state = controller.recording();
+                const auto frames = state["writtenFrames"].toULongLong();
+                require(frames >= 1024 && state["acceptedFrames"].toULongLong() == frames &&
+                            state["overflowFrames"].toULongLong() == 0,
+                        "The WAV retains all accepted frames");
+                const auto wav = inspectStemRecording(path, frames, frames);
+                require(wav["maximum_prefix_or_tail_error"].toDouble() == 0.0,
+                        "The finalized WAV matches every accepted stereo sample");
+                return QJsonObject{{"recording", QJsonObject::fromVariantMap(state)}, {"wav", wav}};
+            };
+            const auto interrupted = QString::fromStdString((output / "generated-interrupted.wav").string());
+            awaitSamples(interrupted);
+            sink.disconnect();
+            wait([&] { return !controller.outputReady() && !controller.error().isEmpty(); },
+                 "Removing the private master did not report output loss");
+            observations["interrupted"] = inspect(interrupted);
+            const auto state = controller.recording();
+            require(state["status"].toString() == "Failed" &&
+                        state["error"].toString().contains("Recording interrupted by audio output failure"),
+                    "Output loss reports an interrupted take even though all accepted frames were saved");
+
+            controller.refreshAudioRouting();
+            wait([&] {
+                cuePorts = stereoSinkPorts(controller, routeCue);
+                return hasStereoPair(cuePorts);
+            }, "Replacement stereo output was not discovered");
+            controller.configureAudioRouting(cuePorts[0], cuePorts[1], {}, {});
+            wait([&] { return !controller.busy() && controller.outputReady() && controller.audioState().playing[0]; },
+                 "Deck A did not resume on the replacement output");
+            const auto normal = QString::fromStdString((output / "generated-recovered.wav").string());
+            awaitSamples(normal);
+            controller.stopRecording();
+            observations["recovered"] = inspect(normal);
+            require(controller.recording()["status"].toString() == "Complete" &&
+                        controller.recording()["error"].toString().isEmpty(),
+                    "A subsequent take on restored output reports a clean explicit stop");
+            controller.shutdown();
+            const QJsonObject result{{"passed", true}, {"checks", checks}, {"observations", observations}};
+            std::cout << QJsonDocument(result).toJson(QJsonDocument::Compact).constData() << '\n';
+            return 0;
+        }
+        const auto initialSessions = controller.completedSessions();
+        controller.configureAudioRouting(masterPorts[0], masterPorts[1], {}, {});
+        require(!controller.busy() && controller.outputReady() && controller.audioState().playing[0] &&
+                    controller.completedSessions() == initialSessions,
+                "Reapplying an identical healthy route retains the playing session");
+        for (bool enabled : {true, false}) {
+            const auto before = controller.audioState();
+            controller.configureAudioRouting(masterPorts[0], masterPorts[1],
+                enabled ? cuePorts[0] : QString{}, enabled ? cuePorts[1] : QString{});
+            require(!controller.busy() && controller.outputReady() &&
+                        controller.completedSessions() == initialSessions,
+                    "A cue-only change leaves the master session ready");
+            wait([&] {
+                const auto state = controller.audioState();
+                const auto routing = controller.audioRouting();
+                return state.playing[0] && state.outputFrame >= before.outputFrame + 1024 &&
+                    routing["cueReady"].toBool() == enabled;
+            }, "Prefader route did not change while output advanced");
+            require(controller.completedSessions() == initialSessions &&
+                        controller.audioState().sourceGeneration[0] == before.sourceGeneration[0],
+                    "A cue-only change preserves the current playback source");
+        }
+        require(QThreadPool::globalInstance()->waitForDone(8000),
+                "Drain earlier workers before ordering recording and output installation");
+        for (const bool stopWhileInstalling : {false, true}) {
+            const auto name = stopWhileInstalling ? "generated-reroute-recording-stop.wav" :
+                                                  "generated-reroute-recording-start.wav";
+            const auto path = QString::fromStdString((output / name).string());
+            const auto sessions = controller.completedSessions();
+            controller.startRecording(QUrl::fromLocalFile(path));
+            {
+                // The WAV open completes first. Block the next global pool
+                // job (installation), then deliver the open acknowledgment.
+                RetirementGate installerGate;
+                rebuildMasterRoute();
+                QCoreApplication::sendPostedEvents(nullptr, QEvent::FutureCallOut);
+                const auto starting = controller.recording();
+                require(controller.busy() && !controller.outputReady() && QFile::exists(path) &&
+                        starting["status"].toString() == "Starting" && starting["active"].toBool() &&
+                        starting["acceptedFrames"].toULongLong() == 0,
+                        "Recording open stays pending while the output rebuild is in flight");
+                if (stopWhileInstalling) controller.stopRecording();
+            }
+            wait([&] {
+                return !controller.busy() && controller.outputReady() && controller.audioState().playing[0];
+            }, "Playback did not resume after the recording-start route rebuild");
+            if (!stopWhileInstalling) {
+                wait([&] {
+                    const auto recording = controller.recording();
+                    return recording["status"].toString() == "Recording" &&
+                        recording["acceptedFrames"].toULongLong() >= 1024;
+                }, "Pending recording did not attach to the rebuilt output");
+                controller.stopRecording();
+            }
+            wait([&] { return !controller.recording()["active"].toBool(); },
+                 "Recording started during rebuild did not finalize");
+            const auto recording = controller.recording();
+            const auto frames = recording["writtenFrames"].toULongLong();
+            require(controller.completedSessions() == sessions + 1 &&
+                    recording["status"].toString() == "Complete" && recording["error"].toString().isEmpty() &&
+                    recording["acceptedFrames"].toULongLong() == frames &&
+                    recording["overflowFrames"].toULongLong() == 0,
+                    "Recording during rebuild drains cleanly on explicit stop");
+            require(stopWhileInstalling ? frames == 0 : frames >= 1024,
+                    "Stop during rebuild writes no audio and a requested recording captures resumed playback");
+        }
+        const auto initialKeyLock = controller.audioState().tempo[0].keyLock;
+        QJsonArray rebuiltTempo;
+        constexpr auto requestedTempo = 5.123;
+        for (const bool keyLock : {false, true}) {
+            if (controller.audioState().tempo[0].keyLock != keyLock) controller.toggleMasterTempo(0);
+            controller.setTempoPercent(0, requestedTempo);
+            wait([&] {
+                const auto state = controller.audioState();
+                return state.playing[0] && !state.buffering[0] && state.tempo[0].keyLock == keyLock &&
+                    state.tempo[0].appliedPercent == requestedTempo &&
+                    state.sourcePosition[0] != std::floor(state.sourcePosition[0]);
+            }, "Prepared tempo did not reach a fractional source position");
+            controller.setPlaying(0, false);
+            wait([&] { return !controller.audioState().playing[0]; }, "Prepared tempo did not pause");
+            const auto before = controller.audioState();
+            require(!before.loops[0].inSet && before.tempo[0].active &&
+                        before.sourcePosition[0] != double(before.sourceFrame[0]),
+                    "The paused prepared deck has a fractional tempo position and no loop");
+            const auto beforeSessions = controller.completedSessions();
+            rebuildMasterRoute();
+            wait([&] { return !controller.busy() && controller.outputReady(); },
+                 "Prepared tempo route did not rebuild");
+            const auto after = controller.audioState();
+            rebuiltTempo.append(QJsonObject{{"key_lock", keyLock},
+                {"before_source_position", before.sourcePosition[0]}, {"after_source_position", after.sourcePosition[0]},
+                {"before_tempo_generation", qint64(before.tempo[0].generation)},
+                {"after_tempo_generation", qint64(after.tempo[0].generation)}});
+            observations["prepared_tempo_route_rebuild"] = rebuiltTempo;
+            require(!after.playing[0] && after.sourcePosition[0] == before.sourcePosition[0] &&
+                        after.tempo[0].generation == before.tempo[0].generation &&
+                        after.tempo[0].keyLock == keyLock && after.tempo[0].percent == requestedTempo &&
+                        controller.completedSessions() == beforeSessions + 1,
+                    "Output rebuild retains the paused prepared tempo processor and exact source position");
+            controller.setPlaying(0, true);
+            wait([&] {
+                const auto state = controller.audioState();
+                return state.playing[0] && state.sourcePosition[0] > after.sourcePosition[0] + 1024;
+            }, "Prepared tempo did not advance from its retained position");
+        }
+        controller.resetTempo(0);
+        if (controller.audioState().tempo[0].keyLock != initialKeyLock) controller.toggleMasterTempo(0);
+        wait([&] {
+            const auto state = controller.audioState();
+            return !state.tempo[0].active && state.tempo[0].keyLock == initialKeyLock;
+        }, "Generated deck did not restore its neutral tempo state");
+        const auto resumedFrame = controller.audioState().sourceFrame[0];
+        wait([&] { return controller.audioState().sourceFrame[0] >= resumedFrame + 1024; },
+             "Wait for the final route restart envelope to finish");
         sink.validate(true);
         wait([&] { return sink.received(0) >= 1024 && sink.received(1) >= 1024; }, "Steady private samples did not arrive");
         require(sinkMatches(), "Steady A sink samples match outside functional-only mode");
@@ -3444,24 +4155,7 @@ int main(int argc, char** argv)
                     {"scope", "Failure-only coherent stored before/after controller snapshots. Catch-time sink atomics are separate asynchronous reads, not the assertion's exact read instant. Received counts are per channel; wrong/zero sample counts sum both channels. No root-cause inference."}};
                 observations["cancelled_preparation_failure"] = detail;
                 controller.shutdown();
-                QJsonArray stoppedTiming;
-                for (const auto& timing : controller.completedTiming()) {
-                    const auto& counters = timing.counters;
-                    stoppedTiming.append(QJsonObject{
-                        {"callbacks", qint64(counters.callbacks)}, {"max_execution_ns", qint64(counters.maxExecutionNs)},
-                        {"deadline_misses", qint64(counters.deadlineMisses)},
-                        {"driver_discontinuities", qint64(counters.graphDiscontinuities)},
-                        {"driver_xrun_recovery_flags", qint64(counters.xrunRecoveryFlags)},
-                        {"graph_quantum_min", qint64(counters.graphQuantumMin)},
-                        {"graph_quantum_max", qint64(counters.graphQuantumMax)},
-                        {"driver_position_observed", counters.graphPositionObserved},
-                        {"capabilities", QJsonObject{{"cycle", timing.capabilities.cycle},
-                            {"discontinuity_flag", qint64(timing.capabilities.discontinuityFlag)},
-                            {"xrun_recovery_flag", qint64(timing.capabilities.xrunRecoveryFlag)}}}});
-                }
-                detail["completed_sessions_after_diagnostic_shutdown"] = qint64(controller.completedSessions());
-                detail["stopped_timing"] = stoppedTiming;
-                detail["stopped_timing_scope"] = "Quiesced totals include callbacks after the assertion. Execution timing does not measure scheduler lateness; unavailable driver flag masks do not establish zero events.";
+                addStoppedTiming(detail, controller);
                 observations["cancelled_preparation_failure"] = detail;
             } catch (const std::exception& diagnostic) {
                 try { observations["cancelled_preparation_diagnostic_error"] = QString::fromUtf8(diagnostic.what()); }
@@ -3547,27 +4241,8 @@ int main(int argc, char** argv)
                 // Preserve the failing sample evidence before intentional cleanup silence.
                 sink.validate(false);
                 controller.shutdown();
-                QJsonArray stoppedTiming;
-                for (const auto& timing : controller.completedTiming()) {
-                    const auto& counters = timing.counters;
-                    stoppedTiming.append(QJsonObject{
-                        {"callbacks", qint64(counters.callbacks)},
-                        {"max_execution_ns", qint64(counters.maxExecutionNs)},
-                        {"deadline_misses", qint64(counters.deadlineMisses)},
-                        {"driver_discontinuities", qint64(counters.graphDiscontinuities)},
-                        {"driver_xrun_recovery_flags", qint64(counters.xrunRecoveryFlags)},
-                        {"graph_quantum_min", qint64(counters.graphQuantumMin)},
-                        {"graph_quantum_max", qint64(counters.graphQuantumMax)},
-                        {"driver_position_observed", counters.graphPositionObserved},
-                        {"capabilities", QJsonObject{
-                            {"cycle", timing.capabilities.cycle},
-                            {"discontinuity_flag", qint64(timing.capabilities.discontinuityFlag)},
-                            {"xrun_recovery_flag", qint64(timing.capabilities.xrunRecoveryFlag)}}}});
-                }
                 auto detail = observations["cue_jump_failure"].toObject();
-                detail["completed_sessions_after_diagnostic_shutdown"] = qint64(controller.completedSessions());
-                detail["stopped_timing"] = stoppedTiming;
-                detail["stopped_timing_scope"] = "Quiesced totals for all completed sessions after failure-only shutdown, including callbacks after the assertion. Execution timing does not measure scheduler lateness; unavailable driver flag masks do not establish zero events.";
+                addStoppedTiming(detail, controller);
                 observations["cue_jump_failure"] = detail;
             } catch (const std::exception& diagnostic) {
                 try { observations["cue_jump_timing_diagnostic_error"] = QString::fromUtf8(diagnostic.what()); }
@@ -3739,7 +4414,7 @@ int main(int argc, char** argv)
         observations["fixture_frames_per_track"] = qint64(fixtureFrames);
         runStemController(output, fixtures.path(), a, b, libraryId, functionalOnly, require, observations);
         runScratchController(output, a, b, require, observations);
-        runEqController(output, a, b, require, observations);
+        runEqController(output, a, b, functionalOnly, require, observations);
         runLiveStemController(output, fixtures.path(), a, functionalOnly, require, observations);
         runLostLiveOwners(fixtures.path(), require, observations);
         passed = true;

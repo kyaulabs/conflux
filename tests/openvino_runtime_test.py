@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Exercise the optional runtime's model and request contracts without its dependencies."""
+
+from contextlib import ExitStack
+from hashlib import sha256
+from inspect import signature
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+from runpy import run_path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+
+RUNTIME = Path(__file__).resolve().parents[1] / "tools/stems/openvino_runtime.py"
+MODULE = run_path(str(RUNTIME))
+
+
+class PackageTest(unittest.TestCase):
+    def test_round_trip_and_rejection(self):
+        graph, weights = b"model", b"weights"
+        pins = {"GRAPH": (len(graph), sha256(graph).hexdigest()),
+                "WEIGHTS": (len(weights), sha256(weights).hexdigest())}
+        pack_model = MODULE["pack_model"]
+        model_bytes = MODULE["model_bytes"]
+        with TemporaryDirectory() as directory, patch.dict(pack_model.__globals__, pins):
+            root = Path(directory)
+            xml, bin_file, packed = (root / name for name in ("model.xml", "model.bin", "model.ovir"))
+            xml.write_bytes(graph)
+            bin_file.write_bytes(weights)
+            pack_model(xml, bin_file, packed)
+            self.assertEqual(model_bytes(packed), (graph, weights))
+            before = packed.read_bytes()
+            with self.assertRaises(FileExistsError):
+                pack_model(xml, bin_file, packed)
+            self.assertEqual(packed.read_bytes(), before)
+            bin_file.write_bytes(b"invalid")
+            absent = root / "invalid.ovir"
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                pack_model(xml, bin_file, absent)
+            self.assertFalse(absent.exists())
+            packed.write_bytes(before + b"extra")
+            with self.assertRaisesRegex(ValueError, "after"):
+                model_bytes(packed)
+
+    def test_loads_weights_into_owning_tensor_and_still_checks_the_package(self):
+        graph, weights = b"model", b"weights"
+        load = MODULE["model_bytes"]
+        pins = {"GRAPH": (len(graph), sha256(graph).hexdigest()),
+                "WEIGHTS": (len(weights), sha256(weights).hexdigest())}
+        tensor = SimpleNamespace(data=bytearray(len(weights)))
+        runtime = SimpleNamespace(Type=SimpleNamespace(u8=object()), Tensor=Mock(return_value=tensor))
+        with TemporaryDirectory() as directory, patch.dict(load.__globals__, pins):
+            packed = Path(directory) / "model.ovir"
+            header = MODULE["MAGIC"] + graph
+            packed.write_bytes(header + weights)
+            self.assertEqual(load(packed, runtime=runtime), (graph, tensor))
+            runtime.Tensor.assert_called_once_with(runtime.Type.u8, [len(weights)])
+            self.assertEqual(tensor.data, weights)
+            for body, error in ((weights[:-1], "ended early"), (b"changes", "does not match"),
+                                (weights + b"extra", "after")):
+                with self.subTest(error=error):
+                    packed.write_bytes(header + body)
+                    with self.assertRaisesRegex(ValueError, error):
+                        load(packed, runtime=runtime)
+
+    def test_help_and_invalid_backend_with_standard_library_only(self):
+        common = [sys.executable, "-S", str(RUNTIME)]
+        help = subprocess.run([*common, "--help"], capture_output=True, check=True, text=True, timeout=5)
+        self.assertIn("--pack-model", help.stdout)
+        self.assertIn("CONFLUX_OPENVINO_CACHE_DIR", help.stdout)
+        error = subprocess.run([*common, "--model", "/unused", "--backend", "vulkan", "--threads", "4"],
+                               capture_output=True, text=True, timeout=5)
+        self.assertEqual(error.returncode, 2)
+        self.assertFalse(error.stdout)
+        self.assertIn("invalid choice", error.stderr)
+
+
+class ProtocolTest(unittest.TestCase):
+    def test_reader(self):
+        read_request = MODULE["read_request"]
+        request = {"id": 1, "input": "/input", "output": "/output"}
+        self.assertEqual(read_request(BytesIO(json.dumps(request).encode()+b"\n")), request)
+        self.assertIsNone(read_request(BytesIO(b'{"command":"quit"}\n')))
+        self.assertIsNone(read_request(BytesIO(b"")))
+        for invalid in (json.dumps(request).encode(),
+                        json.dumps(request | {"input": "relative"}).encode()+b"\n",
+                        json.dumps(request | {"id": True}).encode()+b"\n",
+                        b" " * (MODULE["REQUEST_LIMIT"]+1) + b"\n"):
+            with self.subTest(invalid=invalid[:64]):
+                with self.assertRaises(ValueError):
+                    read_request(BytesIO(invalid))
+
+    def test_cancel_pipe_binds_messages_to_the_exact_inference_request(self):
+        cancellable_infer = MODULE["cancellable_infer"]
+        inputs, port = {"audio": object()}, object()
+        with ExitStack() as cleanup:
+            reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            cleanup.callback(os.close, reader)
+            cleanup.callback(os.close, writer)
+            os.write(writer, (1).to_bytes(8, "little"))
+            completed = Mock()
+            completed.wait_for.side_effect = [False, True]
+            self.assertEqual(cancellable_infer(completed, reader, 2, inputs, {"audio": port}),
+                             {port: completed.get_tensor.return_value.data})
+            completed.cancel.assert_not_called()
+
+            def cancel_during_wait(request_id, *, ready=False):
+                def wait(_timeout):
+                    os.write(writer, request_id.to_bytes(8, "little"))
+                    return ready
+                return wait
+
+            cancelled = Mock()
+            cancelled.wait_for.side_effect = cancel_during_wait(3)
+            cancelled.wait.side_effect = RuntimeError("Infer Request was canceled\n")
+            self.assertIsNone(cancellable_infer(cancelled, reader, 3, inputs, {"audio": port}))
+            cancelled.start_async.assert_called_once_with(inputs, share_inputs=True)
+            cancelled.cancel.assert_called_once_with()
+            cancelled.get_tensor.assert_not_called()
+
+            cancelled.wait_for.side_effect = cancel_during_wait(4)
+            cancelled.wait.side_effect = RuntimeError("unexpected model error")
+            with self.assertRaisesRegex(RuntimeError, "unexpected model error"):
+                cancellable_infer(cancelled, reader, 4, inputs, {"audio": port})
+
+            finished = Mock()
+            finished.wait_for.side_effect = cancel_during_wait(5, ready=True)
+            self.assertIsNone(cancellable_infer(finished, reader, 5, inputs, {"audio": port}))
+            finished.cancel.assert_not_called()
+            finished.get_tensor.assert_not_called()
+
+            # A late duplicate for request 5 must not discard request 6.
+            self.assertEqual(cancellable_infer(finished, reader, 6, inputs, {"audio": port}),
+                             {port: finished.get_tensor.return_value.data})
+            finished.cancel.assert_not_called()
+
+    def test_cancelled_request_skips_reading_and_transforming_audio(self):
+        infer = MODULE["infer"]
+        transform, compiled, inference = Mock(), Mock(), Mock()
+        request = {"id": 2, "input": "/unused/input", "output": "/unused/output"}
+        with ExitStack() as cleanup:
+            reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            cleanup.callback(os.close, reader)
+            cleanup.callback(os.close, writer)
+            os.write(writer, (1).to_bytes(8, "little") + (2).to_bytes(8, "little"))
+            with patch.dict(infer.__globals__, {"send": Mock()}) as runtime:
+                infer(transform, compiled, {}, request, (inference, reader))
+                runtime["send"].assert_called_once_with(event="cancelled", id=2)
+            transform.graph_inputs.assert_not_called()
+            transform.graph_output.assert_not_called()
+            inference.start_async.assert_not_called()
+            compiled.assert_not_called()
+
+    def test_cancelled_request_skips_dispatch_and_the_next_request_runs(self):
+        cancellable_infer = MODULE["cancellable_infer"]
+        inference, port = Mock(), object()
+        inputs = {"audio": object()}
+        outputs = {"audio": port}
+        with ExitStack() as cleanup:
+            reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            cleanup.callback(os.close, reader)
+            cleanup.callback(os.close, writer)
+            os.write(writer, (1).to_bytes(8, "little") + (2).to_bytes(8, "little"))
+            self.assertIsNone(cancellable_infer(inference, reader, 2, inputs, outputs))
+            inference.start_async.assert_not_called()
+            inference.cancel.assert_not_called()
+            inference.get_tensor.assert_not_called()
+
+            inference.wait_for.return_value = True
+            self.assertEqual(cancellable_infer(inference, reader, 3, inputs, outputs),
+                             {port: inference.get_tensor.return_value.data})
+            inference.start_async.assert_called_once_with(inputs, share_inputs=True)
+            inference.cancel.assert_not_called()
+
+    def test_runtime_cache_identity_changes_with_dependencies(self):
+        revision = MODULE["runtime_revision"]
+        expected = revision("ov1", "np1")
+        self.assertRegex(expected, r"^[0-9a-f]{40}$")
+        self.assertEqual(expected, revision("ov1", "np1"))
+        self.assertNotEqual(expected, revision("ov2", "np1"))
+        self.assertNotEqual(expected, revision("ov1", "np2"))
+
+
+class TransformTest(unittest.TestCase):
+    def test_transform_buffers_clear_between_requests(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("NumPy is not installed")
+        if "out" not in signature(np.fft.rfft).parameters:
+            self.skipTest("OpenVINO audio transforms require NumPy's FFT output buffers")
+
+        transform = MODULE["AudioTransform"](np)
+        signal = np.zeros((MODULE["FRAMES"], 2), dtype=np.float32)
+        signal[0, 0] = 0.5
+        signal[-1, 1] = -0.75
+        inputs, normalization = transform.graph_inputs(signal)
+        original = {role: samples.copy() for role, samples in inputs.items()}
+        original_normalization = tuple(normalization)
+
+        # Reconstruct while the input scratch still contains a nonzero
+        # Nyquist bin. Only stem zero should have audio in either channel.
+        freq = np.zeros(MODULE["FREQ_SHAPE"], dtype=np.float32)
+        time = np.zeros(MODULE["TIME_SHAPE"], dtype=np.float32)
+        freq[0, 0, 1, 10] = 1
+        time[0, 1, 0] = .25
+        output = transform.graph_output(freq, time, np.array([0, 1, 0, 1], dtype=np.float32))
+        self.assertTrue(np.any(output[0, :, 0]))
+        np.testing.assert_array_equal(output[0, :, 1], time[0, 1])
+        self.assertFalse(np.any(output[1:]))
+        for role, samples in inputs.items():
+            np.testing.assert_array_equal(samples, original[role])
+        saved = output.copy()
+
+        silence, silent_normalization = transform.graph_inputs(np.zeros_like(signal))
+        for samples in silence.values():
+            self.assertFalse(np.any(samples))
+        self.assertTrue(all(value == 0 for value in silent_normalization))
+        self.assertFalse(np.any(transform.graph_output(freq, time, silent_normalization)))
+        np.testing.assert_array_equal(output, saved)
+
+        repeated, normalization = transform.graph_inputs(signal)
+        for role, samples in repeated.items():
+            np.testing.assert_array_equal(samples, original[role])
+        self.assertEqual(tuple(normalization), original_normalization)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -17,12 +17,13 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools.stems import service
-from tools.stems.worker import CHANNELS, HOP, RATE, STEMS, WINDOW
+from tools.stems import service, worker as stem_worker
+from tools.stems.worker import CHANNELS, HOP, OVERLAP, RATE, STEMS, WINDOW, StemWorker
 
 WORKER_PHASES = ("source_read_ms", "request_ms", "overlap_ms")
 NATIVE_PHASES = ("elapsed_ms", "inference_wall_ms", "inference_cpu_ms", "frontend_ms", "graph_ms",
@@ -153,7 +154,8 @@ class FakeWorker:
 
 
 class Harness:
-    def __init__(self, case, frames=17, configure=None, limits=None, prefill_output=False):
+    def __init__(self, case, frames=17, configure=None, limits=None, prefill_output=False,
+                 worker_factory=FakeWorker, replay=False):
         self.case = case
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
@@ -183,7 +185,7 @@ class Harness:
                 pass
 
         def factory(*args, **kwargs):
-            worker = FakeWorker(*args, **kwargs)
+            worker = worker_factory(*args, **kwargs)
             self.workers.append(worker)
             self.factory_created.set()
             if configure:
@@ -194,7 +196,7 @@ class Harness:
             try:
                 self.result = service.serve_f32(self.source, self.directory, self.runtime, self.model,
                     limits=limits or replace(service.ServiceLimits(), max_seconds=15), stop=self.stop,
-                    input_fd=self.input_read, output_fd=self.output_write, _worker_factory=factory)
+                    input_fd=self.input_read, output_fd=self.output_write, _worker_factory=factory, replay=replay)
             except BaseException as error:
                 self.error = error
             finally:
@@ -367,6 +369,54 @@ class ServiceTest(unittest.TestCase):
                 harness.event("accepted", identifier=harness.ack(chunk))
                 harness.close_clean()
 
+    def test_cached_inference_wire_timing_has_no_native_phases(self):
+        for conflicting in (False, True):
+            with self.subTest(conflicting=conflicting):
+                def mutate(event):
+                    if event.get("event") == "chunk":
+                        event.update(inference_reused=True, overlap_ms=.25)
+                        if not conflicting:
+                            event.pop("request_ms")
+
+                harness = Harness(self, configure=lambda worker: setattr(worker, "mutate", mutate)).start()
+                harness.event("ready")
+                harness.event("accepted", identifier=harness.send("load", frame=0))
+                if conflicting:
+                    harness.finish(error=True)
+                    self.assertFalse(any(event.get("event") == "chunk" for event in harness.remaining()))
+                else:
+                    chunk = harness.event("chunk")
+                    self.assertIs(chunk["inference_reused"], True)
+                    self.assertEqual(chunk["overlap_ms"], .25)
+                    self.assertNotIn("native_timings", chunk)
+                    self.assertNotIn("request_ms", chunk)
+                    harness.event("accepted", identifier=harness.ack(chunk))
+                    harness.close_clean()
+
+    def test_cached_preroll_request_is_bound_to_first_overlap_lease(self):
+        for frame, predecessor, valid in ((HOP + 17, 2, True),
+                                          (HOP + 17, 1, False),
+                                          (HOP + OVERLAP, 2, False)):
+            with self.subTest(frame=frame, predecessor=predecessor):
+                def mutate(event):
+                    if event["event"] == "chunk":
+                        event.update(inference_reused=True, overlap_ms=.25, preroll_request_id=predecessor)
+                        event.pop("request_ms")
+
+                harness = Harness(self, frames=frame + 17,
+                                  configure=lambda worker: setattr(worker, "mutate", mutate)).start()
+                harness.event("ready")
+                harness.event("accepted", identifier=harness.send("load", frame=frame))
+                if valid:
+                    chunk = harness.event("chunk")
+                    self.assert_chunk(harness, chunk, frame, 17, True)
+                    self.assertEqual(chunk["preroll_request_id"], predecessor)
+                    harness.event("accepted", identifier=harness.ack(chunk))
+                    harness.close_clean()
+                else:
+                    harness.finish(error=True)
+                    self.assertFalse(any(event["event"] == "chunk" for event in harness.remaining()))
+
     def test_invalid_recognized_phase_timings_never_publish(self):
         for key in WORKER_PHASES + ("hop_service_ms",) + NATIVE_PHASES:
             for value in (True, "1", float("nan"), float("inf"), -float("inf"), -0.125):
@@ -520,6 +570,984 @@ class ServiceTest(unittest.TestCase):
         harness.event("accepted", identifier=harness.ack(chunk))
         harness.close_clean()
 
+    def test_queued_latest_seek_does_not_wait_between_obsolete_events(self):
+        class BurstWorker(FakeWorker):
+            def seek(self, frame):
+                generation = super().seek(frame)
+                # The real worker retains old telemetry across a seek.
+                self.events.extendleft(({"event": "discarded", "generation": generation - 1},
+                                        {"event": "control", "generation": generation}))
+                return generation
+
+        harness = Harness(self, 64, worker_factory=BurstWorker)
+        waits = []
+        step = service._Wire.step
+
+        def observe(wire, timeout):
+            if timeout and not wire.output and harness.workers[0].events:
+                waits.append(timeout)
+            step(wire, timeout)
+
+        with patch.object(service._Wire, "step", observe):
+            harness.start()
+            harness.event("ready")
+            harness.event("accepted", identifier=harness.send("load", frame=0))
+            original = harness.event("chunk")
+            harness.event("accepted", identifier=harness.send("seek", frame=17))
+            current = harness.event("chunk")
+            self.assertEqual(current["generation"], 2)
+            self.assert_chunk(harness, current, 17, 47, True)
+            self.assert_chunk(harness, original, 0, 64, True)
+            for chunk in (original, current):
+                harness.event("accepted", identifier=harness.ack(chunk))
+            harness.close_clean()
+        self.assertEqual(waits, [])
+
+    def test_pinned_f32_source_is_not_read_again_before_first_window(self):
+        class Backend:
+            def start(self):
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                return np.repeat(samples[None], len(STEMS), axis=0), {"elapsed_ms": 1.0}
+
+            def close(self):
+                pass
+
+        def worker_factory(*args, **kwargs):
+            kwargs["_backend_factory"] = lambda *_: Backend()
+            return StemWorker(*args, **kwargs)
+
+        start = HOP + OVERLAP + 9
+        harness = Harness(self, frames=start + 14, worker_factory=worker_factory)
+        with patch.object(stem_worker, "_open_f32", wraps=stem_worker._open_f32) as open_f32:
+            harness.start()
+            identity = digest(harness.source)
+            self.assertEqual(harness.event("ready")["source"]["sha256"], identity)
+            load = harness.event("accepted", identifier=harness.send("load", frame=start))
+            chunk = harness.event("chunk")
+            self.assertEqual((chunk["generation"], chunk["source_id"], chunk["frame_start"], chunk["frames"]),
+                             (load["generation"], identity, start, 14))
+            samples = np.fromfile(harness.directory / chunk["file"], dtype="<f4").reshape(len(STEMS), 14, CHANNELS)
+            np.testing.assert_allclose(samples, np.broadcast_to(harness.audio[start:], samples.shape), atol=2e-7)
+            harness.event("accepted", identifier=harness.ack(chunk))
+            self.assertEqual(harness.event("complete")["generation"], load["generation"])
+            self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+            open_f32.assert_called_once()
+
+    def test_cold_seek_recovers_after_superseded_native_failure(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        class Backend:
+            def __init__(self, failing):
+                self.failing = failing
+                self.closed = False
+
+            def start(self):
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                if self.failing:
+                    entered.set()
+                    if not release.wait(4):
+                        raise TimeoutError("test did not release obsolete inference")
+                    raise RuntimeError("obsolete native inference failed")
+                return np.repeat(samples[None], len(STEMS), axis=0), {"elapsed_ms": 1.0}
+
+            def close(self):
+                self.closed = True
+
+            def abort(self):
+                release.set()
+
+        original, replacement = Backend(True), Backend(False)
+        backends = iter((original, replacement))
+
+        def worker_factory(*args, **kwargs):
+            kwargs["_backend_factory"] = lambda *_: next(backends)
+            return StemWorker(*args, **kwargs)
+
+        harness = Harness(self, frames=31, worker_factory=worker_factory).start()
+        harness.event("ready")
+        load = harness.event("accepted", identifier=harness.send("load", frame=0))
+        first_ready = harness.event("runtime")
+        self.assertTrue(entered.wait(3))
+        seek = harness.event("accepted", identifier=harness.send("seek", frame=7))
+        release.set()
+        restarted = harness.event("runtime")
+        self.assertEqual(restarted["worker_generation"], seek["generation"])
+        self.assertEqual(restarted["replaces_generation"], load["generation"])
+        self.assertEqual(restarted["ready"], first_ready["ready"])
+        self.assertTrue(original.closed)
+        chunk = harness.event("chunk")
+        self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["frames"]),
+                         (seek["generation"], 7, 24))
+        self.assertNotIn("inference_reused", chunk)
+        samples = np.fromfile(harness.directory / chunk["file"], dtype="<f4").reshape(4, 24, 2)
+        np.testing.assert_allclose(samples, np.broadcast_to(harness.audio[7:], samples.shape), atol=2e-7)
+        harness.event("accepted", identifier=harness.ack(chunk))
+        self.assertEqual(harness.event("complete")["generation"], seek["generation"])
+        self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+        self.assertTrue(replacement.closed)
+        self.assertFalse(any(event.get("event") in ("chunk", "error") for event in harness.remaining()))
+
+    def test_obsolete_preroll_fault_keeps_completed_seek_target(self):
+        release_target, release_preroll = threading.Event(), threading.Event()
+
+        class Backend:
+            def __init__(self, inject_fault=False):
+                self.inject_fault = inject_fault
+                self.calls = []
+                self.closed = False
+
+            def start(self):
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                self.calls.append(request_id)
+                if self.inject_fault:
+                    release = release_target if request_id == 1 else release_preroll
+                    if not release.wait(4):
+                        raise TimeoutError("test did not release native inference")
+                    if request_id == 2:
+                        raise RuntimeError("obsolete preroll failed")
+                return np.stack((samples, -samples, samples[:, ::-1], samples * np.float32(0.25))), {
+                    "elapsed_ms": 1.0}
+
+            def close(self):
+                self.closed = True
+
+            def abort(self):
+                release_target.set()
+                release_preroll.set()
+
+        def start_service(*backends):
+            instances = iter(backends)
+
+            def factory(*args, **kwargs):
+                kwargs["_backend_factory"] = lambda *_: next(instances)
+                return StemWorker(*args, **kwargs)
+
+            harness = Harness(self, frames=HOP + OVERLAP + 137, worker_factory=factory).start()
+            harness.event("ready")
+            return harness
+
+        frame = HOP + 37
+        reference = start_service(Backend())
+        reference.event("accepted", identifier=reference.send("load", frame=frame))
+        reference_chunk = reference.event("chunk")
+        expected = (reference.directory / reference_chunk["file"]).read_bytes()
+        reference.event("accepted", identifier=reference.ack(reference_chunk))
+        reference.event("complete")
+        reference.close_clean()
+
+        original, replacement = Backend(True), Backend()
+        harness = start_service(original, replacement)
+        self.addCleanup(original.abort)
+        target = harness.event("accepted", identifier=harness.send("load", frame=HOP + OVERLAP))
+        initial = harness.event("runtime")
+        first_request = harness.event("started")
+        self.assertEqual((first_request["generation"], first_request["window_start_frame"]),
+                         (target["generation"], HOP))
+
+        obsolete = harness.event("accepted", identifier=harness.send("seek", frame=HOP + 17))
+        release_target.set()
+        preroll = harness.event("started")
+        self.assertEqual((preroll["generation"], preroll["window_start_frame"], preroll["preroll"]),
+                         (obsolete["generation"], 0, True))
+
+        current = harness.event("accepted", identifier=harness.send("seek", frame=frame))
+        release_preroll.set()
+        restarted = harness.event("runtime")
+        self.assertEqual((restarted["worker_generation"], restarted["replaces_generation"], restarted["ready"]),
+                         (current["generation"], obsolete["generation"], initial["ready"]))
+        self.assertTrue(original.closed)
+
+        chunk = harness.event("chunk")
+        self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["final"]),
+                         (current["generation"], frame, True))
+        self.assertEqual((harness.directory / chunk["file"]).read_bytes(), expected)
+        self.assertEqual(chunk["sha256"], hashlib.sha256(expected).hexdigest())
+        harness.event("accepted", identifier=harness.ack(chunk))
+        self.assertEqual(harness.event("complete")["generation"], current["generation"])
+        self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+        self.assertTrue(replacement.closed)
+        self.assertFalse(any(item["event"] in ("chunk", "error") for item in harness.remaining()))
+        self.assertEqual((chunk["request_id"], original.calls, replacement.calls), (1, [1, 2], [3]))
+
+    def test_repeat_seek_serves_completed_obsolete_window_while_native_request_waits(self):
+        entered = {index: threading.Event() for index in (2, 3)}
+        release = {index: threading.Event() for index in entered}
+
+        class Backend:
+            def __init__(self, blocked):
+                self.blocked = blocked
+                self.calls = []
+                self.closed = False
+
+            def start(self):
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                self.calls.append(request_id)
+                if self.blocked and request_id in entered:
+                    entered[request_id].set()
+                    if not release[request_id].wait(6):
+                        raise TimeoutError("test did not release native inference")
+                return np.stack((samples, -samples, samples[:, ::-1], samples * np.float32(0.25))), {
+                    "elapsed_ms": 1.0}
+
+            def close(self):
+                self.closed = True
+
+            def abort(self):
+                for pending in release.values():
+                    pending.set()
+
+        def start_service(backend):
+            def worker_factory(*args, **kwargs):
+                kwargs["_backend_factory"] = lambda *_: backend
+                return StemWorker(*args, **kwargs)
+
+            harness = Harness(self, frames=3 * HOP + 137, worker_factory=worker_factory).start()
+            harness.event("ready")
+            loaded = harness.event("accepted", identifier=harness.send("load", frame=0))
+            harness.event("runtime")
+            first = harness.event("chunk")
+            self.assertEqual((first["generation"], first["frame_start"], first["frames"]),
+                             (loaded["generation"], 0, HOP))
+            harness.event("accepted", identifier=harness.ack(first))
+            return harness, loaded, first
+
+        offset = HOP + OVERLAP
+        reference, _, _ = start_service(Backend(False))
+        second = reference.event("chunk")
+        self.assertEqual((second["frame_start"], second["frames"]), (HOP, HOP))
+        samples = np.fromfile(reference.directory / second["file"], dtype="<f4").reshape(4, HOP, CHANNELS)
+        expected = samples[:, OVERLAP:].tobytes()
+        reference.event("accepted", identifier=reference.ack(second))
+        reference.close_clean()
+
+        backend = Backend(True)
+        try:
+            harness, loaded, first = start_service(backend)
+            self.assertTrue(entered[2].wait(3))
+            farther = harness.event("accepted", identifier=harness.send("seek", frame=2 * HOP + OVERLAP))
+            release[2].set()
+            self.assertTrue(entered[3].wait(3))
+
+            latest = harness.event("accepted", identifier=harness.send("seek", frame=offset))
+            chunk = harness.event("chunk", timeout=2)
+            self.assertEqual([loaded["generation"], farther["generation"], latest["generation"]],
+                             [1, 2, 3])
+            self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["frames"]),
+                             (latest["generation"], offset, HOP - OVERLAP))
+            self.assertEqual((chunk["source_id"], chunk["model_id"]), (first["source_id"], first["model_id"]))
+            self.assertGreater(chunk["sequence"], first["sequence"])
+            self.assertEqual(chunk["request_id"], 2)
+            self.assertTrue(chunk["inference_reused"])
+            self.assertNotIn("native_timings", chunk)
+            self.assertEqual(backend.calls, [1, 2, 3])
+            self.assertFalse(release[3].is_set())
+            self.assertEqual((harness.directory / chunk["file"]).read_bytes(), expected)
+            self.assertEqual(chunk["sha256"], hashlib.sha256(expected).hexdigest())
+            harness.event("accepted", identifier=harness.ack(chunk))
+            self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+            self.assertTrue(backend.closed)
+        finally:
+            backend.abort()
+
+    def test_unrelated_native_fault_does_not_invalidate_published_seek_prefix(self):
+        self._obsolete_native_fault_after_published_seek_prefix(3 * HOP + OVERLAP)
+
+    def test_matching_native_fault_does_not_invalidate_published_seek_prefix(self):
+        self._obsolete_native_fault_after_published_seek_prefix(2 * HOP + OVERLAP)
+
+    def _obsolete_native_fault_after_published_seek_prefix(self, obsolete_frame):
+        entered = {request: threading.Event() for request in (2, 3)}
+        release = {request: threading.Event() for request in entered}
+        for event in release.values():
+            self.addCleanup(event.set)
+
+        class Backend:
+            def __init__(self, inject):
+                self.inject = inject
+                self.calls = []
+                self.closed = False
+
+            def start(self):
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                self.calls.append(request_id)
+                if self.inject and request_id in entered:
+                    entered[request_id].set()
+                    if not release[request_id].wait(6):
+                        raise TimeoutError("test did not release native request")
+                    if request_id == 3:
+                        raise RuntimeError("obsolete native successor request failed")
+                return np.repeat(samples[None], len(STEMS), axis=0), {"elapsed_ms": 1.0}
+
+            def close(self):
+                self.closed = True
+
+            def abort(self):
+                for event in release.values():
+                    event.set()
+
+        original, replacement = Backend(True), Backend(False)
+        backends = iter((original, replacement))
+
+        def factory(*args, **kwargs):
+            kwargs["_backend_factory"] = lambda *_: next(backends)
+            return StemWorker(*args, **kwargs)
+
+        frames = 3 * HOP + OVERLAP + 137
+        offset = HOP + OVERLAP
+        harness = Harness(self, frames=frames, worker_factory=factory).start()
+        try:
+            harness.event("ready")
+            harness.event("accepted", identifier=harness.send("load", frame=0))
+            initial_runtime = harness.event("runtime")
+            harness.event("source")
+            first = harness.event("chunk")
+            harness.event("accepted", identifier=harness.ack(first))
+            self.assertTrue(entered[2].wait(3))
+
+            obsolete = harness.event("accepted", identifier=harness.send("seek", frame=obsolete_frame))
+            release[2].set()
+            self.assertTrue(entered[3].wait(3))
+            self.assertEqual(harness.event("source")["generation"], obsolete["generation"])
+
+            current = harness.event("accepted", identifier=harness.send("seek", frame=offset))
+            generation = current["generation"]
+            source = harness.event("source")
+            prefix = harness.event("chunk")
+            self.assertEqual((source["generation"], prefix["generation"], prefix["frame_start"], prefix["frames"]),
+                             (generation, generation, offset, HOP - OVERLAP))
+            self.assertEqual(prefix["request_id"], 2)
+            self.assertTrue(prefix["inference_reused"])
+            self.assertFalse(release[3].is_set())
+
+            def verify_samples(chunk, start, end):
+                leaf = harness.directory / chunk["file"]
+                self.assertEqual(digest(leaf), chunk["sha256"])
+                data = np.fromfile(leaf, dtype="<f4")
+                samples = data.reshape(len(STEMS), end - start, CHANNELS)
+                expected = np.broadcast_to(harness.audio[start:end], samples.shape)
+                np.testing.assert_allclose(samples, expected, atol=5e-7, rtol=0)
+                return samples
+
+            verify_samples(prefix, offset, 2 * HOP)
+            # Keep the prefix lease outstanding across runtime replacement.
+            release[3].set()
+            restarted = harness.event("runtime")
+            self.assertEqual((restarted["worker_generation"], restarted["replaces_generation"]),
+                             (generation, obsolete["generation"]))
+            self.assertEqual(restarted["ready"], initial_runtime["ready"])
+            self.assertTrue(original.closed)
+            verify_samples(prefix, offset, 2 * HOP)
+            harness.event("accepted", identifier=harness.ack(prefix))
+            resumed_digests = {}
+            for start, end, request in ((2 * HOP, 3 * HOP, 4), (3 * HOP, frames, 5)):
+                chunk = harness.event("chunk")
+                self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["request_id"]),
+                                 (generation, start, request))
+                self.assertNotIn("inference_reused", chunk)
+                verify_samples(chunk, start, end)
+                resumed_digests[start] = chunk["sha256"]
+                harness.event("accepted", identifier=harness.ack(chunk))
+            self.assertEqual(harness.event("complete")["generation"], generation)
+
+            # Rewind into the overlap after the replacement is active. The
+            # original opening tail and the first cached window are still
+            # valid. Compare the already leased suffix by its exact bytes.
+            anchor = HOP + OVERLAP // 2
+            rewind = harness.event("accepted", identifier=harness.send("seek", frame=anchor))
+            self.assertEqual(harness.event("source")["generation"], rewind["generation"])
+            for start, end, request in ((anchor, 2 * HOP, 2), (2 * HOP, 3 * HOP, 4), (3 * HOP, frames, 5)):
+                chunk = harness.event("chunk")
+                self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["request_id"]),
+                                 (rewind["generation"], start, request))
+                self.assertTrue(chunk["inference_reused"])
+                samples = verify_samples(chunk, start, end)
+                if start == anchor:
+                    suffix = samples[:, offset - anchor:].tobytes()
+                    self.assertEqual(hashlib.sha256(suffix).hexdigest(), prefix["sha256"])
+                else:
+                    self.assertEqual(chunk["sha256"], resumed_digests[start])
+                harness.event("accepted", identifier=harness.ack(chunk))
+            self.assertEqual(harness.event("complete")["generation"], rewind["generation"])
+            self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+            self.assertTrue(replacement.closed)
+            self.assertFalse(any(item["event"] in ("source", "error") for item in harness.remaining()))
+            self.assertEqual((original.calls, replacement.calls), ([1, 2, 3], [4, 5]))
+        finally:
+            original.abort()
+
+    def test_finalized_rewind_reuses_exact_leases_beyond_the_weighted_window_cache(self):
+        calls = []
+
+        class Backend:
+            def start(self):
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                calls.append(request_id)
+                return np.repeat(samples[None], len(STEMS), axis=0), {"elapsed_ms": 1.0}
+
+            def close(self):
+                pass
+
+        def factory(*args, **kwargs):
+            return StemWorker(*args, **(kwargs | {"_backend_factory": lambda *_: Backend()}))
+
+        windows = 13
+        frames = windows * HOP - 137
+        trim = 17
+        target = HOP + trim
+        harness = Harness(self, frames=frames, worker_factory=factory).start()
+        harness.event("ready")
+        load = harness.event("accepted", identifier=harness.send("load", frame=0))
+        harness.event("runtime")
+        harness.event("source")
+        expected = []
+        for index in range(windows):
+            initial = harness.event("chunk")
+            self.assertEqual((initial["generation"], initial["frame_start"], initial["request_id"]),
+                             (load["generation"], index * HOP, index + 1))
+            path = harness.directory / initial["file"]
+            if index == 1:
+                samples = np.fromfile(path, dtype="<f4").reshape(len(STEMS), HOP, CHANNELS)
+                expected.append(hashlib.sha256(samples[:, trim:].tobytes()).hexdigest())
+            elif index > 1:
+                expected.append(initial["sha256"])
+            harness.event("accepted", identifier=harness.ack(initial))
+        self.assertEqual(harness.event("complete")["generation"], load["generation"])
+
+        rewind = harness.event("accepted", identifier=harness.send("seek", frame=target))
+        for index, checksum in enumerate(expected, start=1):
+            chunk = harness.event("chunk")
+            self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["request_id"]),
+                             (rewind["generation"], max(target, index * HOP), index + 1))
+            self.assertTrue(chunk["inference_reused"])
+            self.assertEqual(digest(harness.directory / chunk["file"]), checksum)
+            harness.event("accepted", identifier=harness.ack(chunk))
+        self.assertEqual(harness.event("complete")["generation"], rewind["generation"])
+        self.assertEqual(calls, list(range(1, windows + 1)))
+
+        harness.event("accepted", identifier=harness.send("cancel"))
+        restart = harness.event("accepted", identifier=harness.send("seek", frame=target))
+        fresh = harness.event("chunk")
+        self.assertEqual((fresh["generation"], fresh["frame_start"], fresh["request_id"]),
+                         (restart["generation"], target, windows + 2))
+        self.assertNotIn("inference_reused", fresh)
+        self.assertEqual(digest(harness.directory / fresh["file"]), expected[0])
+        tail_start = (windows - 1) * HOP
+        jump = harness.event("accepted", identifier=harness.send("seek", frame=tail_start))
+        harness.event("accepted", identifier=harness.ack(fresh))
+        while True:
+            tail = harness.event("chunk")
+            harness.event("accepted", identifier=harness.ack(tail))
+            if tail["generation"] == jump["generation"]:
+                break
+        self.assertEqual((tail["frame_start"], tail["sha256"]), (tail_start, expected[-1]))
+        self.assertEqual(harness.event("complete")["generation"], jump["generation"])
+
+        back = harness.event("accepted", identifier=harness.send("seek", frame=target))
+        cached = harness.event("chunk")
+        self.assertEqual((cached["generation"], cached["frame_start"], cached["request_id"]),
+                         (back["generation"], target, fresh["request_id"]))
+        self.assertTrue(cached["inference_reused"])
+        self.assertEqual(digest(harness.directory / cached["file"]), expected[0])
+        harness.event("accepted", identifier=harness.ack(cached))
+        harness.close_clean()
+
+    def test_rewind_retains_earlier_completed_hops_when_cache_has_room(self):
+        calls = []
+
+        class Backend:
+            def start(self):
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                calls.append(request_id)
+                return np.repeat(samples[None], len(STEMS), axis=0), {}
+
+            def close(self):
+                pass
+
+        def factory(*args, **kwargs):
+            return StemWorker(*args, **(kwargs | {"_backend_factory": lambda *_: Backend()}))
+
+        windows = 8
+        tail = (windows - 1) * HOP
+        target = 2 * HOP + 17
+        harness = Harness(self, frames=windows * HOP - 137, worker_factory=factory).start()
+        harness.event("ready")
+        load = harness.event("accepted", identifier=harness.send("load", frame=tail))
+        last = harness.event("chunk")
+        self.assertEqual((last["generation"], last["frame_start"]), (load["generation"], tail))
+        harness.event("accepted", identifier=harness.ack(last))
+        self.assertEqual(harness.event("complete")["generation"], load["generation"])
+
+        def rewind():
+            control = harness.event("accepted", identifier=harness.send("seek", frame=target))
+            received = []
+            for index in range(2, windows):
+                chunk = harness.event("chunk")
+                self.assertEqual((chunk["generation"], chunk["frame_start"]),
+                                 (control["generation"], max(target, index * HOP)))
+                checksum = digest(harness.directory / chunk["file"])
+                self.assertEqual(checksum, chunk["sha256"])
+                received.append((chunk["request_id"], checksum))
+                harness.event("accepted", identifier=harness.ack(chunk))
+            self.assertEqual(harness.event("complete")["generation"], control["generation"])
+            return received
+
+        first = rewind()
+        self.assertEqual(first[-1], (last["request_id"], last["sha256"]))
+        previous_calls = calls.copy()
+        second = rewind()
+        self.assertEqual([checksum for _, checksum in first], [checksum for _, checksum in second])
+        self.assertEqual(calls, previous_calls)
+        self.assertEqual(second, first)
+        self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+
+    def test_seek_keeps_verified_pcm_around_earlier_fault_reporting(self):
+        for report_queued in (False, True):
+            with self.subTest(report_queued=report_queued):
+                self._seek_at_earlier_fault_delivery(report_queued)
+
+    def _seek_at_earlier_fault_delivery(self, report_queued):
+        begin_fault, fault_received, report_pending, finish_fault = (threading.Event() for _ in range(4))
+        start_replacement, allow_replacement = threading.Event(), threading.Event()
+        original_calls, replacement_calls = [], []
+
+        class Backend:
+            def __init__(self, calls):
+                self.calls = calls
+                self.closed = False
+
+            def start(self):
+                if self.calls is replacement_calls:
+                    start_replacement.set()
+                    if not allow_replacement.wait(6):
+                        raise TimeoutError("test did not release replacement startup")
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                self.calls.append(request_id)
+                if request_id == 3:
+                    if not begin_fault.wait(6):
+                        raise TimeoutError("test did not start the fault")
+                    raise RuntimeError("injected failure before seek")
+                return np.repeat(samples[None], len(STEMS), axis=0), {"elapsed_ms": 1.0}
+
+            def close(self):
+                self.closed = True
+
+            def abort(self):
+                begin_fault.set()
+                finish_fault.set()
+                allow_replacement.set()
+
+        class HoldFaultWorker(StemWorker):
+            def _wait_inference(self, *args, **kwargs):
+                try:
+                    return super()._wait_inference(*args, **kwargs)
+                except RuntimeError as error:
+                    if str(error) == "injected failure before seek":
+                        fault_received.set()
+                        if not report_queued and not finish_fault.wait(6):
+                            raise TimeoutError("test did not release the already received fault") from error
+                    raise
+
+            def _drop_runtime(self, **kwargs):
+                if report_queued and fault_received.is_set() and not finish_fault.is_set():
+                    report_pending.set()
+                    if not finish_fault.wait(6):
+                        raise TimeoutError("test did not finish native fault cleanup")
+                return super()._drop_runtime(**kwargs)
+
+            def poll(self, timeout=0):
+                # Delay the service pickup of the queued error so its seek
+                # command can reach the worker before it consumes the error.
+                if report_queued and fault_received.is_set() and not finish_fault.is_set():
+                    return None
+                return super().poll(timeout)
+
+        original, replacement = Backend(original_calls), Backend(replacement_calls)
+        backends = iter((original, replacement))
+
+        def factory(*args, **kwargs):
+            return HoldFaultWorker(*args, **(kwargs | {"_backend_factory": lambda *_: next(backends)}))
+
+        frames = 2 * HOP + OVERLAP + 137
+        harness = Harness(self, frames=frames, worker_factory=factory).start()
+        try:
+            harness.event("ready")
+            load = harness.event("accepted", identifier=harness.send("load", frame=0))
+            setup = harness.event("runtime")
+            harness.event("source")
+            first = harness.event("chunk")
+            harness.event("accepted", identifier=harness.ack(first))
+            second = harness.event("chunk")
+            self.assertEqual((second["generation"], second["frame_start"], second["request_id"]),
+                             (load["generation"], HOP, 2))
+            saved = np.fromfile(harness.directory / second["file"], dtype="<f4").reshape(len(STEMS), HOP, CHANNELS)
+            self.assertEqual(hashlib.sha256(saved.tobytes()).hexdigest(), second["sha256"])
+            harness.event("accepted", identifier=harness.ack(second))
+            begin_fault.set()
+            barrier = report_pending if report_queued else fault_received
+            self.assertTrue(barrier.wait(3))
+
+            frame = HOP + 17
+            seek = harness.event("accepted", identifier=harness.send("seek", frame=frame))
+            generation = seek["generation"]
+            finish_fault.set()
+
+            self.assertEqual(harness.event("source", timeout=2)["generation"], generation)
+            replay = harness.event("chunk")
+            self.assertEqual((replay["generation"], replay["frame_start"], replay["request_id"]),
+                             (generation, frame, second["request_id"]))
+            self.assertTrue(replay["inference_reused"])
+            self.assertFalse(allow_replacement.is_set())
+            self.assertTrue(original.closed)
+            leaf = harness.directory / replay["file"]
+            expected_bytes = saved[:, 17:].tobytes()
+            self.assertEqual(leaf.read_bytes(), expected_bytes)
+            self.assertTrue(start_replacement.wait(3))
+            allow_replacement.set()
+            restarted = harness.event("runtime")
+            self.assertEqual((restarted["worker_generation"], restarted["replaces_generation"]),
+                             (generation, load["generation"]))
+            self.assertEqual(restarted["ready"], setup["ready"])
+            self.assertEqual(leaf.read_bytes(), expected_bytes)
+            harness.event("accepted", identifier=harness.ack(replay))
+
+            suffix = harness.event("chunk")
+            self.assertEqual((suffix["generation"], suffix["frame_start"], suffix["request_id"]),
+                             (generation, 2 * HOP, 4))
+            samples = np.fromfile(harness.directory / suffix["file"], dtype="<f4").reshape(len(STEMS), -1, CHANNELS)
+            expected = np.broadcast_to(harness.audio[2 * HOP:], samples.shape)
+            np.testing.assert_allclose(samples, expected, atol=5e-7, rtol=0)
+            harness.event("accepted", identifier=harness.ack(suffix))
+            self.assertEqual(harness.event("complete")["generation"], generation)
+            self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+            self.assertEqual(original_calls, [1, 2, 3])
+            self.assertEqual(replacement_calls, [4])
+        finally:
+            begin_fault.set()
+            finish_fault.set()
+            allow_replacement.set()
+
+    def test_obsolete_failure_after_cached_completion_keeps_the_rewind_bit_exact(self):
+        entered, release, reaped = threading.Event(), threading.Event(), threading.Event()
+        restart_entered, restart_release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        self.addCleanup(restart_release.set)
+        last_window = stem_worker._FINALIZED_HOPS + 1
+        frames = last_window * HOP + OVERLAP + 137
+        obsolete_request = last_window + 2
+
+        class Backend:
+            def __init__(self, inject):
+                self.inject = inject
+                self.calls = []
+
+            def start(self):
+                if not self.inject:
+                    restart_entered.set()
+                    if not restart_release.wait(6):
+                        raise TimeoutError("test did not release the replacement startup")
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                self.calls.append(request_id)
+                if self.inject and request_id == obsolete_request:
+                    entered.set()
+                    if not release.wait(6):
+                        raise TimeoutError("test did not release the obsolete inference")
+                    raise RuntimeError("obsolete request failed after cached completion")
+                return np.repeat(samples[None], len(STEMS), axis=0), {"elapsed_ms": 1.0}
+
+            def close(self):
+                if self.inject:
+                    reaped.set()
+
+            def abort(self):
+                release.set()
+
+        original, replacement = Backend(True), Backend(False)
+        backends = iter((original, replacement))
+
+        def factory(*args, **kwargs):
+            kwargs["_backend_factory"] = lambda *_: next(backends)
+            return StemWorker(*args, **kwargs)
+
+        harness = Harness(self, frames=frames, worker_factory=factory).start()
+        try:
+            harness.event("ready")
+            load = harness.event("accepted", identifier=harness.send("load", frame=0))
+            initial_runtime = harness.event("runtime")
+            harness.event("source")
+            expected = {}
+            for index in range(last_window + 1):
+                chunk = harness.event("chunk")
+                self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["request_id"]),
+                                 (load["generation"], index * HOP, index + 1))
+                if index <= 1 or index >= last_window - 1:
+                    samples = np.fromfile(harness.directory / chunk["file"], dtype="<f4")
+                    expected[index] = samples.reshape(len(STEMS), chunk["frames"], CHANNELS)
+                harness.event("accepted", identifier=harness.ack(chunk))
+            self.assertEqual(harness.event("complete")["generation"], load["generation"])
+
+            obsolete = harness.event("accepted", identifier=harness.send("seek", frame=HOP + OVERLAP))
+            self.assertTrue(entered.wait(3), "Early window must have left the bounded cache")
+            self.assertEqual(harness.event("source")["generation"], obsolete["generation"])
+            tail_frame = last_window * HOP + OVERLAP
+            tail = harness.event("accepted", identifier=harness.send("seek", frame=tail_frame))
+            self.assertEqual(harness.event("source")["generation"], tail["generation"])
+            suffix = harness.event("chunk")
+            self.assertEqual((suffix["generation"], suffix["frame_start"], suffix["frames"], suffix["request_id"]),
+                             (tail["generation"], tail_frame, 137, last_window + 1))
+            self.assertTrue(suffix["inference_reused"])
+            self.assertEqual((harness.directory / suffix["file"]).read_bytes(),
+                             expected[last_window][:, OVERLAP:].tobytes())
+            harness.event("accepted", identifier=harness.ack(suffix))
+            self.assertEqual(harness.event("complete")["generation"], tail["generation"])
+            self.assertFalse(release.is_set())
+
+            release.set()
+            self.assertTrue(reaped.wait(3), "Obsolete fault was not retired while the worker was idle")
+            trim = OVERLAP // 2
+            rewind_start = (last_window - 1) * HOP + trim
+            rewind = harness.event("accepted", identifier=harness.send("seek", frame=rewind_start))
+            # Leave replacement startup deliberately unavailable until the
+            # entire verified rewind and an empty EOF seek have completed.
+            self.assertEqual(harness.event("source", timeout=2)["generation"], rewind["generation"])
+            replay = []
+            for index, skip in ((last_window - 1, trim), (last_window, 0)):
+                chunk = harness.event("chunk")
+                self.assertEqual((chunk["generation"], chunk["frame_start"]),
+                                 (rewind["generation"], index * HOP + skip))
+                replay.append((chunk["request_id"], chunk.get("inference_reused")))
+                self.assertEqual((harness.directory / chunk["file"]).read_bytes(),
+                                 expected[index][:, skip:].tobytes())
+                harness.event("accepted", identifier=harness.ack(chunk))
+            self.assertEqual(harness.event("complete")["generation"], rewind["generation"])
+            eof = harness.event("accepted", identifier=harness.send("seek", frame=frames))
+            self.assertEqual(harness.event("source")["generation"], eof["generation"])
+            self.assertEqual(harness.event("complete")["generation"], eof["generation"])
+            self.assertFalse(restart_entered.is_set(), "Cached replay started a replacement runtime")
+            self.assertEqual(replacement.calls, [], "Rewind recomputed verified cached audio")
+            self.assertEqual(replay, [(last_window, True), (last_window + 1, True)])
+
+            # The opening window remains cached, with an evicted body next.
+            # Its lease must be delivered before the delayed restart completes.
+            opening_frame = HOP // 3
+            mixed = harness.event("accepted", identifier=harness.send("seek", frame=opening_frame))
+            self.assertEqual(harness.event("source")["generation"], mixed["generation"])
+            prefix = harness.event("chunk")
+            self.assertEqual((prefix["generation"], prefix["frame_start"], prefix["request_id"]),
+                             (mixed["generation"], opening_frame, 1))
+            self.assertTrue(prefix["inference_reused"])
+            self.assertFalse(restart_release.is_set())
+            cached_bytes = expected[0][:, opening_frame:].tobytes()
+            prefix_file = harness.directory / prefix["file"]
+            self.assertEqual(prefix_file.read_bytes(), cached_bytes)
+            self.assertTrue(restart_entered.wait(3), "A missing window did not start a replacement")
+            restart_release.set()
+            restarted = harness.event("runtime")
+            self.assertEqual((restarted["worker_generation"], restarted["replaces_generation"]),
+                             (mixed["generation"], obsolete["generation"]))
+            self.assertEqual(restarted["ready"], initial_runtime["ready"])
+            self.assertEqual(prefix_file.read_bytes(), cached_bytes)
+            harness.event("accepted", identifier=harness.ack(prefix))
+            for index in range(1, last_window + 1):
+                chunk = harness.event("chunk")
+                self.assertEqual((chunk["generation"], chunk["frame_start"]),
+                                 (mixed["generation"], index * HOP))
+                if index == 1:
+                    self.assertNotIn("inference_reused", chunk)
+                    self.assertEqual(chunk["request_id"], obsolete_request + 1)
+                    self.assertEqual((harness.directory / chunk["file"]).read_bytes(), expected[1].tobytes())
+                harness.event("accepted", identifier=harness.ack(chunk))
+            self.assertEqual(harness.event("complete")["generation"], mixed["generation"])
+            self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+            self.assertEqual(original.calls, list(range(1, obsolete_request + 1)))
+            self.assertEqual(replacement.calls[0], obsolete_request + 1)
+            self.assertFalse(any(item["event"] in ("source", "error", "runtime") for item in harness.remaining()))
+        finally:
+            release.set()
+            restart_release.set()
+
+    def test_exact_eof_completes_before_obsolete_native_inference(self):
+        self._check_eof_and_tail_seek(finishes_while_idle=False)
+
+    def test_tail_seek_reuses_native_reply_that_completed_while_at_eof(self):
+        self._check_eof_and_tail_seek(finishes_while_idle=True)
+
+    def test_eof_rewind_uses_completed_tail_with_full_cache(self):
+        entered, release = threading.Event(), threading.Event()
+        final_window = stem_worker._SEEK_CACHE_WINDOWS + 1
+        frames = final_window * HOP + 64
+        rewind_frame = frames - 30 * RATE
+
+        class Backend:
+            def __init__(self):
+                self.calls = []
+
+            def start(self):
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                self.calls.append(request_id)
+                if request_id == final_window + 1:
+                    entered.set()
+                    if not release.wait(4):
+                        raise TimeoutError("test did not release the final window")
+                return np.repeat(samples[None], len(STEMS), axis=0), {"elapsed_ms": 1.0}
+
+            def close(self):
+                release.set()
+
+            abort = close
+
+        backend = Backend()
+
+        def worker_factory(*args, **kwargs):
+            kwargs["_backend_factory"] = lambda *_: backend
+            return StemWorker(*args, **kwargs)
+
+        harness = Harness(self, frames=frames, worker_factory=worker_factory).start()
+        self.addCleanup(release.set)
+        harness.event("ready")
+        load = harness.event("accepted", identifier=harness.send("load", frame=0))
+        harness.event("source")
+        prefix_hashes = {}
+        for index in range(final_window):
+            chunk = harness.event("chunk")
+            self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["request_id"]),
+                             (load["generation"], index * HOP, index + 1))
+            if index >= rewind_frame // HOP:
+                samples = np.fromfile(harness.directory / chunk["file"], dtype="<f4")
+                samples = samples.reshape(len(STEMS), chunk["frames"], CHANNELS)
+                trim = max(0, rewind_frame - index * HOP)
+                prefix_hashes[index] = hashlib.sha256(samples[:, trim:].tobytes()).digest()
+            harness.event("accepted", identifier=harness.ack(chunk))
+        self.assertTrue(entered.wait(3), "The final window never started")
+        eof = harness.event("accepted", identifier=harness.send("seek", frame=frames))
+        complete = harness.event("complete", timeout=0.75)
+        self.assertEqual((complete["generation"], complete["frame_start"]), (eof["generation"], frames))
+
+        release.set()
+        worker, = harness.workers
+        with worker._condition:
+            self.assertTrue(worker._condition.wait_for(
+                lambda: worker.statistics()["discarded_count"] == 1, timeout=3),
+                "The final in-flight window did not complete while parked")
+
+        rewind = harness.event("accepted", identifier=harness.send("seek", frame=rewind_frame))
+        for index in range(rewind_frame // HOP, final_window + 1):
+            chunk = harness.event("chunk")
+            start = max(rewind_frame, index * HOP)
+            self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["request_id"]),
+                             (rewind["generation"], start, index + 1))
+            self.assertTrue(chunk["inference_reused"])
+            output = harness.directory / chunk["file"]
+            if index in prefix_hashes:
+                self.assertEqual(hashlib.sha256(output.read_bytes()).digest(), prefix_hashes[index])
+            else:
+                samples = np.fromfile(output, dtype="<f4")
+                samples = samples.reshape(len(STEMS), chunk["frames"], CHANNELS)
+                expected = harness.audio[start:]
+                np.testing.assert_allclose(samples, np.broadcast_to(expected, samples.shape),
+                                           atol=1e-6, rtol=0)
+            harness.event("accepted", identifier=harness.ack(chunk))
+        self.assertEqual(harness.event("complete")["generation"], rewind["generation"])
+        self.assertEqual(backend.calls, list(range(1, final_window + 2)))
+        self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+
+    def _check_eof_and_tail_seek(self, *, finishes_while_idle):
+        entered, release = threading.Event(), threading.Event()
+
+        class Backend:
+            def __init__(self):
+                self.calls = 0
+                self.closed = False
+
+            def start(self):
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                self.calls += 1
+                if self.calls == 1:
+                    entered.set()
+                    if not release.wait(4):
+                        raise TimeoutError("test did not release obsolete inference")
+                return np.repeat(samples[None], len(STEMS), axis=0), {"elapsed_ms": 1.0}
+
+            def close(self):
+                self.closed = True
+
+            def abort(self):
+                release.set()
+
+        backend = Backend()
+
+        def worker_factory(*args, **kwargs):
+            kwargs["_backend_factory"] = lambda *_: backend
+            return StemWorker(*args, **kwargs)
+
+        frames = 64
+        harness = Harness(self, frames, worker_factory=worker_factory).start()
+        self.addCleanup(release.set)
+        harness.event("ready")
+        harness.event("accepted", identifier=harness.send("load", frame=0))
+        harness.event("runtime")
+        self.assertTrue(entered.wait(2))
+        eof = harness.event("accepted", identifier=harness.send("seek", frame=frames))
+        complete = harness.event("complete", timeout=0.75)
+        self.assertEqual((complete["generation"], complete["frame_start"]), (eof["generation"], frames))
+        self.assertEqual(backend.calls, 1)
+        self.assertFalse(any(harness.directory.glob("slot*.f32")))
+
+        if finishes_while_idle:
+            release.set()
+            worker, = harness.workers
+            with worker._condition:
+                self.assertTrue(worker._condition.wait_for(
+                    lambda: worker.statistics()["discarded_count"] == 1, timeout=3),
+                    "The obsolete native request did not finish while at EOF")
+
+        tail = harness.event("accepted", identifier=harness.send("seek", frame=frames - 1))
+        release.set()
+        chunk = harness.event("chunk")
+        self.assertEqual((chunk["generation"], chunk["frame_start"], chunk["frames"]),
+                         (tail["generation"], frames - 1, 1))
+        samples = np.fromfile(harness.directory / chunk["file"], dtype="<f4").reshape(4, 1, 2)
+        np.testing.assert_allclose(samples, np.broadcast_to(harness.audio[-1:], samples.shape), atol=2e-7)
+        self.assertEqual(chunk["request_id"], 1)
+        self.assertEqual(backend.calls, 1)
+        self.assertEqual(chunk.get("inference_reused", False), finishes_while_idle)
+        harness.event("accepted", identifier=harness.ack(chunk))
+        self.assertEqual(harness.event("complete")["generation"], tail["generation"])
+        if finishes_while_idle:
+            harness.event("accepted", identifier=harness.send("cancel"))
+            restarted = harness.event("accepted", identifier=harness.send("seek", frame=frames - 1))
+            chunk = harness.event("chunk")
+            self.assertEqual((chunk["generation"], chunk["request_id"], chunk["frame_start"]),
+                             (restarted["generation"], 2, frames - 1))
+            self.assertNotIn("inference_reused", chunk)
+            self.assertEqual(backend.calls, 2)
+            harness.event("accepted", identifier=harness.ack(chunk))
+            self.assertEqual(harness.event("complete")["generation"], restarted["generation"])
+        self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+        self.assertTrue(backend.closed)
+
     def test_invalid_current_worker_payloads_never_publish(self):
         def change(kind, key, value):
             return lambda event: event.__setitem__(key, value) if event.get("event") == kind else None
@@ -636,6 +1664,21 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(worker.load_calls, 0)
         self.assertFalse(any(harness.directory.glob("slot*.f32")))
 
+    def test_replay_storage_requires_the_full_service_reservation(self):
+        initial = service.ServiceLimits()
+        base = service.reservation_bytes(17 * 8, initial.max_diagnostic_bytes)
+        too_small = Harness(self, limits=replace(initial, max_job_bytes=base + service.REPLAY_DISK_BYTES - 1),
+                            replay=True).start()
+        too_small.finish(error=True)
+        self.assertEqual(too_small.workers, [])
+        self.assertFalse(too_small.directory.exists())
+
+        limit = replace(initial, max_job_bytes=base + service.REPLAY_DISK_BYTES)
+        admitted = Harness(self, limits=limit, replay=True).start()
+        self.assertEqual(admitted.event("ready")["reservation_bytes"], limit.max_job_bytes)
+        self.assertEqual(admitted.workers[0].options["_replay_directory"], admitted.directory)
+        admitted.close_clean()
+
     def test_owned_paths_and_reservations_reject_before_worker(self):
         for mode in ("source-symlink", "source-fifo", "model-symlink", "runtime-symlink", "directory", "lock-symlink",
                      "budget", "input-limit"):
@@ -717,13 +1760,20 @@ class ServiceNativeLifecycleTest(unittest.TestCase):
     def test_cli_signal_aborts_inflight_native_without_publishing_partial_stems(self):
         self.assert_cli_signal_reaps_native(block_request=True)
 
-    def assert_cli_signal_reaps_native(self, *, block_request):
+    def test_cli_reports_native_exit_error_during_idle_shutdown(self):
+        self.assert_cli_signal_reaps_native(block_request=False, quit_exit=42)
+
+    def test_cli_keeps_close_shape_for_callers_without_native_shutdown_capability(self):
+        self.assert_cli_signal_reaps_native(block_request=False, report_shutdown=False)
+
+    def assert_cli_signal_reaps_native(self, *, block_request, quit_exit=0, report_shutdown=True):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source, model, runtime = (root / name for name in ("input.f32", "model", "runtime.py"))
             write_source(source, 17)
             model.write_bytes(b"bounded fake model")
-            runtime.write_text("#!" + sys.executable + "\nBLOCK_REQUEST = " + repr(block_request) + "\n" + r'''import argparse, json, os, pathlib, signal, sys, time
+            runtime.write_text("#!" + sys.executable + "\nBLOCK_REQUEST = " + repr(block_request)
+                               + "\nQUIT_EXIT = " + repr(quit_exit) + "\n" + r'''import argparse, json, os, pathlib, signal, sys, time
 import numpy as np
 p = argparse.ArgumentParser()
 p.add_argument('--model'); p.add_argument('--backend'); p.add_argument('--threads', type=int)
@@ -737,6 +1787,8 @@ print(json.dumps({'event':'ready','sample_rate':44100,'channels':2,'segment_fram
     'revision':'a'*40,'weight_storage':'f32','fence_wait_mode':'blocking','pid':os.getpid()}), flush=True)
 for line in sys.stdin:
     request = json.loads(line)
+    if request == {'command': 'quit'}:
+        sys.exit(QUIT_EXIT)
     if BLOCK_REQUEST:
         pathlib.Path(__file__).with_suffix('.request').write_text(str(request['id']))
         while True:
@@ -748,6 +1800,10 @@ for line in sys.stdin:
             runtime.chmod(0o700)
             environment = os.environ.copy()
             environment['PYTHONDONTWRITEBYTECODE'] = '1'
+            if report_shutdown:
+                environment['CONFLUX_STEM_NATIVE_SHUTDOWN'] = '1'
+            else:
+                environment.pop('CONFLUX_STEM_NATIVE_SHUTDOWN', None)
             child = subprocess.Popen([sys.executable, '-B', str(Path(service.__file__)), '--input', str(source),
                 '--directory', str(root / 'service'), '--runtime', str(runtime), '--model', str(model),
                 '--backend', 'cpu', '--threads', '2', '--max-seconds', '15'],
@@ -800,6 +1856,12 @@ for line in sys.stdin:
                 closed = event('closed')
                 self.assertEqual(closed['reason'], 'signal')
                 self.assertTrue(closed['worker_closed'])
+                if report_shutdown:
+                    expected = ({'signal': signal.SIGKILL, 'kill_requested': True} if block_request else
+                                {'exit_code': quit_exit, 'kill_requested': False})
+                    self.assertEqual(closed['native_shutdown'], expected)
+                else:
+                    self.assertNotIn('native_shutdown', closed)
                 self.assertEqual(closed['outstanding_slots'], 0 if block_request else 1)
                 self.assertEqual(child.wait(timeout=5), 130)
                 with self.assertRaises(ProcessLookupError):
@@ -866,28 +1928,37 @@ for line in sys.stdin:
 
 
 class PhaseObservationAnalysisTest(unittest.TestCase):
-    def summary(self, phases, terminal_records=()):
+    def summary(self, phases, terminal_records=(), *, hour_request=None, mode="live-stems-hour",
+                preroll=False, first_frame=0):
         from tools.experiments.run_manual_playback_soak import summarize_live_observations
 
-        setup = {"input_frames": 17, "output_frames": 19, "factory_entry_ns": 1,
+        setup = {"input_frames": first_frame + 17, "output_frames": 19, "factory_entry_ns": 1,
                  "input_captured_ns": 2, "count_complete_ns": 3, "factory_committed_ns": 4}
         native = {"setup": setup, "controls": [], "load_issued_ns": 5, "first_advance_observed_ns": 7,
                   "observation_counters": {"producer_finished": True, "dropped": 0, "invalid_clock_reads": 0,
                                            "retained": 4, "attempted": 4}}
         rows = [{"type": "setup", "context": setup}]
-        for ordinal, kind in enumerate((2, 3, 4, 5), 1):
+        kinds = (2, 3, 4, 5)
+        if hour_request is not None:
+            native["mode"] = mode
+            kinds = (2, 3, 4, 11, 5)
+        for ordinal, kind in enumerate(kinds, 1):
             row = {"type": "record", "kind": kind, "ordinal": ordinal, "observed_ns": ordinal * 100,
-                   "epoch": 11, "generation": 1, "command_id": 7, "input_first": 0, "input_frames": 0,
+                   "epoch": 11, "generation": 1, "command_id": 7, "input_first": first_frame, "input_frames": 0,
                    "output_first": 0, "output_frames": 0, "telemetry_dropped_present": False}
+            if kind == 11:
+                row.update(request_id=hour_request, input_first=0 if preroll else first_frame,
+                           worker_preroll=preroll, worker_started_seconds=1000.)
             if kind == 5:
-                row.update(input_frames=17, final=True, lease_sequence=1, request_id=42, validated_ns=450,
+                row.update(input_frames=17, final=True, lease_sequence=1, request_id=42,
+                           validated_ns=ordinal * 100 + 50,
                            worker_ready_seconds=1000.25, service_published_seconds=1000.375,
                            hop_service_present=True, hop_service_ms=125.0, **phases)
             rows.append(row)
         for fields in terminal_records:
             ordinal = len(rows)
             rows.append({"type": "record", "kind": 10, "ordinal": ordinal, "observed_ns": ordinal * 100,
-                         "epoch": 11, "generation": 1, "input_first": 17,
+                         "epoch": 11, "generation": 1, "input_first": setup["input_frames"],
                          "telemetry_dropped_present": True, "telemetry_dropped": 0, **fields})
         native["observation_counters"].update(attempted=len(rows) - 1, retained=len(rows) - 1)
         with tempfile.TemporaryDirectory() as directory:
@@ -912,6 +1983,73 @@ class PhaseObservationAnalysisTest(unittest.TestCase):
                 self.assertEqual(result["service_hops"]["strict_target_ms"], 4095)
                 self.assertEqual(result["service_hops"]["nearest_rank_p99_ms"], 125.0)
 
+    def test_converter_completion_retains_exact_timestamp_for_hour_workloads(self):
+        completion = (
+            {"kind": 8, "input_frames": 0},
+            {"kind": 9, "input_frames": 0, "output_first": 19, "output_frames": 0,
+             "telemetry_dropped_present": False},
+            {},
+        )
+        for mode in ("live-stems-hour", "live-stems-hour-screen", "live-stems"):
+            with self.subTest(mode=mode):
+                result = self.summary({}, completion, hour_request=42, mode=mode)
+                epoch = result["epochs"][11]
+                self.assertTrue(epoch["converter_complete"])
+                self.assertTrue(result["service_hops"]["complete"])
+                if mode == "live-stems":
+                    self.assertNotIn("converter_complete_ns", epoch)
+                else:
+                    self.assertEqual(epoch["converter_complete_ns"], 700)
+
+    def test_hour_hop_attaches_only_its_matching_native_start(self):
+        matching = self.summary({}, hour_request=42)["chunk_phases"]["hops"][0]
+        self.assertEqual(matching["matching_worker_start_ns"], 400)
+        self.assertEqual(matching["validated_ns"], 550)
+
+        other = self.summary({}, hour_request=43)["chunk_phases"]["hops"][0]
+        self.assertEqual(other["validated_ns"], 550)
+        self.assertNotIn("matching_worker_start_ns", other)
+
+    def test_cached_hop_contributes_to_delivery_only(self):
+        result = self.summary({"inference_reused": True, "overlap_ms": .25}, ({},))
+        self.assertTrue(result["service_hops"]["complete"])
+        self.assertEqual(result["service_hops"]["count"], 1)
+        self.assertEqual(result["inferred_service_hops"]["count"], 0)
+        self.assertIs(result["chunk_phases"]["hops"][0]["inference_reused"], True)
+        with self.assertRaisesRegex(RuntimeError, "Invalid cached stem timing"):
+            self.summary({"inference_reused": True, "overlap_ms": .25, "request_ms": 0.})
+
+    def test_cached_target_uses_matching_preroll_for_inference_timing(self):
+        for first_frame, preroll, matched in ((HOP + 1, True, True),
+                                              (HOP + OVERLAP, True, False),
+                                              (2 * HOP + 1, True, False),
+                                              (HOP + 1, False, False)):
+            with self.subTest(first_frame=first_frame, preroll=preroll):
+                # A non-preroll validation record has to start on the model grid.
+                options = ({"hour_request": 43, "preroll": True} if preroll else {})
+                result = self.summary({"inference_reused": True, "overlap_ms": .25}, ({},),
+                                      first_frame=first_frame, **options)
+                self.assertTrue(result["service_hops"]["complete"])
+                self.assertEqual(result["inferred_service_hops"]["count"], 0)
+                self.assertEqual(result["inference_dependent_service_hops"]["count"], int(matched))
+                hop = result["chunk_phases"]["hops"][0]
+                self.assertEqual(hop.get("matching_preroll_request_id"), 43 if matched else None)
+
+    def test_cached_target_binds_predecessor_without_current_generation_start(self):
+        cached = {"inference_reused": True, "overlap_ms": .25, "preroll_request_id": 43}
+        accepted = self.summary(cached, ({},), first_frame=HOP + 17)
+        self.assertTrue(accepted["service_hops"]["complete"])
+        self.assertEqual(accepted["inferred_service_hops"]["count"], 0)
+        self.assertEqual(accepted["inference_dependent_service_hops"]["count"], 1)
+        self.assertEqual(accepted["chunk_phases"]["hops"][0]["matching_preroll_request_id"], 43)
+
+        for frame, overrides in (
+                (17, {}), (HOP + OVERLAP, {}), (HOP + 17, {"preroll_request_id": 42}),
+                (HOP + 17, {"preroll_request_id": True}), (HOP + 17, {"preroll_request_id": 0})):
+            with self.subTest(frame=frame, overrides=overrides):
+                with self.assertRaisesRegex(RuntimeError, "Invalid cached stem preroll request"):
+                    self.summary(cached | overrides, ({},), first_frame=frame)
+
     def test_service_metrics_require_terminal_loss_evidence(self):
         for label, terminal_records, complete in (
             ("missing close", (), False),
@@ -932,6 +2070,23 @@ class PhaseObservationAnalysisTest(unittest.TestCase):
         for trailing in ({}, {"kind": 1, "telemetry_dropped_present": False}):
             with self.subTest(trailing=trailing), self.assertRaisesRegex(RuntimeError, "after stem service close"):
                 self.summary({}, ({}, trailing))
+
+    def test_native_shutdown_preserves_clean_error_and_signal_results(self):
+        self.assertIsNone(self.summary({}, ({},))["native_shutdown"])
+        for shutdown in ({"exit_code": 0, "kill_requested": False},
+                         {"exit_code": 42, "kill_requested": False},
+                         {"signal": 9, "kill_requested": True}):
+            with self.subTest(shutdown=shutdown):
+                result = self.summary({}, ({"native_shutdown": shutdown},))
+                self.assertEqual(result["native_shutdown"], shutdown)
+                self.assertTrue(result["service_metrics_complete"])
+        for invalid in ({"signal": 0, "kill_requested": True},
+                        {"signal": 9, "exit_code": 0, "kill_requested": False},
+                        {"exit_code": 0, "kill_requested": 1}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, "native shutdown"):
+                self.summary({}, ({"native_shutdown": invalid},))
+        with self.assertRaisesRegex(RuntimeError, "Invalid native shutdown observation"):
+            self.summary({"native_shutdown": {"signal": 9, "kill_requested": True}})
 
     def test_phase_analysis_rejects_invalid_optional_scalars(self):
         for value in (None, True, "1", float("nan"), float("inf"), -float("inf"), -.125):

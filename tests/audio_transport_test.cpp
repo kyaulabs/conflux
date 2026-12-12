@@ -14,6 +14,7 @@
 #include <span>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -217,6 +218,46 @@ bool crossfaderMixing()
             }
         }
     }
+    // Relative requests compose with earlier queued steps and absolute moves.
+    RenderCore stepped(a, b);
+    for (const auto [type, amount, target] : {
+             std::tuple{Type::CrossfaderStep, .125F, .625F},
+             {Type::CrossfaderStep, .125F, .75F}, {Type::CrossfaderStep, -.125F, .625F},
+             {Type::Crossfader, .875F, .875F}, {Type::CrossfaderStep, .25F, 1.F},
+             {Type::CrossfaderStep, -.25F, .75F}, {Type::CrossfaderStep, -1.F, 0.F}}) {
+        passed &= require(stepped.apply({type, 123, 0, amount}) && stepped.crossfader() == target,
+                          "crossfader step did not apply to the previous target or clamp at the rail");
+    }
+    for (const auto amount : {-1.01F, 1.01F, std::numeric_limits<float>::quiet_NaN()})
+        passed &= require(!stepped.apply({Type::CrossfaderStep, 123, 0, amount}) && stepped.crossfader() == 0.F,
+                          "invalid crossfader step changed the target");
+
+    for (const auto gainControl : {Type::DeckGain, Type::MasterGain, Type::CueGain}) {
+        RenderCore gains(a, b);
+        const auto target = [&] {
+            if (gainControl == Type::DeckGain) return gains.deckGain(1);
+            if (gainControl == Type::MasterGain) return gains.masterGain();
+            return gains.cueGain();
+        };
+        for (const auto [relative, input, expected] : {
+                std::tuple{false, .5F, .5F}, {true, .125F, .625F},
+                {true, .125F, .75F}, {true, -.125F, .625F},
+                {false, .875F, .875F}, {true, .25F, 1.F}, {true, -.25F, .75F},
+                {true, -1.F, 0.F}}) {
+            Command request{gainControl, 1, 0, input};
+            request.relativeGain = relative;
+            passed &= require(gains.apply(request) && target() == expected,
+                              "queued gain step lost its previous target or crossed the rail");
+        }
+        Command invalidStep{gainControl, 1, 0, -1.125F};
+        invalidStep.relativeGain = true;
+        passed &= require(!gains.apply(invalidStep) && target() == 0.F,
+                          "invalid gain step changed its bus");
+        if (gainControl == Type::DeckGain)
+            passed &= require(gains.deckGain(0) == 1.F && gains.masterGain() == 1.F && gains.cueGain() == 1.F,
+                              "stepping Deck B changed another control");
+    }
+
     // At either endpoint, an excluded peer must not turn the audible -0 into +0.
     constexpr std::array<float, 4> signedZero{-0.F, 0.F, 2.75F, -3.25F};
     const std::span<const float> audible(signedZero), peer(sourceB);
@@ -237,6 +278,42 @@ bool crossfaderMixing()
         passed &= require(std::bit_cast<std::uint32_t>(original[sample]) ==
                               std::bit_cast<std::uint32_t>(explicitCenter[sample]),
                           "explicit center changed legacy signed-zero/headroom bits");
+    return passed;
+}
+
+bool queuedPlaybackTogglesFollowTheAudioOwner()
+{
+    RenderCore core(sourceA, sourceB);
+    TransportQueue queue;
+    if (!require(core.apply({Type::Pause, 0}) && core.apply({Type::Play, 1}),
+                 "Playback toggle fixture did not start"))
+        return false;
+
+    const auto revision = core.transportRevision(0);
+    const auto peerRevision = core.transportRevision(1);
+    if (!require(queue.tryPush({Type::TogglePlayback, 0}) && queue.tryPush({Type::TogglePlayback, 0}),
+                 "Playback request queue did not accept both edges"))
+        return false;
+    Command next;
+    bool passed = require(queue.tryPop(next) && core.apply(next) && core.isPlaying(0) &&
+                              queue.tryPop(next) && core.apply(next) && !core.isPlaying(0) &&
+                              core.transportRevision(0) == revision + 2 &&
+                              core.transportRevision(1) == peerRevision && core.isPlaying(1),
+                          "Pending playback toggles lost order or changed the peer");
+
+    const auto anchor = core.cueFrame(0);
+    passed &= require(core.apply({Type::CuePress, 0}) && core.isCuePreviewing(0),
+                      "Playback toggle fixture could not hold a CUE preview");
+    std::array<float, 2> audio{};
+    passed &= require(core.render(audio) && core.sourceFrame(0) > anchor &&
+                              core.apply({Type::TogglePlayback, 0}) && core.isPlaying(0) &&
+                              !core.isCuePreviewing(0) && core.apply({Type::CueRelease, 0}) &&
+                              core.sourceFrame(0) > anchor,
+                      "Playback toggle did not promote the held preview without rewinding");
+    const auto eof = core.sourceFrames(0);
+    passed &= require(core.apply({Type::Seek, 0, eof}) && core.apply({Type::TogglePlayback, 0}) &&
+                              !core.isPlaying(0) && core.sourceFrame(0) == eof && core.isPlaying(1),
+                      "Clearing the play request at EOF moved the cursor or affected the peer");
     return passed;
 }
 
@@ -264,6 +341,19 @@ bool commandsAndRejectedState()
                       "paused owner command state did not produce clocked silence");
 
     const auto pcmA = source(1024, 3), pcmB = source(997, 11);
+    RenderCore navigation(pcmA, pcmB);
+    passed &= require(navigation.apply({Type::Seek, 0, 512}), "earlier seek failed");
+    const auto position = state(navigation);
+    const auto revision = navigation.transportRevision(0);
+    passed &= require(!navigation.apply({Type::SeekNextCue, 0, 300}) &&
+                          !navigation.apply({Type::SeekNextCue, 0, 512}) &&
+                          state(navigation) == position && navigation.transportRevision(0) == revision,
+                      "stale next cue rewound or restarted the deck");
+    passed &= require(navigation.apply({Type::Pause, 0}) && navigation.apply({Type::SeekNextCue, 0, 768}) &&
+                          navigation.sourceFrame() == 768 && !navigation.isPlaying() &&
+                          navigation.sourceFrame(1) == position.cursor[1],
+                      "forward cue changed playback or the other deck");
+
     RenderCore actual(pcmA, pcmB), untouched(pcmA, pcmB);
     passed &= require(actual.setCrossfader(.25F) && untouched.setCrossfader(.25F), "rejected-state crossfader setup failed");
     const auto reject = [&](const auto& operation) {
@@ -294,7 +384,7 @@ bool commandsAndRejectedState()
         passed &= reject([&] { return actual.apply({Type::MasterGain, 0, 0, bad}); });
         passed &= reject([&] { return actual.apply({Type::Crossfader, 0, 0, bad}); });
     }
-    for (const Command bad : {Command{Type::Play, 2}, Command{Type::Pause, 2},
+    for (const Command bad : {Command{Type::Play, 2}, Command{Type::Pause, 2}, Command{Type::TogglePlayback, 2},
                               Command{Type::Seek, 2, 0}, Command{Type::DeckGain, 2, 0, .5F},
                               Command{Type::Seek, 0, 1025}, Command{static_cast<Type>(255), 0}})
         passed &= reject([&] { return actual.apply(bad); });
@@ -438,8 +528,26 @@ bool queueConcurrentFIFO()
     });
     std::jthread consumer([&] {
         Command value;
+        std::array<Command, TransportQueue::capacity> batch;
+        bool useSnapshot = false;
         while (consumed < count && !failed.load()) {
-            if (queue.tryPop(value)) {
+            useSnapshot = !useSnapshot;
+            if (useSnapshot) {
+                const auto size = queue.pending(batch);
+                bool ordered = true;
+                for (std::size_t index = 0; index < size; ++index)
+                    ordered &= sameMessage(batch[index], message(consumed + static_cast<std::uint32_t>(index)));
+                if (!ordered) {
+                    failed.store(true);
+                    break;
+                }
+                if (size) {
+                    queue.consumePending(static_cast<std::uint32_t>(size));
+                    consumed += static_cast<std::uint32_t>(size);
+                } else {
+                    std::this_thread::yield();
+                }
+            } else if (queue.tryPop(value)) {
                 if (!sameMessage(value, message(consumed))) {
                     failed.store(true);
                     break;
@@ -467,6 +575,7 @@ int main()
         passed &= numericHeadroomAndFiniteOverflow();
         passed &= crossfaderMixing();
         passed &= commandsAndRejectedState();
+        passed &= queuedPlaybackTogglesFollowTheAudioOwner();
         passed &= legacyAndPartitionParity();
         passed &= queueCapacityAndWrap();
         passed &= queueConcurrentFIFO();

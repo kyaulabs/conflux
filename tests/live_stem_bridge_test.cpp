@@ -379,7 +379,8 @@ private slots:
         checked([&] {
             QTemporaryDir directory;
             const auto source = directory.filePath("resident-source.wav"), root = directory.filePath("cache");
-            constexpr std::uint64_t inputFrames = 8192, bytes = 2048 * 32;
+            constexpr std::uint64_t inputFrames = 8192, rawBytes = 2048 * 32;
+            constexpr std::uint64_t bytes = 135264; // Raw plus the bounded slow-tempo period.
             writeSource(source, inputFrames);
             const auto fixture = conflux::test::makeStemServiceFixture(directory.path());
             const auto bounded = limits(true);
@@ -425,7 +426,7 @@ private slots:
             require(opted.playback->prime(0, std::chrono::seconds(10)), "Approved live range did not prime");
             auto sourceRef = opted.playback->sourceRef();
             const auto state = sourceRef.residentHoldState(sourceRef.context);
-            require(state.ready && !state.armed && state.residentBytes == bytes &&
+            require(state.ready && !state.armed && state.residentBytes == rawBytes &&
                 state.inFrame == request.range.inFrame && state.outFrame == exactFrames,
                 "Accepted raw packets did not capture the exact unarmed tail range");
             opted.playback->stop();
@@ -514,8 +515,12 @@ private slots:
                 "Diagnostic finish lost a tail request/ACK or launched another generation");
             const auto closed = std::ranges::find_if(commands, [](const auto& row) { return row.value("fixture").toString() == "closed"; });
             require(closed != commands.end() && closed->value("outstanding_slots").toInt() == 0, "Diagnostic close retained an unacknowledged raw lease");
-            require(uniqueObservation(rows, ObservationKind::ServiceClosed).workerGeneration == accepted.workerGeneration,
+            const auto& closeObservation = uniqueObservation(rows, ObservationKind::ServiceClosed);
+            require(closeObservation.workerGeneration == accepted.workerGeneration,
                 "Diagnostic finish omitted its actual service close receipt");
+            require(closeObservation.nativeShutdown && closeObservation.nativeShutdown->exitStatus == 0 &&
+                !closeObservation.nativeShutdown->killRequested,
+                "Diagnostic finish lost the native child exit status");
             const auto tail = std::ranges::find_if(rows, [](const auto& row) { return row.kind == ObservationKind::ChunkValidated && row.requestId == 2; });
             require(tail != rows.end() && tail->inputFirst44100 == hop && tail->inputFrames44100 == 211 && tail->final &&
                 tail->hopServicePresent && tail->hopServiceMs == 350.125 &&
@@ -614,6 +619,7 @@ private slots:
         QTest::newRow("wire-hop-omitted") << QByteArray("timing-no-hop");
         QTest::newRow("wire-phases-partial") << QByteArray("timing-partial");
         QTest::newRow("wire-phases-present-zero") << QByteArray("timing-zero");
+        QTest::newRow("wire-cached-inference") << QByteArray("timing-cached");
     }
     void observationsPreservePinnedContextAndWireTiming()
     {
@@ -636,10 +642,30 @@ private slots:
                 "Immutable setup conflates identities or exact frame geometry");
             require(count(fixture, "command", "load") == 0 && track.playback->prime(0, std::chrono::seconds(10)),
                     "Factory loaded early or first real prime failed");
+            // The close receipt is required here. Ordinary stop can reap the
+            // service before it replies, so render to EOF and drain first.
+            RenderCore core(track.playback->sourceRef(), peer());
+            std::array<float, 1024> output{};
+            require(await([&] {
+                return core.render(output) && core.sourceFrame(0) == track.outputFrames;
+            }), "Timing fixture did not render through EOF");
+            std::vector<Observation> rows;
+            drainObservations(handle, rows);
+            const auto acceptedCommand = uniqueObservation(rows, ObservationKind::CommandAccepted);
+            const auto deadline = Clock::now() + std::chrono::seconds(5);
+            require(handle->requestDiagnosticDrain(acceptedCommand.providerEpoch, acceptedCommand.workerGeneration, deadline),
+                "Cannot request the timing fixture's close receipt");
+            require(await([&] {
+                const auto state = handle->diagnosticDrainStatus().state;
+                return state == Observations::DiagnosticDrainState::ReadyForStop ||
+                    state == Observations::DiagnosticDrainState::Failed;
+            }, std::chrono::seconds(5)) &&
+                handle->diagnosticDrainStatus().state == Observations::DiagnosticDrainState::ReadyForStop,
+                "Timing fixture did not complete the diagnostic close");
             stop(track); assertGone(fixture.marker(".started"));
             require(rootNames(root).isEmpty(), "Retained observation handle kept job/process ownership alive");
-            require(handle->failureDetail().empty(), "Normal playback/cancellation published a causal failure");
-            std::vector<Observation> rows; drainObservations(handle, rows);
+            require(handle->failureDetail().empty(), "Normal playback/shutdown published a causal failure");
+            drainObservations(handle, rows);
             const auto counters = handle->counters();
             require(counters.producerFinished && !counters.droppedRecords && !counters.invalidClockReads &&
                 counters.attemptedRecords == rows.size(), "Final joined observation accounting is incomplete");
@@ -666,14 +692,24 @@ private slots:
             require(chunk.workerGeneration == 1 && chunk.requestId == 1 && chunk.leaseSequence == 1 &&
                 chunk.inputFirst44100 == 0 && chunk.inputFrames44100 == 211 && chunk.final &&
                 chunk.observedNs <= chunk.validatedNs && chunk.workerReadySeconds == 1000.25 &&
-                chunk.servicePublishedSeconds == 1000.375 && chunk.hopServicePresent == (mode == "timing") &&
+                chunk.servicePublishedSeconds == 1000.375 && chunk.inferenceReused == (mode == "timing-cached") &&
+                chunk.hopServicePresent == (mode == "timing" || mode == "timing-cached") &&
                 (!chunk.hopServicePresent || chunk.hopServiceMs == 125.0), "Raw timing changed wire units/presence or lease geometry");
+            if (mode != "timing-cached") {
+                const auto& started = uniqueObservation(rows, ObservationKind::WorkerRequestStarted);
+                require(started.requestId == chunk.requestId && started.workerGeneration == chunk.workerGeneration &&
+                    started.providerEpoch == chunk.providerEpoch && started.inputFirst44100 == chunk.inputFirst44100 &&
+                    accepted.observedNs <= started.observedNs && started.observedNs <= chunk.observedNs &&
+                    started.workerStartedSeconds == 1000.125 && !started.workerPreroll,
+                    "Worker request lost its validated identity, chronology or Python clock units");
+            }
             const std::array phases{chunk.sourceReadMs, chunk.requestMs, chunk.overlapMs, chunk.nativeElapsedMs,
                 chunk.nativeInferenceWallMs, chunk.nativeInferenceCpuMs, chunk.nativeFrontendMs, chunk.nativeGraphMs,
                 chunk.nativeGraphUploadMs, chunk.nativeGraphComputeMs, chunk.nativeGraphReadbackMs,
                 chunk.nativePostprocessMs, chunk.nativeGraphRebuildMs};
             for (std::size_t i = 0; i < phases.size(); ++i) {
-                const bool present = mode == "timing" || mode == "timing-zero" || (mode == "timing-partial" && i % 2 == 0);
+                const bool present = mode == "timing" || mode == "timing-zero" ||
+                    (mode == "timing-partial" && i % 2 == 0) || (mode == "timing-cached" && i == 2);
                 const double expected = mode == "timing-zero" ? 0.0 : double(i) * .125;
                 require(phases[i].has_value() == present && (!present || *phases[i] == expected),
                     "Phase timing changed exact value, original ms, omission or present zero");
@@ -702,6 +738,7 @@ private slots:
                 QTest::newRow(mode.constData()) << mode;
             }
         QTest::newRow("opaque-native-field") << QByteArray("timing-extra");
+        QTest::newRow("cached-with-native-timing") << QByteArray("timing-cached-with-native");
         for (const auto* kind : {"bool", "string", "null", "array"}) {
             const auto mode = QByteArray("timing-container:") + kind;
             QTest::newRow(mode.constData()) << mode;
@@ -753,7 +790,9 @@ private slots:
             }
             require(sawFull, "Full-ring phase produced no actual accepted Full-wait evidence");
             const auto oldEpoch = uniqueObservation(rows, ObservationKind::RequestObserved).providerEpoch;
-            constexpr std::uint64_t target = 10000;
+            // This test observes a superseding worker request. Return to
+            // an already retired packet and leave room for a full new reserve.
+            constexpr std::uint64_t target = 1;
             require(core.seek(0, target), "Timing seek failed");
             require(await([&] { drainObservations(handle, rows); return compareBlock(core, reference[0], 1) == 1; }), "Seek did not restore exact PCM");
             stop(track); assertGone(fixture.marker(".started")); drainObservations(handle, rows);
@@ -784,6 +823,102 @@ private slots:
             }
             require(newEpoch && newNext >= target + PreparedPlayback::liveReserveFrames,
                     "Seek did not bind its new contiguous reserve");
+        });
+    }
+
+    void directSeekToEofDoesNotEnableOpeningReplay()
+    {
+        checked([&] {
+            QTemporaryDir directory; const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
+            constexpr auto frames = 2 * hop;
+            writeSource(source, frames);
+            const auto fixture = conflux::test::makeStemServiceFixture(directory.path(), "gate-after-first");
+            auto reference = references(directory.path(), frames);
+            auto track = PreparedTrackStore(root, limits(true)).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            const auto handle = track.observations;
+            require(handle && track.playback->configureStemRamps(0) && track.playback->prime(0, std::chrono::seconds(30)),
+                    "Cannot prime the first hop before an explicit EOF seek");
+            RenderCore core(track.playback->sourceRef(), peer()); selectRole(core, 0);
+            std::vector<Observation> rows;
+            // Wait for each acceptance so the rewind cannot coalesce with the EOF seek.
+            const auto seek = [&](std::uint64_t target, std::uint64_t generation, std::uint64_t anchor) {
+                require(core.seek(0, target) && await([&] {
+                    drainObservations(handle, rows);
+                    return std::ranges::any_of(rows, [&](const auto& row) {
+                        if (row.kind != ObservationKind::CommandAccepted || row.workerGeneration != generation) return false;
+                        require(row.outputFirst48000 == target && row.inputFirst44100 == anchor,
+                                "Direct EOF seek incorrectly qualified the opening for replay");
+                        return true;
+                    });
+                }), "Missing accepted seek generation");
+            };
+            seek(track.outputFrames, 2, frames);
+            seek(0, 3, 0);
+            require(compareBlock(core, reference[0], 17) == 0 && !track.playback->errorCode(),
+                    "Rewind skipped the new source lease after an explicit EOF seek");
+            touch(fixture.marker(".release"));
+            require(await([&] { return compareBlock(core, reference[0], 17) == 17; }), "Rewind failed to resume exact PCM");
+            stop(track); assertGone(fixture.marker(".started"));
+            require(!handle->counters().droppedRecords && rootNames(root).isEmpty(), "Explicit EOF seek leaked a job or lost observations");
+        });
+    }
+
+    void replayFromEofReusesOpeningAndContinuesAtReserve()
+    {
+        checked([&] {
+            using conflux::audio::StemRateConverter;
+            QTemporaryDir directory; const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
+            // One lease covers the full first pass. Hold every replay lease
+            // until the player has rendered the entire saved opening.
+            constexpr auto frames = hop;
+            writeSource(source, frames);
+            const auto fixture = conflux::test::makeStemServiceFixture(directory.path(), "gate-after-first");
+            auto reference = references(directory.path(), frames);
+            auto track = PreparedTrackStore(root, limits(true)).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            const auto handle = track.observations;
+            require(bool(handle), "Missing replay observations");
+            const auto plan = StemRateConverter::countFrames(frames, limits(true).maxPreparedBytes / 8);
+            require(track.outputFrames == reference[0].frames() && track.outputFrames > PreparedPlayback::liveReserveFrames,
+                    "Replay fixture needs a complete opening and a converted suffix");
+            require(track.playback->configureStemRamps(0) && track.playback->prime(0, std::chrono::seconds(30)),
+                    "Cannot prime replay opening");
+            RenderCore core(track.playback->sourceRef(), peer());
+            const auto playToEnd = [&](unsigned role) {
+                while (core.sourceFrame(0) < track.outputFrames)
+                    require(await([&] { return compareBlock(core, reference[role], 1024) != 0; }), "Replay fixture stalled");
+                require(core.sourceFrame(0) == track.outputFrames && compareBlock(core, reference[role], 17) == 0 &&
+                        !track.playback->errorCode(), "Replay lost the exact EOF boundary");
+            };
+            selectRole(core, 0);
+            playToEnd(0);
+            require(core.seek(0, 0) && core.sourceFrame(0) == 0, "Cannot replay from EOF");
+            selectRole(core, 3); // A different solo must use the original unmixed stems.
+            require(await([&] { return compareBlock(core, reference[3], 1024) == 1024; }),
+                    "Replay waited for a new lease despite the saved opening");
+            while (core.sourceFrame(0) < PreparedPlayback::liveReserveFrames)
+                require(compareBlock(core, reference[3], 1024) == 1024, "Replay stalled within its opening");
+            require(compareBlock(core, reference[3], 17) == 0 && core.sourceFrame(0) == PreparedPlayback::liveReserveFrames,
+                    "Replay substituted audio beyond the saved opening");
+            touch(fixture.marker(".release"));
+            playToEnd(3);
+            stop(track); assertGone(fixture.marker(".started"));
+            std::vector<Observation> rows; drainObservations(handle, rows);
+            require(!handle->counters().droppedRecords && rootNames(root).isEmpty(), "Replay lost observations or leaked a job");
+            const auto anchor = StemRateConverter(plan, PreparedPlayback::liveReserveFrames).inputStartFrame();
+            std::uint64_t epoch = 0, next = 0;
+            for (const auto& row : rows) {
+                if (row.kind == ObservationKind::CommandAccepted && row.workerGeneration == 2) {
+                    require(!epoch && row.outputFirst48000 == 0 && row.inputFirst44100 == anchor,
+                            "Replay must start output at zero and resume conversion at the opening boundary");
+                    epoch = row.providerEpoch;
+                }
+                if (!epoch || row.kind != ObservationKind::PacketAccepted) continue;
+                require(row.workerGeneration == 2 && row.providerEpoch == epoch && row.outputFirst48000 == next &&
+                        row.outputFrames48000, "Replay packets crossed generations or skipped output");
+                next += row.outputFrames48000;
+                require(row.final == (next == track.outputFrames), "Replay final packet differs from true EOF");
+            }
+            require(epoch && next == track.outputFrames, "Replay did not cover the whole source");
         });
     }
 
@@ -858,7 +993,7 @@ private slots:
         });
     }
 
-    void consumedLiveOwnerReprimesBeforeSessionReuse()
+    void sessionReusesLiveReserveAtStoppedCursor()
     {
         checked([&] {
             QTemporaryDir directory; const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
@@ -881,10 +1016,8 @@ private slots:
                 RenderCore core(live.playback->sourceRef(), peer()); selectRole(core, 0);
                 require(compareBlock(core, reference[0], 17) == 17, "Re-prime did not reset consumed bank staging");
             }
-            require(live.playback->primeForSession(17, std::chrono::seconds(10)) &&
-                    live.playback->configureStemRamps(0), "Consumed bank was not reset and re-primed for its stopped cursor");
-            require(count(fixture, "command", "load") == 1 && count(fixture, "command", "seek") == 2,
-                    "Consumed owner reused old staging or restarted its service");
+            require(live.playback->primeForSession(17, std::chrono::milliseconds(0)),
+                    "Ready live reserve could not transfer at its exact stopped cursor");
             LiveSession::PlaybackSources owners{}; owners[0] = std::move(live.playback);
             LiveSession::InitialState initial; initial.sourceFrame[0] = 17;
             initial.stemGain[0] = {1.F, 0.F, 0.F, 0.F};
@@ -895,8 +1028,8 @@ private slots:
                 require(!returned.replacement, "Unstarted session manufactured a replacement");
                 owners = std::move(returned.active);
             }
-            require(count(fixture, "command", "load") == 1 && count(fixture, "command", "seek") == 2 &&
-                count(fixture, "fixture", "runtime") == 1, "Session redundantly re-primed the newly prepared stopped owner");
+            require(count(fixture, "command", "load") == 1 && count(fixture, "command", "seek") == 1 &&
+                count(fixture, "fixture", "runtime") == 1, "Session redundantly sought or restarted the retained live owner");
             {
                 RenderCore core(owners[0]->sourceRef(), peer()); selectRole(core, 0);
                 require(core.restorePrimedCursor(0, 17) && compareBlock(core, reference[0], 11) == 11,
@@ -904,6 +1037,34 @@ private slots:
             }
             owners[0]->stop(); owners[0].reset(); assertGone(fixture.marker(".started"));
             require(rootNames(root).isEmpty(), "Consumed/reused owner cleanup leaked its job");
+        });
+    }
+
+    void bufferedForwardSeekKeepsWorkerRequest()
+    {
+        checked([&] {
+            QTemporaryDir directory; const auto source = directory.filePath("source.wav");
+            const auto root = directory.filePath("cache");
+            writeSource(source, 211); const auto fixture = conflux::test::makeStemServiceFixture(directory.path());
+            auto reference = references(directory.path(), 211);
+            auto track = PreparedTrackStore(root, limits()).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            auto& owner = track.playback;
+            require(owner->prime(0, std::chrono::seconds(10)), "Cannot prime buffered seek fixture");
+            {
+                RenderCore core(owner->sourceRef(), peer()); selectRole(core, 0);
+                require(compareBlock(core, reference[0], 17) == 17, "Cannot play buffered seek opening");
+                require(core.seek(0, 123) && compareBlock(core, reference[0], 19) == 19 &&
+                        count(fixture, "command", "seek") == 0,
+                        "Buffered forward seek must render without a new worker seek");
+                require(core.seek(0, 37), "Cannot seek back to previously consumed PCM");
+                require(await([&] { return compareBlock(core, reference[0], 17) == 17; }) &&
+                        count(fixture, "command", "seek") == 1,
+                        "An unbuffered backward seek must start a new worker request");
+            }
+            require(owner->prime(101, std::chrono::seconds(10)) && count(fixture, "command", "seek") == 2,
+                    "Explicit priming must request its own fresh epoch even when buffered");
+            owner->stop(); owner.reset(); assertGone(fixture.marker(".started"));
+            require(rootNames(root).isEmpty(), "Buffered seek fixture leaked its job");
         });
     }
 
@@ -1106,6 +1267,38 @@ private slots:
         });
     }
 
+    void sourceAliasRetargetBeforeReadyRejectsAndReapsService()
+    {
+        checked([&] {
+            QTemporaryDir directory;
+            const auto root = directory.filePath("cache");
+            const auto original = directory.filePath("original.wav"), other = directory.filePath("other.wav");
+            const auto alias = directory.filePath("alias.wav"), nextAlias = directory.filePath("next.wav");
+            writeSource(original, 211);
+            writeSource(other, 212);
+            require(QFile::link(original, alias) && QFile::link(other, nextAlias), "Cannot create source aliases");
+            auto fixture = conflux::test::makeStemServiceFixture(directory.path(), "ready-gate");
+            std::stop_source cancellation;
+            auto load = std::async(std::launch::async, [&] {
+                return rejects<std::runtime_error>([&] {
+                    (void)PreparedTrackStore(root, limits()).prepareLiveStem(alias, fixture.engine,
+                        fixture.service, nextToken(), cancellation.get_token());
+                }, "source path changed");
+            });
+            const bool started = await([&] { return QFileInfo::exists(fixture.marker(".started")); });
+            const bool swapped = started &&
+                rename(QFile::encodeName(nextAlias).constData(), QFile::encodeName(alias).constData()) == 0;
+            if (swapped) conflux::test::writeFixtureBytes(fixture.marker(".release"), {});
+            else cancellation.request_stop();
+            const bool prompt = load.wait_for(std::chrono::seconds(6)) == std::future_status::ready;
+            if (!prompt) cancellation.request_stop();
+            const bool rejected = load.get();
+            require(swapped && prompt && rejected, "Factory accepted an old live source at the changed alias");
+            assertGone(fixture.marker(".started"));
+            require(rootNames(root).isEmpty(), "Rejected live source leaked a charged service job");
+        });
+    }
+
     void setupFailureWakesAndFactoryCancellationIsBounded_data()
     {
         QTest::addColumn<QByteArray>("mode");
@@ -1224,6 +1417,149 @@ private slots:
         });
     }
 
+    void reserveFromVerifiedLeasePrecedesNextValidation_data()
+    {
+        QTest::addColumn<bool>("corruptNext");
+        QTest::newRow("valid-next") << false;
+        QTest::newRow("corrupt-next") << true;
+    }
+
+    void reserveFromVerifiedLeasePrecedesNextValidation()
+    {
+        QFETCH(bool, corruptNext);
+        checked([&] {
+            QTemporaryDir directory;
+            const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
+            writeSource(source, 2 * hop + 211);
+            auto fixture = conflux::test::makeStemServiceFixture(directory.path(),
+                corruptNext ? "coalesced-reserve-corrupt" : "coalesced-reserve");
+            auto live = PreparedTrackStore(root, limits(true)).prepareLiveStem(
+                source, fixture.engine, fixture.service, nextToken());
+            const auto handle = live.observations;
+            require(bool(handle), "Coalesced lease test requires observations");
+            const bool primed = live.playback->prime(0, std::chrono::seconds(20));
+            if (!corruptNext) require(primed, "Valid pair failed to prime");
+            std::vector<Observations::Record> rows;
+            using Kind = Observations::Kind;
+            const auto findNext = [&] {
+                return std::ranges::find_if(rows, [](const auto& row) {
+                    return row.kind == Kind::ChunkValidated && row.leaseSequence == 2;
+                });
+            };
+            require(await([&] {
+                drainObservations(handle, rows);
+                return corruptNext ? live.playback->errorCode() != 0 : findNext() != rows.end();
+            }), "Second lease did not complete its validation path");
+            drainObservations(handle, rows);
+            const auto first = std::ranges::find_if(rows, [](const auto& row) {
+                return row.kind == Kind::ChunkValidated && row.leaseSequence == 1;
+            });
+            require(first != rows.end(), "First lease was never fully validated");
+            const auto reserve = conflux::audio::PreparedPlayback::liveReserveFrames;
+            const auto cutoff = corruptNext ? rows.end() : findNext();
+            std::uint64_t supplied = 0;
+            for (auto row = first + 1; row != cutoff; ++row) {
+                if (row->kind != Kind::PacketAccepted) continue;
+                require(row->outputFirst48000 == supplied, "Published reserve is not contiguous");
+                supplied += row->outputFrames48000;
+            }
+            if (corruptNext) {
+                require(findNext() == rows.end() &&
+                    handle->failureDetail().find("Live lease contains non-finite PCM") != std::string::npos,
+                    "Corrupt next lease passed validation or lost its causal error");
+                require(supplied <= reserve, "Corrupt next lease contributed output");
+            }
+            require(supplied == reserve, "Second lease validation overtook the verified reserve");
+            if (!corruptNext) {
+                const auto reference = references(directory.path(), 2 * hop + 211);
+                RenderCore core(live.playback->sourceRef(), peer());
+                selectRole(core, 0);
+                require(compareBlock(core, reference[0], 113) == 113, "Priority changed the expected PCM");
+            }
+            stop(live);
+            assertGone(fixture.marker(".started"));
+            require(rootNames(root).isEmpty(), "Coalesced lease test leaked the owned job");
+        });
+    }
+
+    void activeSeekPublishesVerifiedReserveBeforeNextLease_data()
+    {
+        QTest::addColumn<bool>("corruptNext");
+        QTest::newRow("valid-next") << false;
+        QTest::newRow("corrupt-next") << true;
+    }
+
+    void activeSeekPublishesVerifiedReserveBeforeNextLease()
+    {
+        QFETCH(bool, corruptNext);
+        checked([&] {
+            QTemporaryDir directory;
+            const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
+            constexpr std::uint64_t frames = 3 * hop + 211;
+            constexpr std::uint64_t target = 280800 + 32 * 160; // Seek's raw anchor is exactly HOP.
+            writeSource(source, frames);
+            const auto reference = references(directory.path(), frames);
+            const auto fixture = conflux::test::makeStemServiceFixture(directory.path(),
+                corruptNext ? "coalesced-seek-corrupt" : "coalesced-seek");
+            auto live = PreparedTrackStore(root, limits(true)).prepareLiveStem(
+                source, fixture.engine, fixture.service, nextToken());
+            const auto handle = live.observations;
+            require(bool(handle), "Active seek test requires observations");
+            require(live.playback->configureStemRamps(0) && live.playback->prime(0, std::chrono::seconds(20)),
+                    "Cannot prime previous live generation");
+            RenderCore core(live.playback->sourceRef(), peer());
+            selectRole(core, 0);
+            require(compareBlock(core, reference[0], 113) == 113, "Original deck did not begin playback");
+            require(core.seek(0, target) && core.sourceFrame(0) == target, "Active seek missed its exact target");
+            std::vector<Observation> rows;
+            const auto refresh = [&] { drainObservations(handle, rows); };
+            const auto findSequence = [&](std::uint64_t sequence) {
+                return std::ranges::find_if(rows, [sequence](const auto& row) {
+                    return row.kind == ObservationKind::ChunkValidated && row.leaseSequence == sequence;
+                });
+            };
+            require(await([&] {
+                refresh();
+                require(compareBlock(core, reference[0], 64) == 0, "Stale deck samples leaked before seek release");
+                return count(fixture, "command", "seek") == 1;
+            }), "Active deck's seek was not acknowledged");
+            for (unsigned block = 0; block < 4; ++block)
+                require(compareBlock(core, reference[0], 64) == 0, "Stopped transport or stale data affected the peer");
+            touch(fixture.marker(".second-generation-release"));
+            if (corruptNext) {
+                require(await([&] { refresh(); return live.playback->errorCode() != 0; }),
+                        "Corrupt seek successor was not rejected");
+                require(handle->failureDetail().find("Live lease contains non-finite PCM") != std::string::npos &&
+                    findSequence(3) == rows.end(), "Corrupt seek successor became visible or lost its causal error");
+            } else {
+                require(await([&] { refresh(); return findSequence(3) != rows.end(); }),
+                        "Valid seek successor was not validated");
+                require(await([&] { return compareBlock(core, reference[0], 113) == 113; }),
+                        "Verified seek did not return exact independent PCM at the target");
+            }
+            refresh();
+            const auto first = findSequence(2);
+            require(first != rows.end() && first->inputFirst44100 == hop && first->workerGeneration == 2,
+                    "Seek did not rebase to the expected verified lease");
+            const auto newEpoch = first->providerEpoch;
+            auto next = target;
+            const auto limit = corruptNext ? rows.end() : findSequence(3);
+            for (auto row = first + 1; row != limit; ++row) {
+                if (row->kind != ObservationKind::PacketAccepted) continue;
+                require(row->providerEpoch == newEpoch && row->workerGeneration == 2 &&
+                    row->outputFirst48000 == next, "An old or discontinuous packet crossed the seek");
+                next += row->outputFrames48000;
+            }
+            require(next-target == PreparedPlayback::liveReserveFrames,
+                    "Successor validation overtook the active seek reserve");
+            require(count(fixture, "command", "load") == 1 && count(fixture, "command", "seek") == 1,
+                    "Active seek duplicated its worker request");
+            stop(live);
+            assertGone(fixture.marker(".started"));
+            require(rootNames(root).isEmpty(), "Active seek fixture leaked its owned job");
+        });
+    }
+
     void longCorruptLeaseIsRejectedWithoutObservedRenderedPrefix()
     {
         checked([&] {
@@ -1278,6 +1614,45 @@ private slots:
             require(count(fixture, "command", "load") == 1 && count(fixture, "fixture", "runtime") == 1,
                     "Cancellation silently restarted the runtime");
             stop(live); require(rootNames(root).isEmpty(), "Delayed startup cleanup leaked a job");
+        });
+    }
+
+    void runtimeReplacementIsBoundToRetiredGeneration_data()
+    {
+        QTest::addColumn<QByteArray>("mode");
+        QTest::addColumn<bool>("accepted");
+        QTest::newRow("older-fault-same-runtime") << QByteArray("runtime-restart") << true;
+        QTest::newRow("duplicate-without-proof") << QByteArray("runtime-restart-no-proof") << false;
+        QTest::newRow("replaces-current-generation") << QByteArray("runtime-restart-current") << false;
+        QTest::newRow("changed-runtime-revision") << QByteArray("runtime-restart-changed") << false;
+        QTest::newRow("older-fault-after-source") << QByteArray("runtime-restart-after-source") << true;
+        QTest::newRow("changed-runtime-after-source") << QByteArray("runtime-restart-changed-after-source") << false;
+    }
+    void runtimeReplacementIsBoundToRetiredGeneration()
+    {
+        QFETCH(QByteArray, mode);
+        QFETCH(bool, accepted);
+        checked([&] {
+            QTemporaryDir directory; const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
+            writeSource(source, 211);
+            const auto fixture = conflux::test::makeStemServiceFixture(directory.path(), mode);
+            auto reference = references(directory.path(), 211);
+            auto live = PreparedTrackStore(root, limits()).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            require(live.playback->configureStemRamps(0) && live.playback->prime(0, std::chrono::seconds(10)),
+                    "Cannot establish initial runtime and reserve");
+            const bool primed = live.playback->prime(37, std::chrono::seconds(10));
+            require(primed == accepted, "Replacement runtime admission differs from its retired-generation proof");
+            if (accepted) {
+                RenderCore core(live.playback->sourceRef(), peer()); selectRole(core, 0);
+                require(core.restorePrimedCursor(0, 37) && compareBlock(core, reference[0], 17) == 17,
+                        "Replacement runtime did not preserve seek PCM and source clock");
+                require(count(fixture, "fixture", "runtime") == 2 && count(fixture, "command", "seek") == 1,
+                        "Unexpected replacement receipt or seek count");
+            } else {
+                require(live.playback->errorCode() != 0, "Rejected replacement left the owner healthy");
+            }
+            stop(live); assertGone(fixture.marker(".started"));
+            require(rootNames(root).isEmpty(), "Replacement verification leaked a job");
         });
     }
 
@@ -1336,6 +1711,9 @@ private slots:
         QTest::newRow("normal-accepted-ack") << QByteArray("good");
         QTest::newRow("wrong-accepted-ack") << QByteArray("bad-ack");
         QTest::newRow("wrong-closed-count") << QByteArray("bad-closed-count");
+        QTest::newRow("legacy-closed") << QByteArray("legacy-closed");
+        QTest::newRow("native-kill") << QByteArray("native-signal");
+        QTest::newRow("ambiguous-native-shutdown") << QByteArray("bad-native-shutdown");
     }
     void acceptedAckAndClosedCountsMustMatchActualLeases()
     {
@@ -1349,8 +1727,49 @@ private slots:
             if (mode == "bad-ack")
                 require(await([&] { return live.playback->errorCode() != 0; }), "Wrong accepted ACK identity was ignored");
             else require(primed && !live.playback->errorCode(), "Valid prefix failed before closing");
+            const bool valid = mode == "good" || mode == "legacy-closed" || mode == "native-signal";
+            const auto handle = live.observations;
+            std::vector<Observation> rows;
+            if (mode != "good" && mode != "bad-ack") {
+                // Ordinary cancellation may reap the child before a receipt arrives.
+                // Exercise close-packet validation through the finite diagnostic drain.
+                RenderCore core(live.playback->sourceRef(), peer());
+                std::array<float, 1024> output{};
+                require(await([&] {
+                    return core.render(output) && core.sourceFrame(0) == live.outputFrames;
+                }), "Close receipt fixture did not render through EOF");
+                drainObservations(handle, rows);
+                const auto accepted = uniqueObservation(rows, ObservationKind::CommandAccepted);
+                require(handle->requestDiagnosticDrain(accepted.providerEpoch, accepted.workerGeneration,
+                    Clock::now() + std::chrono::seconds(5)), "Cannot request a finite close receipt");
+
+                using DrainState = Observations::DiagnosticDrainState;
+                require(await([&] {
+                    const auto state = handle->diagnosticDrainStatus().state;
+                    return state == DrainState::ReadyForStop || state == DrainState::Failed;
+                }, std::chrono::seconds(5)), "Finite close receipt did not resolve");
+                require(handle->diagnosticDrainStatus().state ==
+                    (valid ? DrainState::ReadyForStop : DrainState::Failed),
+                    "Close receipt admission differed from its expected wire validity");
+            }
             live.playback->stop();
-            require((mode == "good") == (live.playback->errorCode() == 0), "Closing message erased an error or mismatched lease count");
+            require(valid == (live.playback->errorCode() == 0),
+                "Closing message erased an error or accepted invalid telemetry");
+            if (mode == "bad-closed-count")
+                require(handle->failureDetail().find("Unexpected stem close or outstanding lease count") != std::string::npos,
+                    "Wrong outstanding lease count did not reach close-packet validation");
+            if (mode == "bad-native-shutdown")
+                require(handle->failureDetail().find("Ambiguous native shutdown status") != std::string::npos,
+                    "Ambiguous native shutdown did not reach close-packet validation");
+            if (mode == "legacy-closed" || mode == "native-signal") {
+                drainObservations(handle, rows);
+                const auto& closed = uniqueObservation(rows, ObservationKind::ServiceClosed);
+                if (mode == "legacy-closed")
+                    require(!closed.nativeShutdown, "Legacy close invented a native status");
+                else
+                    require(closed.nativeShutdown && closed.nativeShutdown->exitStatus == -9 &&
+                        closed.nativeShutdown->killRequested, "Bridge lost the native signal or kill request");
+            }
             live.playback.reset(); assertGone(fixture.marker(".started"));
             require(rootNames(root).isEmpty(), "Proven group cleanup did not remove known safe job");
         });
@@ -1376,6 +1795,52 @@ private slots:
                 count(fixture, "command", "load") == 1 && count(fixture, "fixture", "runtime") == 1,
                 "Fixture did not actually exceed one-shot output capacity with one runtime");
             live.playback.reset(); require(rootNames(root).isEmpty(), "Continuing protocol cleanup leaked a job");
+        });
+    }
+
+    void liveInputAdmissionChargesOnlyOneDecodedCopy()
+    {
+        checked([&] {
+            QTemporaryDir directory;
+            const auto source = directory.filePath("source.wav"), root = directory.filePath("cache");
+            writeSource(source, 211);
+            const auto fixture = conflux::test::makeStemServiceFixture(directory.path());
+            auto cap = limits();
+            auto observed = PreparedTrackStore(root, cap).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            const auto serviceOverhead = observed.reservedDiskBytes - observed.observations->setup().inputFrames44100 * 8;
+            stop(observed);
+            cap.maxPreparedBytes = 64 * 1024 * 1024;
+            cap.maxCacheBytes = cap.maxPreparedBytes + serviceOverhead - 1;
+            require(rejects<std::length_error>([&] {
+                (void)PreparedTrackStore(root, cap).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            }), "Live factory overspent its one-copy bound");
+            ++cap.maxCacheBytes;
+            auto admitted = PreparedTrackStore(root, cap).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            require(admitted.playback->prime(0, std::chrono::seconds(10)), "Direct live input did not pass service verification");
+            stop(admitted);
+            require(rootNames(root).isEmpty(), "Direct live preparation retained a private job");
+        });
+    }
+
+    void optionalReplayReservationSharesLiveBudget()
+    {
+        checked([&] {
+            QTemporaryDir directory;
+            const auto source = directory.filePath("long.wav"), root = directory.filePath("cache");
+            writeSource(source, 17 * 257985ULL + 137);
+            const auto fixture = conflux::test::makeStemServiceFixture(directory.path());
+            auto cap = limits();
+            cap.maxPreparedBytes = 48 * 1024 * 1024;
+            cap.maxCacheBytes = 1024ULL * 1024 * 1024;
+            auto first = PreparedTrackStore(root, cap).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            cap.maxCacheBytes = first.reservedDiskBytes + 100 * 1024 * 1024;
+            auto second = PreparedTrackStore(root, cap).prepareLiveStem(source, fixture.engine, fixture.service, nextToken());
+            require(first.reservedDiskBytes == second.reservedDiskBytes + 264245248,
+                    "An optional replay reservation was skipped or charged to both jobs");
+            require(second.playback->prime(0, std::chrono::seconds(10)), "Live playback failed under the smaller budget");
+            stop(first);
+            stop(second);
+            require(rootNames(root).isEmpty(), "Replay reservation retained its job after shutdown");
         });
     }
 

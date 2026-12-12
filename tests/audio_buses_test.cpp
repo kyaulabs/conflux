@@ -292,6 +292,99 @@ bool partitionsPreserveBusesAndMeterEnergy()
                       "bus samples, bounded stream reads or independent EOF clocks changed across partitions");
     return passed;
 }
+bool retainedCuePreservesMasterAcrossOrderedChanges()
+{
+    constexpr auto frames = 128;
+    std::array<float, 2048> a{}, b{};
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        a[i] = static_cast<float>(static_cast<int>((i * 5) % 31) - 15) / 12.F;
+        b[i] = static_cast<float>(static_cast<int>((i * 13) % 37) - 18) / 17.F;
+    }
+    Reader readA{a}, readB{b};
+    RenderCore retained(readA.source(), readB.source()), reference(a, b);
+    std::array<float, frames * 2> master{}, cue{}, referenceMaster{}, referenceCue{};
+    for (auto* core : {&retained, &reference})
+        if (!require(core->configureRamps(240) && core->setCueSelected(0, true) &&
+                     core->setCueSelected(1, true) && core->setCueGain(.7F) &&
+                     core->renderBuses(master, cue),
+                     "overlapping CUE ramp setup failed"))
+            return false;
+
+    RenderCore::CueBlock held;
+    if (!require(retained.captureBuses(master, cue, held), "capture of retained CUE audio failed"))
+        return false;
+    const auto originalCue = cue;
+    const auto originalMeters = retained.meters();
+    const auto calls = readA.calls + readB.calls;
+    Command step{Type::CueGain, 0, 0, -.125F};
+    step.relativeGain = true;
+    Command invalidStep = step;
+    invalidStep.gain = -1.125F;
+    const std::array first{Command{Type::CueToggle, 0}, Command{Type::CueGain, 0, 0, .5F}, step};
+    const std::array invalid{Command{Type::CueToggle, 1}, Command{Type::Seek, 0, 768}};
+    const std::array invalidGain{Command{Type::CueToggle, 1}, invalidStep};
+    const std::array second{Command{Type::CueToggle, 0}, Command{Type::CueToggle, 0},
+                            Command{Type::CueToggle, 1}, Command{Type::CueToggle, 0}, step};
+    bool passed = require(!retained.remixCue(held, invalid, cue) && sameBits(cue, originalCue) &&
+                          sameMeters(retained.meters(), originalMeters) && retained.isCueSelected(1),
+                          "a mixed transport batch partially modified retained CUE");
+
+    passed &= require(!retained.remixCue(held, invalidGain, cue) && sameBits(cue, originalCue) &&
+                      sameMeters(retained.meters(), originalMeters) && retained.isCueSelected(1),
+                      "an invalid relative gain partially modified retained CUE");
+    passed &= require(retained.remixCue(held, first, cue) && retained.remixCue(held, second, cue),
+                      "successive CUE changes could not update the same retained block");
+    passed &= require(reference.setCueSelected(0, false) && reference.setCueGain(.25F) &&
+                      reference.setCueSelected(0, true) && reference.setCueSelected(0, false) &&
+                      reference.setCueSelected(1, false) && reference.setCueSelected(0, true) &&
+                      retained.isCueSelected(0) && !retained.isCueSelected(1),
+                      "queued CUE toggles did not apply in order to the audio owner's selection");
+    passed &= require(reference.renderBuses(referenceMaster, referenceCue) && sameBits(master, referenceMaster) &&
+                      sameBits(cue, referenceCue) && sameMeters(retained.meters(), reference.meters()) &&
+                      retained.sourceFrame(0) == reference.sourceFrame(0) &&
+                      retained.sourceFrame(1) == reference.sourceFrame(1) &&
+                      retained.frameClock() == reference.frameClock() && readA.calls + readB.calls == calls,
+                      "retained CUE changed master, source reads, timing, or the ordered ramps");
+    passed &= require(retained.renderBuses(master, cue) && reference.renderBuses(referenceMaster, referenceCue) &&
+                      sameBits(master, referenceMaster) && sameBits(cue, referenceCue) &&
+                      sameMeters(retained.meters(), reference.meters()) && !retained.remixCue(held, first, cue),
+                      "resumed playback diverged or accepted an already retired block");
+    return passed;
+}
+bool retainedCueMixesBothGraphSlices()
+{
+    constexpr std::size_t slice = 1024;
+    constexpr std::size_t frames = 2 * slice;
+    std::vector<float> source(frames * 2);
+    for (std::size_t i = 0; i < source.size(); ++i)
+        source[i] = static_cast<float>(static_cast<int>(i % 31) - 15) / 31.F;
+    Reader reader{source};
+    RenderCore retained(reader.source());
+    RenderCore reference{std::span<const float>(source)};
+    std::vector<float> master(frames * 2), cue(frames * 2);
+    std::vector<float> expectedMaster(frames * 2), expectedCue(frames * 2);
+    const std::array command{Command{Type::CueOn, 0}};
+    if (!require(retained.configureRamps(240) && reference.configureRamps(240) &&
+                 reference.apply(command[0]),
+                 "prepare split retained CUE comparison"))
+        return false;
+    RenderCore::CueBlock captured;
+    auto first = [](auto& buffer) { return std::span(buffer).first(slice * 2); };
+    auto second = [](auto& buffer) { return std::span(buffer).subspan(slice * 2); };
+    if (!require(retained.captureBuses(first(master), first(cue), captured) &&
+                 !retained.captureBuses(second(master), second(cue), captured, slice + 1) &&
+                 retained.captureBuses(second(master), second(cue), captured, slice),
+                 "only the contiguous slice may extend the captured block"))
+        return false;
+    const auto calls = reader.calls;
+    return require(retained.remixCue(captured, command, cue) &&
+                   reference.renderBuses(expectedMaster, expectedCue) &&
+                   sameBits(master, expectedMaster) && sameBits(cue, expectedCue) &&
+                   retained.frameClock() == frames && retained.sourceFrame(0) == frames &&
+                   reader.calls == calls && reader.largestRequest <= slice,
+                   "retained CUE across the graph block changed samples or read clocks");
+}
+
 } // namespace
 
 int main()
@@ -302,5 +395,7 @@ int main()
     const bool invalid = invalidCallsAndCommandsPreserveState();
     const bool overflow = finiteOverflowAndMeterSquares();
     const bool partitions = partitionsPreserveBusesAndMeterEnergy();
-    return independent && transport && source && invalid && overflow && partitions ? 0 : 1;
+    const bool retained = retainedCuePreservesMasterAcrossOrderedChanges() &&
+        retainedCueMixesBothGraphSlices();
+    return independent && transport && source && invalid && overflow && partitions && retained ? 0 : 1;
 }

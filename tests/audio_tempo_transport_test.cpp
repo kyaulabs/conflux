@@ -139,6 +139,78 @@ void commandsAndDiscontinuities()
             !plain.tempoState(0).supported, "memory source unexpectedly supported processing");
 }
 
+void hotCueRecallKeepsPendingTempoSeek()
+{
+    Source source;
+    const std::array<float, 12> peer{.25F,.5F,.25F,.5F,.25F,.5F,.25F,.5F,.25F,.5F,.25F,.5F};
+    RenderCore core(source.ref(), AudioSource::fromMemory(peer));
+    RenderCore::HotCues cues;
+    cues.set[0] = cues.set[1] = true;
+    cues.frames[1] = 2;
+    require(core.setTempoPercent(0, 6) && core.toggleMasterTempo(0) && core.setPlaying(0, false) &&
+                core.restoreHotCues(0, cues), "Cannot set up pending hot cue recall");
+    source.state.pending = true;
+    RenderCore::Command recall;
+    recall.type = RenderCore::Command::Type::HotCue;
+    require(core.apply(recall) && core.isPlaying(0) && source.seeks == 1 && core.sourceFrame(0) == 0,
+            "Hot cue did not start playing from pause");
+    const auto generation = core.tempoState(0).generation;
+    const auto revision = core.transportRevision(0);
+    std::array<float, 4> output{};
+    require(core.render(output) && core.sourceFrame(0) == 0 && core.sourceFrame(1) == 2 &&
+                core.isBuffering(0) && output == std::array<float, 4>{.25F,.5F,.25F,.5F},
+            "Pending hot cue interrupted the other deck");
+    require(core.apply(recall) && core.tempoState(0).generation == generation && source.seeks == 1 &&
+                core.transportRevision(0) > revision,
+            "Duplicate hot cue restarted its pending tempo seek");
+
+    require(core.setPlaying(0, false) && core.apply(recall) && source.seeks == 2,
+            "Explicit pause did not invalidate hot cue coalescing");
+    recall.hotCue = 1;
+    require(core.apply(recall) && source.seeks == 3 && core.sourceFrame(0) == 2 &&
+                core.apply(recall) && source.seeks == 3,
+            "A different hot cue did not supersede pending work exactly once");
+    source.state.pending = false;
+    source.budget = 2;
+    require(core.render(output) && core.sourceFrame(0) > 2 && core.sourceFrame(1) == 4 &&
+                output == std::array<float, 4>{3.25F,-2.5F,4.25F,-3.5F},
+            "Finished hot cue seek did not resume both decks");
+    require(core.apply(recall) && source.seeks == 4 && core.sourceFrame(0) == 2,
+            "Hot cue did not retrigger after playback advanced");
+}
+
+void relativeTempoCommandsUseTheRequestedSpeed()
+{
+    Source a, b;
+    RenderCore core(a.ref(), b.ref());
+    require(core.setTempoPercent(0, 5.75) && core.toggleMasterTempo(0) && core.setTempoPercent(1, -1),
+            "Cannot set initial tempos");
+    const auto initialGeneration = core.tempoState(0).generation;
+    RenderCore::Command command;
+    command.type = RenderCore::Command::Type::TempoPercent;
+    command.relativeTempo = true;
+    for (const auto [step, expected] : std::array<std::array<double,2>,4>{{
+             {.5, 6.}, {-.25, 5.75}, {.125, 5.875}, {-.5, 5.375}}}) {
+        command.tempoPercent = step;
+        require(core.apply(command) && core.tempoState(0).percent == expected &&
+                    core.tempoState(0).appliedPercent == 0 && core.tempoState(0).keyLock &&
+                    core.tempoState(0).generation == initialGeneration && core.tempoState(1).percent == -1,
+                "Relative tempo used the applied speed, lost order, or mutated the peer or mode");
+    }
+    require(core.setTempoPercent(0, -5.75), "Cannot set an absolute tempo after key steps");
+    command.tempoPercent = -.5;
+    require(core.apply(command) && core.tempoState(0).percent == -6., "Relative tempo did not clamp at -6");
+    for (const auto bad : {-6.01, 6.01, std::numeric_limits<double>::infinity(),
+                           std::numeric_limits<double>::quiet_NaN()}) {
+        command.tempoPercent = bad;
+        require(!core.apply(command) && core.tempoState(0).percent == -6.,
+                "Invalid relative tempo changed the source");
+    }
+    command.deck = 2;
+    command.tempoPercent = .5;
+    require(!core.apply(command), "Relative tempo accepted an invalid deck");
+}
+
 void malformedMetadataFailsClosed()
 {
     for (int mode = 1; mode <= 5; ++mode) {
@@ -165,6 +237,8 @@ int main()
     try {
         independentClocksPauseStarvationAndTail();
         commandsAndDiscontinuities();
+        hotCueRecallKeepsPendingTempoSeek();
+        relativeTempoCommandsUseTheRequestedSpeed();
         malformedMetadataFailsClosed();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n'; return 1;

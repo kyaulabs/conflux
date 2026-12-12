@@ -25,7 +25,8 @@ inline library::StemEngine makeStemEngineFixture(const QString& directory, const
     result.pythonExecutable = QFileInfo(QStandardPaths::findExecutable("python3")).canonicalFilePath();
     result.exporterPath = QDir(directory).filePath("exporter.py");
     result.workerPath = QDir(directory).filePath("worker.py");
-    result.runtimePath = QDir(directory).filePath("runtime.bin");
+    result.runtimePath = QDir(directory).filePath(mode == "bundled-cpu" ? "conflux-stem-runtime-openvino" : "runtime.bin");
+    if (mode == "bundled-cpu") result.backend = "cpu";
     result.modelPath = QDir(directory).filePath("model.bin");
     result.maxSeconds = 5;
     result.requestTimeout = 1;
@@ -44,18 +45,26 @@ def identity(path):
             digest.update(block); size += len(block)
     return {'sha256': digest.hexdigest(), 'bytes': size}
 def describe():
-    return {'schema': 1, 'helper_sha256': identity(P)['sha256'],
+    description = {'schema': 1, 'helper_sha256': identity(P)['sha256'],
             'worker_sha256': identity(P.with_name('worker.py'))['sha256'], 'numpy_version': 'fixture-1',
             'input': {'format': 'f32le', 'sample_rate': 44100, 'channels': 2},
             'window_frames': 343980, 'hop_frames': 257985, 'overlap_frames': 85995,
             'normalization': 'track-mono-sample-variance-f32-v1',
             'overlap_add': 'fixed-grid-triangle-f32-v1'}
+    if MODE == 'bundled-cpu':
+        description['runtime_revision'] = P.with_name('runtime-revision').read_text()
+    return description
 if MODE == 'thread-environment':
     names = ['OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS',
              'CONFLUX_TEST_DESCRIPTOR_SENTINEL']
     stage = 'describe' if sys.argv[1:] == ['--describe'] else 'export'
     P.with_suffix('.' + stage + '-env').write_text(json.dumps({name: os.environ.get(name) for name in names}))
-if sys.argv[1:] == ['--describe']:
+if sys.argv[1:] == ['--describe'] or (MODE == 'bundled-cpu' and sys.argv[1:] ==
+        ['--describe', '--backend', 'cpu', '--runtime', str(P.with_name('conflux-stem-runtime-openvino'))]):
+    if MODE == 'replace-source-link':
+        new_link = P.with_name('replacement-link.wav')
+        new_link.symlink_to(P.with_name('replacement.wav'))
+        new_link.replace(P.with_name('selected.wav'))
     P.with_suffix('.prefix').write_text(sys.prefix)
     print(json.dumps(describe())); sys.exit(0)
 a = argparse.ArgumentParser()
@@ -72,6 +81,9 @@ if MODE == 'flood':
     sys.stdout.buffer.write(b'x' * 131072); sys.stdout.buffer.flush(); time.sleep(60)
 if MODE == 'block':
     time.sleep(60)
+if MODE == 'wait-for-release':
+    while not P.with_suffix('.release').exists():
+        time.sleep(.005)
 input_bytes = pathlib.Path(v.input).stat().st_size
 frames = input_bytes // 8
 destination = pathlib.Path(v.destination)
@@ -85,7 +97,11 @@ for index, name in enumerate(NAMES):
     with pathlib.Path(v.input).open('rb') as source, leaf.open('xb') as target:
         while block := source.read(4096 * 8):
             values = struct.unpack('<' + 'f' * (len(block) // 4), block)
-            samples = [sample * (index + 1) / 4 for sample in values]
+            if MODE == 'vocal-activity':
+                mono = values[::2] if name == 'vocals' else [value / math.sqrt(3) for value in values[1::2]]
+                samples = [sample for value in mono for sample in (value, -value)]
+            else:
+                samples = [sample * (index + 1) / 4 for sample in values]
             if MODE == 'nonfinite' and index == 2 and source.tell() == input_bytes:
                 samples[-1] = float('nan')
             data = struct.pack('<' + 'f' * len(samples), *samples)
@@ -104,7 +120,7 @@ manifest = {'schema': 1, 'describe': d,
     'model': identity(v.model),
     'runtime': dict(identity(v.runtime), ready={'sample_rate': 44100, 'channels': 2,
         'segment_frames': 343980, 'stems': NAMES, 'backend': v.backend, 'threads': v.threads,
-        'revision': 'a' * 40, 'weight_storage': 'native', 'fence_wait_mode': 'blocking'}),
+        'revision': d.get('runtime_revision', 'a' * 40), 'weight_storage': 'native', 'fence_wait_mode': 'blocking'}),
     'separation': {'worker_sha256': d['worker_sha256'], 'numpy_version': d['numpy_version'],
         'mean': 0.0, 'std': 1.0, 'window_frames': 343980, 'hop_frames': 257985,
         'overlap_frames': 85995, 'normalization': d['normalization'], 'overlap_add': d['overlap_add']},
@@ -113,6 +129,8 @@ manifest = {'schema': 1, 'describe': d,
         'max_job_bytes': v.max_job_bytes, 'max_seconds': v.max_seconds,
         'request_timeout': v.request_timeout, 'max_diagnostic_bytes': v.max_diagnostic_bytes},
     'reservation_bytes': 5 * input_bytes + 13759200 + v.max_diagnostic_bytes + 16384}
+if MODE == 'bundled-cpu' and P.with_name('inconsistent-runtime').exists():
+    manifest['runtime']['ready']['revision'] = '0' * 40
 if MODE == 'wrong-order': manifest['stems'].reverse()
 if MODE == 'wrong-model': manifest['model']['sha256'] = '0' * 64
 if MODE == 'wrong-describe': manifest['describe'] = dict(d, numpy_version='changed')

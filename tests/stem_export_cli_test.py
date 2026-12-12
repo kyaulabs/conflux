@@ -6,10 +6,12 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import runpy
 import signal
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -47,6 +49,26 @@ class ExportCliTest(unittest.TestCase):
             self.assertEqual(exporter.main(["--describe"]), 0)
         factory.assert_not_called()
         self.assertEqual(json.loads(out.buffer.getvalue()), exporter.describe())
+
+    def test_bundled_description_tracks_openvino_build_without_inference(self):
+        runtime = Path(worker.__file__).with_name("openvino_runtime.py")
+        revision = runpy.run_path(str(runtime))["runtime_revision"]
+        results = []
+        for version in ("test-build-a", "test-build-b"):
+            out = Stream()
+            openvino = SimpleNamespace(get_version=lambda: version)
+            with (patch.dict(sys.modules, {"openvino": openvino}),
+                  patch.object(exporter.np, "__version__", "2.0.0"),
+                  patch.object(exporter, "StemWorker") as factory,
+                  patch.object(exporter.sys, "stdout", out)):
+                self.assertEqual(exporter.main(["--describe", "--backend", "cpu", "--runtime", str(runtime)]), 0)
+                reference = exporter.describe()
+            factory.assert_not_called()
+            description = json.loads(out.buffer.getvalue())
+            self.assertEqual(description.pop("runtime_revision"), revision(version, "2.0.0"))
+            self.assertEqual(description, reference)
+            results.append(json.loads(out.buffer.getvalue()))
+        self.assertNotEqual(results[0], results[1])
 
     def test_fixed_arguments_wrap_api_and_restore_signal_handlers(self):
         out, err = Stream(), Stream()

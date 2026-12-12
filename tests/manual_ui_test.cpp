@@ -14,6 +14,8 @@
 #include <QQmlContext>
 #include <QQmlError>
 #include <QQmlExpression>
+#include <QQmlListReference>
+#include <QJSValue>
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
@@ -112,10 +114,14 @@ public:
         QVariantList ports;
         for (int port = 1; port <= 4; ++port)
             ports.append(QVariantMap{{"key", QString("port%1").arg(port)},
-                                      {"label", QString("Interface output %1").arg(port)}});
+                                      {"label", QString("Interface output %1").arg(port)},
+                                      {"sinkKey", QString::number((port - 1) / 2)}});
         routing_ = {{"ports", ports}, {"masterReady", false}, {"cueReady", false},
                     {"masterLeft", ""}, {"masterRight", ""}, {"cueLeft", ""}, {"cueRight", ""},
-                    {"defaultSink", "Laptop Speakers"}, {"masterError", ""}, {"cueError", ""}};
+                    {"defaultSink", "Laptop Speakers"},
+                    {"defaultMasterPorts", QVariantList{"port1", "port2"}}, {"activeMasterPorts", QVariantList{}},
+                    {"masterError", ""}, {"cueError", ""},
+                    {"cueLabel", "CUE UNROUTED"}, {"cueDescription", "Choose separate headphone outputs in Audio / Rec. Cue is silent."}};
         recording_ = {{"status", "Idle"}, {"path", ""}, {"error", ""}, {"active", false},
                       {"acceptedFrames", 0}, {"writtenFrames", 0}, {"overflowFrames", 0}};
         preparation_ = {{"status", "Idle"}, {"deck", -1}, {"name", ""},
@@ -145,6 +151,13 @@ public:
     void snapshotMasterGain(double value) { master_ = value; emit stateChanged(); }
     void snapshotCueGain(double value) { cue_ = value; emit stateChanged(); }
     void setNumericAcknowledgement(bool value) { acknowledgeNumeric_ = value; }
+    void deferCueAcknowledgement() { acknowledgeCue_ = false; }
+    void deferPlaybackAcknowledgement()
+    {
+        acknowledgePlayback_ = false;
+        for (int deck = 0; deck < 2; ++deck)
+            pendingPlayback_[deck] = decks_[deck].toMap()["playing"].toBool();
+    }
     QVariantMap meters() const { return meters_; }
     QVariantMap audioRouting() const { return routing_; }
     QVariantMap recording() const { return recording_; }
@@ -171,6 +184,20 @@ public:
     }
     void setBusy(bool value) { busy_ = value; emit stateChanged(); }
     void setReady(bool value) { ready_ = value; emit stateChanged(); }
+    void setCueRouteFeedback(const QString& label, const QString& description, bool ready)
+    {
+        routing_["cueReady"] = ready;
+        routing_["cueLabel"] = label;
+        routing_["cueDescription"] = description;
+        emit stateChanged();
+    }
+    void setCueRouteReady(bool value)
+    {
+        if (value)
+            setCueRouteFeedback("CUE ROUTED", "Separate headphone output is ready.", true);
+        else
+            setCueRouteFeedback("CUE UNROUTED", "Choose separate headphone outputs in Audio / Rec. Cue is silent.", false);
+    }
     void setError(const QString& value) { error_ = value; emit stateChanged(); }
     void setCueAccepted(bool value) { acceptCue_ = value; }
     void setJogAccepted(bool value) { acceptJog_ = value; }
@@ -200,6 +227,16 @@ public:
         decks_[0] = state;
         emit stateChanged();
     }
+    void setActiveMasterPorts(const QVariantList& ports)
+    {
+        routing_["masterReady"] = ports.size() == 2;
+        routing_["activeMasterPorts"] = ports;
+        emit stateChanged();
+    }
+    void setDefaultMasterPorts(const QVariantList& ports)
+    { routing_["defaultMasterPorts"] = ports; emit stateChanged(); }
+    void setPlaybackPorts(const QVariantList& ports)
+    { routing_["ports"] = ports; emit stateChanged(); }
     void setRoutingError(const QString& error)
     { routing_["cueError"] = error; emit stateChanged(); }
     void setRecording(const QString& status, bool active, const QString& error = {})
@@ -313,9 +350,19 @@ public:
         auto state = decks_[deck].toMap();
         calls.append(QVariantMap{{"action", "playing"}, {"deck", deck}, {"value", playing},
                                  {"previewBefore", state["cuePreview"]}});
+        if (!acknowledgePlayback_) {
+            pendingPlayback_[deck] = playing;
+            return;
+        }
         state["playing"] = playing;
         decks_[deck] = state;
         emit stateChanged();
+    }
+    Q_INVOKABLE void togglePlaying(int deck)
+    {
+        const auto playing = acknowledgePlayback_ ? decks_[deck].toMap()["playing"].toBool()
+                                                   : pendingPlayback_[deck];
+        setPlaying(deck, !playing);
     }
     Q_INVOKABLE void seekSeconds(int deck, double seconds)
     {
@@ -327,9 +374,11 @@ public:
         calls.append(QVariantMap{{"action", "jog"}, {"deck", deck}, {"frames", frames}});
         if (!acceptJog_)
             return false;
-        const auto state = decks_[deck].toMap();
-        snapshotPosition(deck, std::clamp(state["positionSeconds"].toDouble() + frames / 48000.0,
-                                         0.0, state["durationSeconds"].toDouble()));
+        if (acknowledgeNumeric_) {
+            const auto state = decks_[deck].toMap();
+            snapshotPosition(deck, std::clamp(state["positionSeconds"].toDouble() + frames / 48000.0,
+                                             0.0, state["durationSeconds"].toDouble()));
+        }
         return true;
     }
     // This endpoint records routing only. It neither produces scratch PCM nor
@@ -372,10 +421,14 @@ public:
         decks_[deck] = state;
         emit stateChanged();
     }
-    Q_INVOKABLE void setStemGain(int deck, int stem, double gain)
+    Q_INVOKABLE void setStemGain(int deck, int stem, double gain, bool relative = false)
     {
-        calls.append(QVariantMap{{"action", "stemGain"}, {"deck", deck}, {"stem", stem}, {"value", gain}});
-        if (acknowledgeNumeric_) snapshotStemGain(deck, stem, gain);
+        calls.append(QVariantMap{{"action", relative ? "stemGainStep" : "stemGain"}, {"deck", deck}, {"stem", stem},
+                                 {relative ? "delta" : "value", gain}});
+        if (acknowledgeNumeric_) {
+            const auto accepted = decks_[deck].toMap()["stemGains"].toList()[stem].toDouble();
+            snapshotStemGain(deck, stem, relative ? std::clamp(accepted + gain, 0., 1.) : gain);
+        }
     }
     void snapshotEqGain(int deck, int band, double db)
     {
@@ -391,33 +444,50 @@ public:
         calls.append(QVariantMap{{"action", "eq"}, {"deck", deck}, {"band", band}, {"value", db}});
         if (acknowledgeNumeric_) snapshotEqGain(deck, band, db);
     }
-    Q_INVOKABLE void setDeckGain(int deck, double gain)
+    Q_INVOKABLE void stepEqGain(int deck, int band, double delta)
     {
-        calls.append(QVariantMap{{"action", "gain"}, {"deck", deck}, {"value", gain}});
-        if (!acknowledgeNumeric_) return;
+        calls.append(QVariantMap{{"action", "eqStep"}, {"deck", deck}, {"band", band}, {"delta", delta}});
+        if (acknowledgeNumeric_) {
+            const auto db = decks_[deck].toMap()["eqGainDb"].toList()[band].toDouble();
+            const auto position = std::clamp(.5 + db / (db <= 0. ? 52. : 12.) + delta, 0., 1.);
+            snapshotEqGain(deck, band, (position - .5) * (position <= .5 ? 52. : 12.));
+        }
+    }
+    void snapshotDeckGain(int deck, double gain)
+    {
         auto state = decks_[deck].toMap();
         state["gain"] = gain;
         decks_[deck] = state;
         emit stateChanged();
     }
-    Q_INVOKABLE void setMasterGain(double gain)
+    Q_INVOKABLE void setDeckGain(int deck, double gain, bool relative = false)
     {
-        calls.append(QVariantMap{{"action", "master"}, {"value", gain}});
-        if (!acknowledgeNumeric_) return;
-        master_ = gain;
-        emit stateChanged();
+        calls.append(QVariantMap{{"action", relative ? "gainStep" : "gain"}, {"deck", deck},
+                                 {relative ? "delta" : "value", gain}});
+        if (acknowledgeNumeric_)
+            snapshotDeckGain(deck, relative ? std::clamp(decks_[deck].toMap()["gain"].toDouble() + gain, 0., 1.) : gain);
     }
-    Q_INVOKABLE void setCueGain(double gain)
+    Q_INVOKABLE void setMasterGain(double gain, bool relative = false)
     {
-        calls.append(QVariantMap{{"action", "cueGain"}, {"value", gain}});
-        if (!acknowledgeNumeric_) return;
-        cue_ = gain;
-        emit stateChanged();
+        calls.append(QVariantMap{{"action", relative ? "masterStep" : "master"}, {relative ? "delta" : "value", gain}});
+        if (acknowledgeNumeric_)
+            snapshotMasterGain(relative ? std::clamp(master_ + gain, 0., 1.) : gain);
+    }
+    Q_INVOKABLE void setCueGain(double gain, bool relative = false)
+    {
+        calls.append(QVariantMap{{"action", relative ? "cueGainStep" : "cueGain"}, {relative ? "delta" : "value", gain}});
+        if (acknowledgeNumeric_)
+            snapshotCueGain(relative ? std::clamp(cue_ + gain, 0., 1.) : gain);
     }
     Q_INVOKABLE void setCrossfader(double position)
     {
         calls.append(QVariantMap{{"action", "crossfader"}, {"value", position}});
         if (acknowledgeNumeric_) snapshotCrossfader(position);
+    }
+    Q_INVOKABLE void stepCrossfader(double delta)
+    {
+        calls.append(QVariantMap{{"action", "crossfaderStep"}, {"delta", delta}});
+        if (acknowledgeNumeric_) snapshotCrossfader(std::clamp(crossfader_ + delta, 0., 1.));
     }
     // Command recording deliberately does not acknowledge a loop or move the
     // cursor. Tests deliver separate snapshots, as the audio owner does.
@@ -430,31 +500,39 @@ public:
     // Like loop commands, tempo requests do not mutate acknowledged snapshots.
     Q_INVOKABLE void setTempoPercent(int deck, double percent)
     { calls.append(QVariantMap{{"action", "tempo"}, {"deck", deck}, {"value", percent}}); }
-    Q_INVOKABLE void setTempoBpm(int deck, double bpm)
-    { calls.append(QVariantMap{{"action", "tempoBpm"}, {"deck", deck}, {"value", bpm}}); }
-    Q_INVOKABLE void setBpmOverride(int deck, double bpm)
-    { calls.append(QVariantMap{{"action", "bpmOverride"}, {"deck", deck}, {"value", bpm}}); }
-    Q_INVOKABLE void clearBpmOverride(int deck)
-    { calls.append(QVariantMap{{"action", "bpmAutomatic"}, {"deck", deck}}); }
+    Q_INVOKABLE void setTempoBpm(int deck, double bpm, bool relative = false)
+    { calls.append(QVariantMap{{"action", relative ? "tempoBpmStep" : "tempoBpm"}, {"deck", deck}, {"value", bpm}}); }
+    bool acceptBpmEdit = true;
+    Q_INVOKABLE bool setBpmOverride(int deck, double bpm)
+    {
+        calls.append(QVariantMap{{"action", "bpmOverride"}, {"deck", deck}, {"value", bpm}});
+        return acceptBpmEdit;
+    }
+    Q_INVOKABLE bool clearBpmOverride(int deck)
+    {
+        calls.append(QVariantMap{{"action", "bpmAutomatic"}, {"deck", deck}});
+        return acceptBpmEdit;
+    }
     Q_INVOKABLE void toggleMasterTempo(int deck)
     { calls.append(QVariantMap{{"action", "masterTempo"}, {"deck", deck}}); }
     Q_INVOKABLE void resetTempo(int deck)
     { calls.append(QVariantMap{{"action", "tempoReset"}, {"deck", deck}}); }
-    Q_INVOKABLE void setCueSelected(int deck, bool selected)
+    Q_INVOKABLE void toggleCueSelected(int deck)
     {
-        calls.append(QVariantMap{{"action", "cueSelected"}, {"deck", deck}, {"value", selected}});
+        calls.append(QVariantMap{{"action", "cueToggle"}, {"deck", deck}});
+        if (!acknowledgeCue_) return;
         auto state = decks_[deck].toMap();
-        state["cueSelected"] = selected;
+        state["cueSelected"] = !state["cueSelected"].toBool();
         decks_[deck] = state;
         emit stateChanged();
     }
     Q_INVOKABLE void refreshAudioRouting()
     { calls.append(QVariantMap{{"action", "refreshRouting"}}); }
     Q_INVOKABLE void configureAudioRouting(const QString& masterLeft, const QString& masterRight,
-                                          const QString& cueLeft, const QString& cueRight)
+                                          const QString& cueLeft, const QString& cueRight, bool preserveMaster = false)
     {
         calls.append(QVariantMap{{"action", "routing"}, {"masterLeft", masterLeft}, {"masterRight", masterRight},
-                                 {"cueLeft", cueLeft}, {"cueRight", cueRight}});
+                                 {"cueLeft", cueLeft}, {"cueRight", cueRight}, {"preserveMaster", preserveMaster}});
         routing_["masterLeft"] = masterLeft;
         routing_["masterRight"] = masterRight;
         routing_["cueLeft"] = cueLeft;
@@ -474,6 +552,8 @@ public:
     }
     Q_INVOKABLE bool hotCue(int deck, int slot)
     { calls.append(QVariantMap{{"action", "hotCue"}, {"deck", deck}, {"slot", slot}}); return true; }
+    Q_INVOKABLE bool jumpToNextVocalEntry(int deck, const QString& source, const QString& generation)
+    { calls.append(QVariantMap{{"action", "vocalEntry"}, {"deck", deck}, {"source", source}, {"generation", generation}}); return true; }
     Q_INVOKABLE bool clearHotCue(int deck, int slot)
     { calls.append(QVariantMap{{"action", "clearHotCue"}, {"deck", deck}, {"slot", slot}}); return true; }
     Q_INVOKABLE bool cuePress(int deck)
@@ -519,6 +599,9 @@ private:
     bool libraryReady_ = true;
     bool acceptCue_ = true, acceptJog_ = true;
     bool acknowledgeNumeric_ = true;
+    bool acknowledgeCue_ = true;
+    bool acknowledgePlayback_ = true;
+    std::array<bool, 2> pendingPlayback_{};
     bool acceptScratchBegin_ = true, acceptScratchMove_ = true;
     quint64 scratchSerial_ = 0;
     std::array<QString, 2> scratchTokens_{};
@@ -685,6 +768,123 @@ private slots:
         ui_.reset();
         QCoreApplication::sendPostedEvents();
         QCoreApplication::processEvents();
+    }
+
+    void controlStatusScrollsAndRestoresFocus_data()
+    {
+        QTest::addColumn<QSize>("viewport");
+        QTest::addColumn<int>("fontPixels");
+        QTest::newRow("minimum") << QSize(1180, 760) << 15;
+        QTest::newRow("laptop-large-text") << QSize(1280, 800) << 19;
+    }
+
+    void controlStatusScrollsAndRestoresFocus()
+    {
+        QFETCH(QSize, viewport);
+        QFETCH(int, fontPixels);
+        const auto oldFont = QGuiApplication::font();
+        const auto restoreFont = qScopeGuard([&] {
+            ui_.reset();
+            QGuiApplication::setFont(oldFont);
+        });
+        ui_.reset();
+        auto font = oldFont;
+        font.setPixelSize(fontPixels);
+        QGuiApplication::setFont(font);
+        ui_ = std::make_unique<UiFixture>();
+        ui_->load();
+        QVERIFY(ui_->window);
+        ui_->window->resize(viewport);
+        QVERIFY(QTest::qWaitForWindowExposed(ui_->window));
+
+        auto* button = ui_->item("controlStatusOpen");
+        auto* popup = ui_->object("controlStatus");
+        QVERIFY(button && popup);
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(button));
+        QTRY_VERIFY(popup->property("opened").toBool());
+        auto* scroll = ui_->item("controlStatusScroll");
+        auto* close = ui_->item("controlStatusClose");
+        QVERIFY(scroll && close);
+        QTRY_VERIFY(scroll->hasActiveFocus());
+        verifyControlsFit({"controlStatusScroll", "controlStatusClose"});
+        auto* flickable = scroll->property("contentItem").value<QQuickItem*>();
+        QVERIFY(flickable);
+        QTRY_VERIFY(flickable->property("contentHeight").toReal() > flickable->height());
+        const auto closeBefore = ui_->center(close);
+        QTest::keyClick(ui_->window, Qt::Key_PageDown);
+        QTRY_VERIFY(flickable->property("contentY").toReal() > 0);
+        QCOMPARE(ui_->center(close), closeBefore);
+        QTest::keyClick(ui_->window, Qt::Key_PageUp);
+        QTRY_COMPARE(flickable->property("contentY").toReal(), 0.);
+        QTest::keyClick(ui_->window, Qt::Key_Tab);
+        QTRY_VERIFY(close->hasActiveFocus());
+        QTest::keyClick(ui_->window, Qt::Key_Escape);
+        QTRY_VERIFY(!popup->property("visible").toBool());
+        QTRY_VERIFY(button->hasActiveFocus());
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
+    void mixerTextContrastUsesTheActualBackground()
+    {
+        const auto luminance = [](const QColor& color) {
+            const auto linear = [](double x) { return x <= .04045 ? x / 12.92 : std::pow((x + .055) / 1.055, 2.4); };
+            return .2126 * linear(color.redF()) + .7152 * linear(color.greenF()) + .0722 * linear(color.blueF());
+        };
+        const auto contrast = [&](const QColor& foreground, const QColor& background) {
+            const auto [low, high] = std::minmax({luminance(foreground), luminance(background)});
+            return (high + .05) / (low + .05);
+        };
+        const auto findText = [](auto&& self, QQuickItem* item, const QString& text) -> QQuickItem* {
+            if (item->isVisible() && item->property("text").toString() == text) return item;
+            for (auto* child : item->childItems())
+                if (auto* found = self(self, child, text)) return found;
+            return nullptr;
+        };
+        const auto checkText = [&](const QString& text, bool isChannel, bool dark) {
+            auto* item = findText(findText, ui_->window->contentItem(), text);
+            QVERIFY2(item, qPrintable(text));
+            const QColor foreground = item->property("color").value<QColor>();
+            QVERIFY(foreground.isValid());
+            auto* panel = item->parentItem();
+            if (isChannel) {
+                while (panel && !panel->property("deckColor").isValid()) panel = panel->parentItem();
+                QVERIFY(panel);
+                const auto background = panel->property("color").value<QColor>();
+                QVERIFY(background.isValid());
+                const auto ratio = contrast(foreground, background);
+                QVERIFY2(ratio >= 4.5, qPrintable(QString("%1 contrast %2").arg(text).arg(ratio)));
+                return;
+            }
+            while (panel && !panel->property("etched").isValid()) panel = panel->parentItem();
+            QVERIFY(panel);
+            const auto gradient = panel->property("gradient").value<QJSValue>();
+            const QQmlListReference stops(gradient.toQObject(), "stops");
+            QVERIFY(stops.isValid() && stops.count() >= 2);
+            const QColor brush(dark ? "#FFFFFF" : "#525860");
+            for (qsizetype i = 0; i < stops.count(); ++i) {
+                const auto color = stops.at(i)->property("color").value<QColor>();
+                const auto blend = [](double base, double line) { return .975 * base + .025 * line; };
+                const auto blended = QColor::fromRgbF(blend(color.redF(), brush.redF()),
+                                                       blend(color.greenF(), brush.greenF()),
+                                                       blend(color.blueF(), brush.blueF()));
+                const auto ratio = std::min(contrast(foreground, color), contrast(foreground, blended));
+                QVERIFY2(ratio >= 4.5, qPrintable(QString("%1 contrast %2").arg(text).arg(ratio)));
+            }
+        };
+        auto* theme = ui_->item("themeToggle");
+        QVERIFY(theme);
+        ui_->endpoint.setCueRouteReady(true);
+        for (const bool dark : {true, false}) {
+            if (!dark) QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(theme));
+            QTRY_COMPARE(theme->property("text").toString(), dark ? QString("LIGHT") : QString("DARK"));
+            checkText("2 / A", true, dark);
+            checkText("3 / B", true, dark);
+            for (const auto* text : {"MASTER LEVEL", "CUE LEVEL", "4 CHANNEL", "CUE ROUTED"})
+                checkText(QString::fromUtf8(text), false, dark);
+        }
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
     void windowChromeFitsAndLeavesHeaderControlsReachable_data()
@@ -884,6 +1084,226 @@ private slots:
         QTRY_VERIFY(status->property("text").toString().startsWith("END OF TRACK"));
     }
 
+    void audioFooterFollowsLoadedDeckAndOutput()
+    {
+        auto* const status = ui_->item("audioStatus");
+        QVERIFY(status);
+        const auto text = [status] { return status->property("text").toString(); };
+        const auto empty = QStringLiteral("OPEN LIBRARY TO LOAD A TRACK");
+        const auto noOutput = QStringLiteral("NO OUTPUT · CHECK AUDIO / REC");
+        QTRY_COMPARE(text(), empty);
+        for (int deck : {0, 1}) {
+            ui_->endpoint.loadState(deck);
+            QTRY_COMPARE(text(), noOutput);
+            ui_->endpoint.setBusy(true);
+            QTRY_COMPARE(text(), QStringLiteral("Updating audio…"));
+            ui_->endpoint.setBusy(false);
+            ui_->endpoint.setReady(true);
+            QTRY_COMPARE(text(), QStringLiteral("AUDIO READY"));
+            ui_->endpoint.setReady(false);
+            QTRY_COMPARE(text(), noOutput);
+            ui_->endpoint.unloadState(deck);
+            QTRY_COMPARE(text(), empty);
+        }
+    }
+
+    void playAccessibleDescriptionFollowsDeckStatus_data()
+    {
+        QTest::addColumn<QSize>("viewport");
+        QTest::addColumn<bool>("lcdStatusVisible");
+        QTest::newRow("compact") << QSize(1180, 760) << false;
+        QTest::newRow("wide") << QSize(1680, 1020) << true;
+    }
+
+    void playAccessibleDescriptionFollowsDeckStatus()
+    {
+        QFETCH(QSize, viewport);
+        QFETCH(bool, lcdStatusVisible);
+        ui_->window->resize(viewport);
+        QTRY_COMPARE(ui_->window->size(), viewport);
+        auto* const a = ui_->item("deck0Play");
+        auto* const b = ui_->item("deck1Play");
+        auto* const lcd = ui_->item("deck0TransportStatus");
+        QVERIFY(a && b && lcd);
+        QTRY_COMPARE(lcd->isVisible(), lcdStatusVisible);
+        auto* const a11y = QAccessible::queryAccessibleInterface(a);
+        auto* const b11y = QAccessible::queryAccessibleInterface(b);
+        QVERIFY(a11y && b11y);
+        QTRY_VERIFY(a11y->text(QAccessible::Description).startsWith(QStringLiteral("Playback status is empty. ")));
+        QVERIFY(!a->isEnabled());
+
+        ui_->endpoint.loadState(0, 4.0);
+        ui_->endpoint.loadState(1, 2.0);
+        ui_->endpoint.setReady(true);
+        QTRY_COMPARE(a11y->text(QAccessible::Name), QStringLiteral("Play Deck A"));
+        QTRY_COMPARE(a11y->text(QAccessible::Description), QStringLiteral("Playback status is paused. Start playback."));
+        QTRY_COMPARE(b11y->text(QAccessible::Description), QStringLiteral("Playback status is paused. Start playback."));
+
+        ui_->endpoint.snapshotDeck(0, {{"playing", true}});
+        QTRY_COMPARE(a11y->text(QAccessible::Name), QStringLiteral("Pause Deck A"));
+        QTRY_COMPARE(a11y->text(QAccessible::Description), QStringLiteral("Playback status is playing. Pause playback."));
+        QVERIFY(a->parentItem()->property("indicatorOn").toBool());
+        ui_->endpoint.setReady(false);
+        QTRY_VERIFY(!a->isEnabled());
+        QTRY_VERIFY(a11y->text(QAccessible::Description).startsWith(QStringLiteral("Playback status is no output. ")));
+        QTRY_VERIFY(b11y->text(QAccessible::Description).startsWith(QStringLiteral("Playback status is no output. ")));
+        QCOMPARE(lcd->property("text").toString(), QStringLiteral("NO OUTPUT  ·  STEREO 48 kHz"));
+        QVERIFY(!a->parentItem()->property("indicatorOn").toBool());
+        QVERIFY(ui_->endpoint.decks().at(0).toMap().value("playing").toBool());
+        ui_->endpoint.setReady(true);
+        QTRY_COMPARE(a11y->text(QAccessible::Description), QStringLiteral("Playback status is playing. Pause playback."));
+        QTRY_COMPARE(b11y->text(QAccessible::Description), QStringLiteral("Playback status is paused. Start playback."));
+        QTRY_VERIFY(a->parentItem()->property("indicatorOn").toBool());
+        ui_->endpoint.snapshotDeck(0, {{"buffering", true}});
+        QTRY_COMPARE(a11y->text(QAccessible::Name), QStringLiteral("Pause Deck A"));
+        QTRY_COMPARE(a11y->text(QAccessible::Description), QStringLiteral("Playback status is buffering. Pause playback."));
+        ui_->endpoint.snapshotDeck(0, {{"playing", false}, {"buffering", false}, {"cuePreview", true}});
+        QTRY_COMPARE(a11y->text(QAccessible::Description), QStringLiteral("Playback status is cue preview. Start playback."));
+        ui_->endpoint.snapshotDeck(0, {{"playing", true}, {"cuePreview", false}, {"positionSeconds", 10.0}});
+        QTRY_COMPARE(a11y->text(QAccessible::Name), QStringLiteral("Stop Deck A at end of track"));
+        QTRY_COMPARE(a11y->text(QAccessible::Description),
+            QStringLiteral("Playback status is end of track. Clear the play request and leave the cursor at the end of the track."));
+        ui_->endpoint.snapshotDeck(0, {{"sourceReadError", true}});
+        QTRY_VERIFY(a11y->text(QAccessible::Description).startsWith(QStringLiteral("Playback status is read error. ")));
+        QCOMPARE(b11y->text(QAccessible::Name), QStringLiteral("Play Deck B"));
+        QCOMPARE(b11y->text(QAccessible::Description), QStringLiteral("Playback status is paused. Start playback."));
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
+    void audioDrawerKeyboardFocusStaysInView()
+    {
+        const auto originalFont = QGuiApplication::font();
+        const auto restoreFont = qScopeGuard([this, originalFont] {
+            ui_.reset();
+            QGuiApplication::setFont(originalFont);
+        });
+        ui_.reset();
+        auto platformFont = originalFont;
+        platformFont.setPixelSize(19);
+        QGuiApplication::setFont(platformFont);
+        ui_ = std::make_unique<UiFixture>();
+        ui_->load();
+        QVERIFY2(ui_->window, qPrintable(ui_->warnings.join('\n')));
+        QVERIFY(QTest::qWaitForWindowExposed(ui_->window));
+        ui_->window->resize(1180, 760);
+        QTRY_COMPARE(ui_->window->size(), QSize(1180, 760));
+        ui_->endpoint.setReady(true);
+        // A routing diagnostic adds enough wrapped content to put the
+        // recording controls below the fold at the supported font size.
+        ui_->endpoint.setRoutingError(
+            "The selected headphone device disconnected while applying the new route. "
+            "Both headphone links were removed. Refresh the playback port list and reselect "
+            "both headphone channels before applying the outputs again. Your master output "
+            "is still available. Check the device connection before retrying.");
+
+        auto* opener = ui_->item("audioSettingsOpen");
+        auto* drawer = ui_->object("audioSettingsDrawer");
+        QVERIFY(opener && drawer);
+        opener->forceActiveFocus();
+        QTest::keyClick(ui_->window, Qt::Key_Space);
+        QTRY_VERIFY(drawer->property("opened").toBool());
+        auto* firstPicker = ui_->item("masterLeftPort");
+        auto* path = ui_->item("recordingPath");
+        auto* stop = ui_->item("recordingStop");
+        QVERIFY(firstPicker && path && stop);
+        QQuickItem* viewport = path->parentItem();
+        while (viewport && !viewport->property("contentY").isValid())
+            viewport = viewport->parentItem();
+        QVERIFY(viewport);
+        QTRY_VERIFY(viewport->property("contentHeight").toReal() > viewport->height());
+        QCOMPARE(viewport->property("contentY").toReal(), viewport->property("originY").toReal());
+
+        const auto frame = [](QQuickItem* item) {
+            return item->mapRectToScene(QRectF(QPointF(0, 0), item->size()));
+        };
+        const auto fullyVisible = [&](QQuickItem* item) {
+            return frame(viewport).adjusted(-.5, -.5, .5, .5).contains(frame(item));
+        };
+        const auto walk = [&](QQuickItem* target, Qt::Key key) {
+            for (int step = 0; step < 32; ++step) {
+                for (auto* item = ui_->window->activeFocusItem(); item; item = item->parentItem()) {
+                    if (item == target)
+                        return true;
+                }
+                QTest::keyClick(ui_->window, key);
+                QCoreApplication::processEvents();
+            }
+            return false;
+        };
+
+        firstPicker->forceActiveFocus();
+        QVERIFY(fullyVisible(firstPicker));
+        QVERIFY2(!fullyVisible(path), "The test fixture must put the recording path below the fold");
+        QVERIFY2(walk(path, Qt::Key_Tab), "Tab did not reach the recording path");
+        QTRY_VERIFY2(fullyVisible(path), "Tab reached the recording path outside the visible scroll area");
+        QVERIFY(viewport->property("contentY").toReal() > viewport->property("originY").toReal());
+
+        ui_->endpoint.setRecording("Recording", true);
+        QTRY_VERIFY(stop->isEnabled());
+        QVERIFY2(walk(stop, Qt::Key_Tab), "Tab did not reach Stop / Save during recording");
+        QTRY_VERIFY2(fullyVisible(stop), "Tab reached Stop / Save outside the visible scroll area");
+
+        const auto previousContentHeight = viewport->property("contentHeight").toReal();
+        const auto routingDiagnostic = QStringLiteral(
+            "The selected headphone device disconnected while applying the new route. "
+            "Both headphone links were removed. Refresh the playback port list and reselect "
+            "both headphone channels before applying the outputs again. Your master output "
+            "is still available. Check the device connection before retrying. "
+            "If the headphone ports have changed, select the left and right channels on "
+            "the same device. Headphone cue remains unavailable until the new route is applied.");
+        ui_->endpoint.setRoutingError(routingDiagnostic);
+        QTRY_VERIFY(viewport->property("contentHeight").toReal() > previousContentHeight);
+        QVERIFY(stop->hasActiveFocus());
+        QTRY_VERIFY2(fullyVisible(stop), "A routing update moved the focused Stop / Save out of view");
+
+        const auto compactHeight = viewport->height();
+        ui_->window->resize(1180, 840);
+        QTRY_VERIFY(viewport->height() > compactHeight);
+        firstPicker->forceActiveFocus();
+        QTRY_VERIFY(fullyVisible(firstPicker));
+        QVERIFY2(walk(stop, Qt::Key_Tab), "Tab did not reach Stop / Save in the taller window");
+        QTRY_VERIFY(fullyVisible(stop));
+        QVERIFY2(frame(stop).bottom() > frame(viewport).top() + compactHeight + .5,
+            "Shrinking the viewport must clip the focused control before automatic scrolling");
+
+        ui_->window->resize(1180, 760);
+        QTRY_COMPARE(viewport->height(), compactHeight);
+        QVERIFY(stop->hasActiveFocus());
+        QTRY_VERIFY2(fullyVisible(stop), "Resizing the window clipped the focused Stop / Save control");
+
+        const auto manuallySelectedY = viewport->property("originY");
+        QVERIFY(viewport->setProperty("contentY", manuallySelectedY));
+        QVERIFY(!fullyVisible(stop));
+        const auto expandedHeight = viewport->property("contentHeight").toReal();
+        ui_->endpoint.setRoutingError(routingDiagnostic + QStringLiteral(
+            "\nThe device is still disconnected. Check its connection before selecting it again."));
+        QTRY_VERIFY(viewport->property("contentHeight").toReal() > expandedHeight);
+        QCoreApplication::processEvents();
+        QCOMPARE(viewport->property("contentY"), manuallySelectedY);
+        QVERIFY(stop->hasActiveFocus());
+
+        ui_->window->resize(1180, 840);
+        QTRY_VERIFY(viewport->height() > compactHeight);
+        QCoreApplication::processEvents();
+        QCOMPARE(viewport->property("contentY"), manuallySelectedY);
+        QVERIFY(stop->hasActiveFocus());
+        ui_->window->resize(1180, 760);
+        QTRY_COMPARE(viewport->height(), compactHeight);
+        QCoreApplication::processEvents();
+        QCOMPARE(viewport->property("contentY"), manuallySelectedY);
+        QVERIFY(stop->hasActiveFocus());
+
+        QVERIFY2(walk(firstPicker, Qt::Key_Backtab), "Backtab did not return to the first output picker");
+        QTRY_VERIFY2(fullyVisible(firstPicker), "Backtab left the first output picker outside the visible scroll area");
+        QTest::keyClick(ui_->window, Qt::Key_Escape);
+        QTRY_VERIFY(!drawer->property("visible").toBool());
+        QTRY_VERIFY(opener->hasActiveFocus());
+        QCOMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls.first().toMap()["action"].toString(), QString("refreshRouting"));
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
     void keyboardTraversalReachesEnabledControlsWithoutCommands_data()
     {
         QTest::addColumn<int>("fontPixels");
@@ -995,8 +1415,17 @@ private slots:
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
+    void keyboardPlayPauseRoutesBothDecks_data()
+    {
+        QTest::addColumn<int>("key");
+        QTest::newRow("space") << int(Qt::Key_Space);
+        QTest::newRow("return") << int(Qt::Key_Return);
+        QTest::newRow("keypad-enter") << int(Qt::Key_Enter);
+    }
+
     void keyboardPlayPauseRoutesBothDecks()
     {
+        QFETCH(int, key);
         ui_->endpoint.loadState(0);
         ui_->endpoint.loadState(1);
         ui_->endpoint.setReady(true);
@@ -1004,22 +1433,168 @@ private slots:
             const auto name = QString("deck%1Play").arg(deck).toUtf8();
             auto* button = ui_->item(name.constData());
             QTRY_VERIFY(button->isEnabled());
+            auto* accessible = QAccessible::queryAccessibleInterface(button);
+            QVERIFY(accessible);
+            QTRY_VERIFY(accessible->text(QAccessible::Description).endsWith(QStringLiteral("Start playback.")));
             button->forceActiveFocus();
             QTRY_VERIFY(button->hasActiveFocus());
             const auto before = ui_->endpoint.calls.size();
-            QTest::keyClick(ui_->window, Qt::Key_Space);
+            QTest::keyPress(ui_->window, Qt::Key(key));
             QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
+            if (key != Qt::Key_Space) {
+                QKeyEvent repeatedRelease(QEvent::KeyRelease, key, Qt::NoModifier, QString(), true, 1);
+                QKeyEvent repeatedPress(QEvent::KeyPress, key, Qt::NoModifier, QString(), true, 1);
+                QCoreApplication::sendEvent(ui_->window, &repeatedRelease);
+                QCoreApplication::sendEvent(ui_->window, &repeatedPress);
+                QCOMPARE(ui_->endpoint.calls.size(), before + 1);
+                QTest::keyRelease(ui_->window, key == Qt::Key_Return ? Qt::Key_Enter : Qt::Key_Return);
+                QCOMPARE(ui_->endpoint.calls.size(), before + 1);
+            }
+            QTest::keyRelease(ui_->window, Qt::Key(key));
+            QCOMPARE(ui_->endpoint.calls.size(), before + 1);
             auto call = ui_->endpoint.calls.last().toMap();
             QCOMPARE(call.value("action").toString(), QString("playing"));
             QCOMPARE(call.value("deck").toInt(), deck);
             QVERIFY(call.value("value").toBool());
             QTRY_COMPARE(button->property("text").toString(), QString("Pause"));
-            QTest::keyClick(ui_->window, Qt::Key_Space);
+            QTRY_VERIFY(accessible->text(QAccessible::Description).endsWith(QStringLiteral("Pause playback.")));
+            QTest::keyClick(ui_->window, Qt::Key(key));
             QTRY_COMPARE(ui_->endpoint.calls.size(), before + 2);
             call = ui_->endpoint.calls.last().toMap();
             QCOMPARE(call.value("deck").toInt(), deck);
             QVERIFY(!call.value("value").toBool());
             QTRY_COMPARE(button->property("text").toString(), QString("Play"));
+            QTRY_VERIFY(accessible->text(QAccessible::Description).endsWith(QStringLiteral("Start playback.")));
+        }
+    }
+
+    void keyboardBrowseClicksOnlyOnRelease_data()
+    {
+        keyboardPlayPauseRoutesBothDecks_data();
+    }
+
+    void keyboardBrowseClicksOnlyOnRelease()
+    {
+        QFETCH(int, key);
+        auto* browse = ui_->item("deck1Browse");
+        auto* library = ui_->object("libraryDrawer");
+        QVERIFY(browse && library);
+        browse->forceActiveFocus();
+        QTRY_VERIFY(browse->hasActiveFocus());
+        QTest::keyPress(ui_->window, Qt::Key(key));
+        QVERIFY(!library->property("visible").toBool());
+        QTest::keyRelease(ui_->window, Qt::Key(key));
+        QTRY_VERIFY(library->property("opened").toBool());
+        QTRY_VERIFY(ui_->item("deck1Path")->hasActiveFocus());
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+    }
+
+    void browseRetainsEnterBindingDuringOtherInput_data()
+    {
+        QTest::addColumn<int>("secondaryKey");
+        QTest::newRow("mouse") << 0;
+        QTest::newRow("space") << int(Qt::Key_Space);
+    }
+
+    void browseRetainsEnterBindingDuringOtherInput()
+    {
+        QFETCH(int, secondaryKey);
+        auto* browse = ui_->item("deck1Browse");
+        auto* library = ui_->object("libraryDrawer");
+        QVERIFY(browse && library);
+        browse->forceActiveFocus();
+        QTRY_VERIFY(browse->hasActiveFocus());
+        auto* owner = browse->parentItem();
+        QVERIFY(owner);
+        QSignalSpy releases(owner, SIGNAL(released()));
+        QSignalSpy clicks(owner, SIGNAL(clicked()));
+        QVERIFY(releases.isValid() && clicks.isValid());
+
+        QTest::keyPress(ui_->window, Qt::Key_Return);
+        QVERIFY(owner->property("held").toBool());
+        if (secondaryKey) {
+            QTest::keyClick(ui_->window, Qt::Key(secondaryKey));
+        } else {
+            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(browse));
+        }
+        QCOMPARE(releases.size(), 0);
+        QCOMPARE(clicks.size(), 0);
+        QVERIFY(!library->property("visible").toBool());
+        QVERIFY(owner->property("held").toBool());
+
+        QTest::keyRelease(ui_->window, Qt::Key_Return);
+        QCOMPARE(releases.size(), 1);
+        QCOMPARE(clicks.size(), 1);
+        QTRY_VERIFY(library->property("opened").toBool());
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+    }
+
+    void spaceAndPointerKeepFirstPressOwnership_data()
+    {
+        QTest::addColumn<bool>("headphoneCue");
+        QTest::addColumn<bool>("spacePressedFirst");
+        QTest::addColumn<bool>("firstPressReleasedFirst");
+        QTest::newRow("browse-space-owner-releases-last") << false << true << false;
+        QTest::newRow("browse-space-owner-releases-first") << false << true << true;
+        QTest::newRow("browse-mouse-owner-releases-last") << false << false << false;
+        QTest::newRow("browse-mouse-owner-releases-first") << false << false << true;
+        QTest::newRow("cue-space-owner-releases-last") << true << true << false;
+        QTest::newRow("cue-space-owner-releases-first") << true << true << true;
+        QTest::newRow("cue-mouse-owner-releases-last") << true << false << false;
+        QTest::newRow("cue-mouse-owner-releases-first") << true << false << true;
+    }
+
+    void spaceAndPointerKeepFirstPressOwnership()
+    {
+        QFETCH(bool, headphoneCue);
+        QFETCH(bool, spacePressedFirst);
+        QFETCH(bool, firstPressReleasedFirst);
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.deferCueAcknowledgement();
+        auto* button = ui_->item(headphoneCue ? "deck0CueSelect" : "deck1Browse");
+        auto* library = ui_->object("libraryDrawer");
+        QTRY_VERIFY(button && button->isEnabled() && library);
+        button->forceActiveFocus();
+        QTRY_VERIFY(button->hasActiveFocus());
+        const auto point = ui_->center(button);
+        const auto press = [&](bool space) {
+            if (space)
+                QTest::keyPress(ui_->window, Qt::Key_Space);
+            else
+                QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        };
+        const auto release = [&](bool space) {
+            if (space)
+                QTest::keyRelease(ui_->window, Qt::Key_Space);
+            else
+                QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        };
+        const auto before = ui_->endpoint.calls.size();
+        QSignalSpy clicks(headphoneCue ? button : button->parentItem(), SIGNAL(clicked()));
+        QVERIFY(headphoneCue || clicks.isValid());
+        const auto actions = [&] {
+            return headphoneCue ? int(ui_->endpoint.calls.size() - before) : int(clicks.size());
+        };
+        press(spacePressedFirst);
+        press(!spacePressedFirst);
+        const auto beforeRelease = actions();
+        const bool spaceReleasedFirst = spacePressedFirst == firstPressReleasedFirst;
+        release(spaceReleasedFirst);
+        const auto afterFirstRelease = actions();
+        release(!spaceReleasedFirst);
+        QCOMPARE(beforeRelease, 0);
+        QCOMPARE(afterFirstRelease, firstPressReleasedFirst ? 1 : 0);
+        QCOMPARE(actions(), 1);
+        if (headphoneCue) {
+            verifyCueCall(before, "cueToggle", 0);
+            QTest::keyClick(ui_->window, Qt::Key_Space);
+            QCOMPARE(actions(), 2);
+            verifyCueCall(before + 1, "cueToggle", 0);
+        } else {
+            QTRY_VERIFY(library->property("opened").toBool());
+            QCOMPARE(ui_->endpoint.calls.size(), before);
         }
     }
 
@@ -1103,11 +1678,23 @@ private slots:
 
         auto* theme = ui_->item("themeToggle");
         QVERIFY(theme);
+        auto* accessibleTheme = QAccessible::queryAccessibleInterface(theme);
+        QVERIFY(accessibleTheme);
         const auto originalText = theme->property("text").toString();
+        const auto darkDescription = QStringLiteral("Dark theme is active. Switch to light theme.");
+        const auto lightDescription = QStringLiteral("Light theme is active. Switch to dark theme.");
+        const auto originalDescription = originalText == QStringLiteral("LIGHT") ? darkDescription : lightDescription;
+        const auto switchedDescription = originalText == QStringLiteral("LIGHT") ? lightDescription : darkDescription;
+        QTRY_COMPARE(accessibleTheme->text(QAccessible::Description), originalDescription);
         QTest::keyClick(ui_->window, Qt::Key_F6);
         QTRY_VERIFY(theme->property("text").toString() != originalText);
-        QTest::keyClick(ui_->window, Qt::Key_F6);
+        QTRY_COMPARE(accessibleTheme->text(QAccessible::Description), switchedDescription);
+        auto* themeActions = accessibleTheme->actionInterface();
+        QVERIFY(themeActions);
+        QVERIFY(themeActions->actionNames().contains(QAccessibleActionInterface::pressAction()));
+        themeActions->doAction(QAccessibleActionInterface::pressAction());
         QTRY_COMPARE(theme->property("text").toString(), originalText);
+        QTRY_COMPARE(accessibleTheme->text(QAccessible::Description), originalDescription);
         QCOMPARE(ui_->endpoint.calls.size(), 1); // Only opening Audio requested discovery.
         QCOMPARE(ui_->endpoint.decks(), decks);
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
@@ -1242,6 +1829,10 @@ private slots:
         QVERIFY(title && artist && image && seek && reference && feedback && progress && status && display);
         auto* surface = display->parentItem();
         const auto oldArtwork = image->property("source").toUrl();
+        auto* overview = QAccessible::queryAccessibleInterface(seek);
+        QVERIFY(overview && overview->valueInterface());
+        auto* position = overview->valueInterface();
+        const auto oldPosition = position->currentValue().toDouble();
         QQmlExpression waveform(qmlContext(surface), surface, "JSON.stringify(cachedWaveform)");
         const auto oldWaveform = waveform.evaluate().toString();
         QVERIFY(!waveform.hasError());
@@ -1253,6 +1844,10 @@ private slots:
         QTRY_COMPARE(title->property("text").toString(), pending);
         QTRY_VERIFY(feedback->isVisible());
         QTRY_VERIFY(!seek->isVisible()); // New overview must never seek the still-active source.
+        // An accessibility client can keep the value interface across a load.
+        position->setCurrentValue(4.5);
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QTRY_COMPARE(position->currentValue().toDouble(), oldPosition);
         QVERIFY(!reference->isEnabled());
         QCOMPARE(progress->width(), 0.0);
         QVERIFY(status->property("text").toString().contains("0/4 STAGES"));
@@ -1304,6 +1899,14 @@ private slots:
         QVERIFY(reference->isEnabled());
         QCOMPARE(ui_->endpoint.decks(), accepted);
         QVERIFY(ui_->endpoint.calls.isEmpty());
+
+        position->setCurrentValue(4.5);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        const auto call = ui_->endpoint.calls.front().toMap();
+        QCOMPARE(call["action"].toString(), QString("seek"));
+        QCOMPARE(call["deck"].toInt(), deck);
+        QCOMPARE(call["value"].toDouble(), 4.5);
+        QCOMPARE(ui_->endpoint.decks()[1 - deck], peer);
     }
 
     void acceptedWaveformRevisionSkipsPayloadAndPreservesInvalidation()
@@ -1599,6 +2202,107 @@ private slots:
         QVERIFY(ui_->endpoint.calls.isEmpty());
     }
 
+    void libraryPreparationRemainsReachableWithLargeText_data()
+    {
+        QTest::addColumn<int>("fontPixels");
+        QTest::newRow("default") << 15;
+        QTest::newRow("large") << 24;
+    }
+
+    void libraryPreparationRemainsReachableWithLargeText()
+    {
+        QFETCH(int, fontPixels);
+        const auto oldFont = QGuiApplication::font();
+        const auto restoreFont = qScopeGuard([this, oldFont] {
+            ui_.reset();
+            QGuiApplication::setFont(oldFont);
+        });
+        ui_.reset();
+        auto font = oldFont;
+        font.setPixelSize(fontPixels);
+        QGuiApplication::setFont(font);
+        ui_ = std::make_unique<UiFixture>();
+        ui_->load();
+        QVERIFY2(ui_->window, qPrintable(ui_->warnings.join('\n')));
+        ui_->window->resize(1180, 760);
+        QVERIFY(QTest::qWaitForWindowExposed(ui_->window));
+        QTRY_COMPARE(ui_->window->size(), QSize(1180, 760));
+
+        const QString id(64, QLatin1Char('e'));
+        const auto title = QStringLiteral("Extended club performance and continuous live arrangement ")
+            .repeated(4).trimmed();
+        ui_->endpoint.setLibrary({QVariantMap{{"id", id}, {"name", title},
+                                             {"path", "/tmp/demo.wav"}, {"durationSeconds", 95.0},
+                                             {"available", true},
+                                             {"cues", QVariantList{QVariantMap{{"trackNumber", 1},
+                                                 {"label", "Opening"}, {"frame", qint64(48000)},
+                                                 {"seconds", 1.0}}}}}});
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.setSourceId(0, id);
+        ui_->endpoint.setReady(true);
+        QVERIFY(ui_->openLibrary(0));
+        QTRY_VERIFY(ui_->item("libraryTrack0"));
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(ui_->item("libraryTrack0")));
+        QTRY_COMPARE(ui_->object("libraryDrawer")->property("selectedId").toString(), id);
+        ui_->endpoint.setPreparation("Reading cues", -1, true, false, "Demo.cue");
+        auto* cancel = ui_->item("preparationCancel");
+        QVERIFY(cancel);
+        QTRY_VERIFY(cancel->isVisible() && cancel->isEnabled());
+
+        const auto frame = [](QQuickItem* item) {
+            return item->mapRectToScene(QRectF(QPointF(0, 0), item->size()));
+        };
+        const QRectF window(QPointF(0, 0), ui_->window->size());
+        const auto visible = [&](QQuickItem* item) {
+            if (!item->isVisible() || !window.adjusted(-.5, -.5, .5, .5).contains(frame(item)))
+                return false;
+            for (auto* ancestor = item->parentItem(); ancestor; ancestor = ancestor->parentItem()) {
+                if (ancestor->clip() && !frame(ancestor).adjusted(-.5, -.5, .5, .5).contains(frame(item)))
+                    return false;
+            }
+            return true;
+        };
+        auto* close = ui_->item("libraryClose");
+        auto* cuePath = ui_->item("libraryCuePath");
+        QVERIFY(close && cuePath);
+        cuePath->forceActiveFocus();
+        QTRY_VERIFY(cuePath->hasActiveFocus());
+        for (int step = 0; step < 18 && !cancel->hasActiveFocus(); ++step)
+            QTest::keyClick(ui_->window, Qt::Key_Tab);
+        QTRY_VERIFY(cancel->hasActiveFocus());
+        QTRY_VERIFY(visible(cancel) && visible(close) && frame(close).bottom() < frame(cancel).top());
+        const auto closeBounds = frame(close);
+        const auto cancelBounds = frame(cancel);
+        if (fontPixels == 24) {
+            auto* body = ui_->item("libraryBodyViewport");
+            QVERIFY(body);
+            QTRY_VERIFY(body->property("contentHeight").toDouble() > body->height());
+            const auto origin = body->property("originY").toDouble();
+            QVERIFY(body->setProperty("contentY", origin));
+            const auto point = body->mapToScene(QPointF(8, 16)).toPoint();
+            QWheelEvent wheel(
+                QPointF(point), QPointF(ui_->window->mapToGlobal(point)), {}, {0, -720},
+                Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+            wheel.setTimestamp(++QTest::lastMouseTimestamp);
+            QGuiApplication::sendEvent(ui_->window, &wheel);
+            QTRY_VERIFY(body->property("contentY").toDouble() > origin);
+            QCOMPARE(frame(close), closeBounds);
+            QCOMPARE(frame(cancel), cancelBounds);
+
+            close->forceActiveFocus();
+            QTRY_VERIFY(close->hasActiveFocus());
+            QTest::keyClick(ui_->window, Qt::Key_Tab);
+            QTRY_VERIFY(ui_->item("deck0Path")->hasActiveFocus());
+            QTRY_VERIFY(visible(ui_->item("deck0Path")));
+            QCOMPARE(frame(close), closeBounds);
+            QCOMPARE(frame(cancel), cancelBounds);
+        }
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(cancel));
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls.first().toMap()["action"].toString(), QString("cancelPreparation"));
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
     void libraryFileBrowseFitsAtLaptopSizes_data()
     {
         QTest::addColumn<QSize>("viewport");
@@ -1690,6 +2394,41 @@ private slots:
         QCOMPARE(raw["url"].toUrl().toLocalFile(), edited);
     }
 
+    void libraryAnalysisUsesOnlyMatchingLoadedSource()
+    {
+        const QString selected(64, QLatin1Char('c'));
+        const QString other(64, QLatin1Char('d'));
+        ui_->endpoint.setLibrary({QVariantMap{{"id", selected}, {"name", "Selected track"},
+            {"path", "/tmp/source.wav"}, {"durationSeconds", 75.0}, {"available", true}}});
+        ui_->endpoint.snapshotDeck(0, {{"loaded", true}, {"sourceId", selected},
+            {"bpm", QVariantMap{{"estimated", 124.5}, {"reference", 138.0},
+                                 {"manual", true}, {"status", "Estimated"}}},
+            {"harmony", QVariantMap{{"status", "Estimated"},
+                {"candidates", QVariantList{QVariantMap{{"tonic", 2}, {"mode", "Minor"}}}}}}});
+        ui_->endpoint.snapshotDeck(1, {{"loaded", true}, {"sourceId", other},
+            {"bpm", QVariantMap{{"estimated", 149.0}, {"status", "Estimated"}}},
+            {"harmony", QVariantMap{{"status", "Ambiguous"}}}});
+
+        QVERIFY(ui_->openLibrary(0));
+        QTRY_VERIFY(ui_->item("libraryTrack0"));
+        auto* row = ui_->item("libraryTrack0");
+        auto* detail = ui_->item("libraryTrackAnalysis");
+        QVERIFY(detail);
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(row));
+        QTRY_COMPARE(detail->property("text").toString(),
+                     QString("Estimated source BPM 124.5 · Deck A SOURCE KEY EST. D MIN"));
+
+        ui_->endpoint.snapshotDeck(0, {{"replacing", true}});
+        QTRY_COMPARE(detail->property("text").toString(), QString("Analysis unavailable"));
+        ui_->endpoint.snapshotDeck(1, {{"sourceId", selected}});
+        QTRY_COMPARE(detail->property("text").toString(),
+                     QString("Estimated source BPM 149.0 · Deck B SOURCE KEY AMBIGUOUS"));
+        ui_->endpoint.snapshotDeck(1, {{"bpm", QVariantMap{{"estimated", 0.0}, {"reference", 142.0},
+                                                           {"manual", true}, {"status", "Unavailable"}}}});
+        QTRY_COMPARE(detail->property("text").toString(), QString("Deck B SOURCE KEY AMBIGUOUS"));
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+    }
+
     void selectedLibraryLevels_data()
     {
         QTest::addColumn<bool>("includeLevels");
@@ -1700,6 +2439,8 @@ private slots:
         QTest::newRow("unknown") << true << QVariantMap{} << QString("unknown") << QString("unknown");
         QTest::newRow("known") << true << QVariantMap{{"rms", .25}, {"samplePeak", .5}}
                               << QString("-12.04 dBFS") << QString("-6.02 dBFS");
+        QTest::newRow("measured-loudness") << true << QVariantMap{{"rms", .25}, {"samplePeak", .5}, {"integratedLufs", -12.25}}
+                                          << QString("-12.04 dBFS") << QString("-6.02 dBFS · Loudness: -12.3 LUFS");
         QTest::newRow("silence") << true << QVariantMap{{"rms", 0.0}, {"samplePeak", 0.0}}
                                 << QString("−∞ dBFS (silence)") << QString("−∞ dBFS (silence)");
         QTest::newRow("float-headroom") << true << QVariantMap{{"rms", 1.25}, {"samplePeak", 2.0}}
@@ -1733,7 +2474,7 @@ private slots:
         QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(row));
         QTRY_COMPARE(detail->property("text").toString(), "Whole-track RMS: " + rms + " · Sample peak: " + peak);
         QCOMPARE(detail->property("textFormat").toInt(), int(Qt::PlainText));
-        QCOMPARE(analysis->property("text").toString(), QString("Tempo / beat / phrase / key: unknown."));
+        QCOMPARE(analysis->property("text").toString(), QString("Analysis unavailable"));
         QCOMPARE(row->height(), 56.0);
         QCOMPARE(ui_->item("libraryTrack0Name")->property("text").toString(), QString("<b>Literal track</b>"));
         QCOMPARE(ui_->item("libraryTrack0Name")->property("textFormat").toInt(), int(Qt::PlainText));
@@ -2526,6 +3267,58 @@ private slots:
         QTRY_VERIFY(!cancel->isEnabled());
     }
 
+    void announcesPreparationOutcomesWithoutMovingFocus()
+    {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+        static QList<QPair<QString, QString>> messages;
+        messages.clear();
+        const auto original = QAccessible::installUpdateHandler([](QAccessibleEvent* event) {
+            if (event->type() != QAccessible::Announcement)
+                return;
+            const auto* announcement = static_cast<QAccessibleAnnouncementEvent*>(event);
+            if (announcement->politeness() == QAccessible::AnnouncementPoliteness::Polite)
+                messages.append({event->object()->objectName(), announcement->message()});
+        });
+        const auto reset = qScopeGuard([original] { QAccessible::installUpdateHandler(original); });
+
+        QVERIFY(ui_->openLibrary(0));
+        auto* focus = ui_->window->activeFocusItem();
+        ui_->endpoint.setPreparation("Preparing", 0, true, false, "Track.wav");
+        ui_->endpoint.setPreparation("Installing", 0, false, true, "Track.wav");
+        QVERIFY(messages.isEmpty());
+        ui_->endpoint.setPreparation("Complete", 0, false, true, "Track.wav");
+        QCOMPARE(messages.size(), 1);
+        QCOMPARE(messages.last().first, QString("preparationStatus"));
+        QCOMPARE(messages.last().second, QString("Deck A preparation complete."));
+        QCOMPARE(ui_->window->activeFocusItem(), focus);
+        ui_->endpoint.setPreparation("Complete", 0, false, true, "Track.wav");
+        ui_->endpoint.setReady(true);
+        QCOMPARE(messages.size(), 1);
+
+        QTest::keyClick(ui_->window, Qt::Key_Escape);
+        QTRY_VERIFY(!ui_->object("libraryDrawer")->property("visible").toBool());
+        ui_->endpoint.setPreparation("Preparing", 1, true);
+        ui_->endpoint.setPreparation("Cancelling", 1);
+        QCOMPARE(messages.size(), 1);
+        ui_->endpoint.setPreparation("Cancelled", 1);
+        QCOMPARE(messages.size(), 2);
+        QCOMPARE(messages.last().first, QString("libraryOpen"));
+        QCOMPARE(messages.last().second, QString("Deck B preparation cancelled."));
+        ui_->endpoint.setPreparation("Reading cues", -1, true);
+        ui_->endpoint.setPreparation("Failed");
+        QCOMPARE(messages.size(), 3);
+        QCOMPARE(messages.last().second, QString("Library import failed."));
+        ui_->endpoint.setPreparation("Preparing", 0, true, false, "Track.wav");
+        ui_->endpoint.setPreparation("Complete", 0, false, true, "Track.wav");
+        QCOMPARE(messages.size(), 4);
+        QCOMPARE(messages.last().second, QString("Deck A preparation complete."));
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QVERIFY(ui_->warnings.isEmpty());
+#else
+        QSKIP("Qt does not expose accessibility announcements.");
+#endif
+    }
+
     void preparationTooltipShowsLiteralCueFilename()
     {
         const QString literal = "<img src='file:private'> Album & set "
@@ -2599,6 +3392,217 @@ private slots:
         cueWheel.setTimestamp(++QTest::lastMouseTimestamp);
         QGuiApplication::sendEvent(ui_->window, &cueWheel);
         QTRY_VERIFY(cueList->property("contentY").toDouble() > cueBefore);
+    }
+
+    void libraryKeyboardReachesOffscreenSavedTracks()
+    {
+        QVariantList tracks;
+        for (int index = 0; index < 40; ++index)
+            tracks.append(QVariantMap{{"id", QString::number(index)}, {"name", QString("Track %1").arg(index)},
+                                      {"path", QString("/home/demo/track-%1.wav").arg(index)},
+                                      {"durationSeconds", 60.0}, {"available", true}});
+        ui_->endpoint.setLibrary(tracks);
+        ui_->window->resize(1180, 760);
+        QVERIFY(ui_->openLibrary(0));
+        auto* list = ui_->item("libraryTracks");
+        auto* status = ui_->item("libraryCueStatus");
+        QVERIFY(list && status);
+        QTRY_VERIFY(ui_->item("deck0Path")->hasActiveFocus());
+        for (int step = 0; step < 16 && !list->hasActiveFocus(); ++step)
+            QTest::keyClick(ui_->window, Qt::Key_Tab);
+        QTRY_VERIFY(list->hasActiveFocus());
+        QTRY_VERIFY(ui_->item("libraryTrack0")->hasActiveFocus());
+
+        const auto initialScroll = list->property("contentY").toDouble();
+        for (int index = 1; index < tracks.size(); ++index)
+            QTest::keyClick(ui_->window, Qt::Key_Down);
+        QTRY_VERIFY(ui_->item("libraryTrack39") && ui_->item("libraryTrack39")->hasActiveFocus());
+        QTRY_VERIFY(list->property("contentY").toDouble() > initialScroll);
+        auto* last = QAccessible::queryAccessibleInterface(ui_->item("libraryTrack39"));
+        QVERIFY(last && last->state().focusable && last->state().selectable);
+        QVERIFY(!last->state().selected);
+        QVERIFY(!status->property("text").toString().startsWith("Cue target:"));
+        QTest::keyClick(ui_->window, Qt::Key_Space);
+        QTRY_VERIFY(status->property("text").toString().startsWith("Cue target: Track 39."));
+        QVERIFY(last->state().selected);
+
+        QTest::keyClick(ui_->window, Qt::Key_Tab);
+        QTRY_VERIFY(!list->hasActiveFocus());
+        QVERIFY(QMetaObject::invokeMethod(list, "positionViewAtBeginning"));
+        QTRY_VERIFY(ui_->item("libraryTrack0"));
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(ui_->item("libraryTrack0")));
+        QTRY_VERIFY(status->property("text").toString().startsWith("Cue target: Track 0."));
+        QCOMPARE(list->property("currentIndex").toInt(), 0);
+        QTest::keyClick(ui_->window, Qt::Key_Down);
+        QTRY_VERIFY(ui_->item("libraryTrack1") && ui_->item("libraryTrack1")->hasActiveFocus());
+        QTest::keyClick(ui_->window, Qt::Key_Return);
+        QTRY_VERIFY(status->property("text").toString().startsWith("Cue target: Track 1."));
+        QCOMPARE(ui_->item("deck0Path")->property("text").toString(), QString("/home/demo/track-1.wav"));
+        QCOMPARE(ui_->item("deck1Path")->property("text").toString(), QString("/home/demo/track-1.wav"));
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+    }
+
+    void libraryKeyboardJumpsToOffscreenCues()
+    {
+        const QString source(64, QLatin1Char('c'));
+        QVariantList cues;
+        for (int index = 0; index < 40; ++index)
+            cues.append(QVariantMap{{"trackNumber", index + 1}, {"label", QString("Cue %1").arg(index)},
+                                    {"frame", qint64(index) * 48000}, {"seconds", double(index)}});
+        ui_->endpoint.setLibrary({QVariantMap{{"id", source}, {"name", "Cue source"},
+                                {"path", "/home/demo/cues.wav"}, {"durationSeconds", 60.0},
+                                {"available", true}, {"cues", cues}}});
+        for (int deck = 0; deck < 2; ++deck) {
+            ui_->endpoint.loadState(deck);
+            ui_->endpoint.setSourceId(deck, source);
+        }
+        ui_->endpoint.setReady(true);
+        ui_->window->resize(1180, 760);
+        QVERIFY(ui_->openLibrary(0));
+        QTRY_VERIFY(ui_->item("libraryTrack0"));
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(ui_->item("libraryTrack0")));
+        auto* list = ui_->item("libraryCues");
+        auto* path = ui_->item("libraryCuePath");
+        QVERIFY(list && path);
+        path->forceActiveFocus();
+        QTRY_VERIFY(path->hasActiveFocus());
+        for (int step = 0; step < 12 && !list->hasActiveFocus(); ++step)
+            QTest::keyClick(ui_->window, Qt::Key_Tab);
+        QTRY_VERIFY(list->hasActiveFocus());
+        QTRY_VERIFY(ui_->item("libraryCue0JumpA") && ui_->item("libraryCue0JumpA")->hasActiveFocus());
+
+        const auto initialScroll = list->property("contentY").toDouble();
+        for (int index = 1; index < cues.size(); ++index)
+            QTest::keyClick(ui_->window, Qt::Key_Down);
+        QTRY_VERIFY(ui_->item("libraryCue39JumpA") && ui_->item("libraryCue39JumpA")->hasActiveFocus());
+        QTRY_VERIFY(list->property("contentY").toDouble() > initialScroll);
+        QTest::keyClick(ui_->window, Qt::Key_Right);
+        QTRY_VERIFY(ui_->item("libraryCue39JumpB")->hasActiveFocus());
+        QTest::keyClick(ui_->window, Qt::Key_Up);
+        QTRY_VERIFY(ui_->item("libraryCue38JumpB") && ui_->item("libraryCue38JumpB")->hasActiveFocus());
+        QTest::keyClick(ui_->window, Qt::Key_Down);
+        QTRY_VERIFY(ui_->item("libraryCue39JumpB")->hasActiveFocus());
+        auto* focusA = ui_->item("libraryCue39JumpAFocus");
+        auto* focusB = ui_->item("libraryCue39JumpBFocus");
+        QVERIFY(focusA && focusB);
+        QTRY_VERIFY(!focusA->isVisible() && focusB->isVisible());
+
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QTest::keyClick(ui_->window, Qt::Key_Return);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls[0].toMap(), (QVariantMap{
+            {"action", "cueJump"}, {"deck", 1}, {"id", source}, {"index", 39}}));
+
+        QTest::keyClick(ui_->window, Qt::Key_Left);
+        QTRY_VERIFY(ui_->item("libraryCue39JumpA")->hasActiveFocus());
+        QTest::keyClick(ui_->window, Qt::Key_Space);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 2);
+        QCOMPARE(ui_->endpoint.calls[1].toMap(), (QVariantMap{
+            {"action", "cueJump"}, {"deck", 0}, {"id", source}, {"index", 39}}));
+
+        ui_->endpoint.setSourceId(0, QString(64, QLatin1Char('d')));
+        QTRY_VERIFY(!ui_->item("libraryCue39JumpA")->isEnabled());
+        QTRY_VERIFY(ui_->item("libraryCue39JumpB")->hasActiveFocus());
+        QTest::keyClick(ui_->window, Qt::Key_Left);
+        QTRY_VERIFY(ui_->item("libraryCue39JumpB")->hasActiveFocus());
+        QTest::keyClick(ui_->window, Qt::Key_Tab);
+        QTRY_VERIFY(!list->hasActiveFocus());
+        QCOMPARE(ui_->endpoint.calls.size(), 2);
+    }
+
+    void importedCueIgnoresActivationKeyRepeat_data()
+    {
+        QTest::addColumn<int>("deck");
+        QTest::addColumn<int>("key");
+        QTest::newRow("A-Return") << 0 << int(Qt::Key_Return);
+        QTest::newRow("A-Enter") << 0 << int(Qt::Key_Enter);
+        QTest::newRow("B-Return") << 1 << int(Qt::Key_Return);
+        QTest::newRow("B-Enter") << 1 << int(Qt::Key_Enter);
+    }
+
+    void importedCueIgnoresActivationKeyRepeat()
+    {
+        QFETCH(int, deck);
+        QFETCH(int, key);
+        const QString source(64, QLatin1Char('c'));
+        const QVariantList cues{QVariantMap{{"trackNumber", 1}, {"label", "Opening"},
+            {"frame", qint64(12000)}, {"seconds", .25}}};
+        ui_->endpoint.setLibrary({QVariantMap{{"id", source}, {"name", "Cue source"},
+            {"path", "/home/demo/cue-source.wav"}, {"durationSeconds", 60.0}, {"available", true}, {"cues", cues}}});
+        ui_->endpoint.loadState(deck);
+        ui_->endpoint.setSourceId(deck, source);
+        ui_->endpoint.setReady(true);
+        QVERIFY(ui_->openLibrary(deck));
+        QTRY_VERIFY(ui_->item("libraryTrack0"));
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(ui_->item("libraryTrack0")));
+        const auto buttonName = deck == 0 ? "libraryCue0JumpA" : "libraryCue0JumpB";
+        QTRY_VERIFY(ui_->item(buttonName) && ui_->item(buttonName)->isEnabled());
+        auto* jump = ui_->item(buttonName);
+        jump->forceActiveFocus();
+        QTRY_VERIFY(jump->hasActiveFocus());
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+
+        const QVariantMap expected{{"action", "cueJump"}, {"deck", deck}, {"id", source}, {"index", 0}};
+        QTest::keyPress(ui_->window, Qt::Key(key));
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls.front().toMap(), expected);
+        for (int repeat = 0; repeat < 3; ++repeat) {
+            QKeyEvent release(QEvent::KeyRelease, key, Qt::NoModifier, QString(), true, 1);
+            QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier, QString(), true, 1);
+            QCoreApplication::sendEvent(ui_->window, &release);
+            QCoreApplication::sendEvent(ui_->window, &press);
+        }
+        QTest::keyRelease(ui_->window, Qt::Key(key));
+        QCOMPARE(ui_->endpoint.calls.size(), 1);
+        QTest::keyClick(ui_->window, Qt::Key(key));
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 2);
+        QCOMPARE(ui_->endpoint.calls.back().toMap(), expected);
+
+        auto* accessible = QAccessible::queryAccessibleInterface(jump);
+        QVERIFY(accessible && accessible->actionInterface());
+        auto* actions = accessible->actionInterface();
+        const auto press = QAccessibleActionInterface::pressAction();
+        QVERIFY(actions->actionNames().contains(press));
+
+        // Space owns the native press through release.
+        const auto before = ui_->endpoint.calls.size();
+        QTest::keyPress(ui_->window, Qt::Key_Space);
+        QTest::keyClick(ui_->window, Qt::Key(key));
+        actions->doAction(press);
+        const auto duringSpace = ui_->endpoint.calls.size();
+        QTest::keyRelease(ui_->window, Qt::Key_Space);
+        const auto afterSpace = ui_->endpoint.calls.size();
+
+        // A pointer pressed while Return/Enter owns the jump must not
+        // seek again, even if the owner releases first.
+        const auto point = ui_->center(jump);
+        QTest::keyPress(ui_->window, Qt::Key(key));
+        actions->doAction(press);
+        const auto duringKey = ui_->endpoint.calls.size();
+        QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        QTest::keyRelease(ui_->window, Qt::Key(key));
+        QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        const auto afterPointer = ui_->endpoint.calls.size();
+
+        QCOMPARE(afterPointer - afterSpace, 1);
+        QCOMPARE(afterSpace - before, 1);
+        QCOMPARE(duringSpace, before);
+        QCOMPARE(duringKey, afterSpace + 1);
+
+        // Cancel the competing pointer outside the button. A fresh
+        // accessible press must still work on the selected deck.
+        QTest::keyPress(ui_->window, Qt::Key(key));
+        QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        QTest::keyRelease(ui_->window, Qt::Key(key));
+        const auto outside = point + QPoint(0, int(jump->height()));
+        QTest::mouseMove(ui_->window, outside);
+        QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, outside);
+        QCOMPARE(ui_->endpoint.calls.size(), before + 3);
+        actions->doAction(press);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), before + 4);
+        for (auto i = before; i < ui_->endpoint.calls.size(); ++i)
+            QCOMPARE(ui_->endpoint.calls[i].toMap(), expected);
+        QVERIFY(ui_->warnings.isEmpty());
     }
 
     void jogKeyboardAndWheelUseRelativeRenderCommands()
@@ -3251,6 +4255,78 @@ private slots:
         QCOMPARE(ui_->endpoint.calls.size(), 2); // Replacement cannot revive the pointer token.
     }
 
+    void nextVocalCueRequiresPreparedStemsAndAnEstimate()
+    {
+        auto* cue = ui_->item("deck0NextVocalEntry");
+        QVERIFY(cue && !cue->isVisible());
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.setOverviewStem(0, "drums");
+        QTRY_VERIFY(cue->isVisible());
+        QVERIFY(!cue->isEnabled());
+        auto* accessible = QAccessible::queryAccessibleInterface(cue);
+        QVERIFY(accessible && accessible->text(QAccessible::Description).contains("No later vocal entry"));
+        ui_->endpoint.snapshotDeck(0, {{"nextVocalEntrySeconds", 1.8}, {"sourceGeneration", QString("42")},
+                                       {"sourceId", QString("verified-source")}});
+        QTRY_VERIFY(cue->isEnabled());
+        QVERIFY(accessible->text(QAccessible::Description).contains("1.80 seconds"));
+        ui_->endpoint.snapshotDeck(0, {{"scratch", QVariantMap{{"active", true}}}});
+        QTRY_VERIFY(!cue->isEnabled());
+        QVERIFY(accessible->text(QAccessible::Description).contains("Finish scratching"));
+        ui_->endpoint.snapshotDeck(0, {{"scratch", QVariantMap{{"active", false}}}});
+        QTRY_VERIFY(cue->isEnabled());
+        ui_->endpoint.setReady(false);
+        QTRY_VERIFY(!cue->isEnabled());
+        QVERIFY(accessible->text(QAccessible::Description).contains("Wait for audio output"));
+        ui_->endpoint.setReady(true);
+        QTRY_VERIFY(cue->isEnabled());
+        cue->forceActiveFocus();
+        QTest::keyClick(ui_->window, Qt::Key_Return);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls.front().toMap(),
+            (QVariantMap{{"action","vocalEntry"}, {"deck",0}, {"source","verified-source"}, {"generation","42"}}));
+        ui_->endpoint.setOverviewStem(0, "source");
+        QTRY_VERIFY(!cue->isVisible());
+        ui_->endpoint.setOverviewStem(0, {});
+        QTRY_VERIFY(ui_->item("deck0HotCue0")->isVisible());
+        QCOMPARE(ui_->endpoint.calls.size(), 1);
+    }
+
+    void hiddenHotCuesRejectRetainedAccessiblePresses()
+    {
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.setReady(true);
+        auto* pad = ui_->item("deck0HotCue0");
+        auto* remove = ui_->item("deck0HotCueDelete");
+        QVERIFY(pad && remove);
+        QTRY_VERIFY(pad->isVisible() && pad->isEnabled() && remove->isVisible() && remove->isEnabled());
+        auto* padControl = QAccessible::queryAccessibleInterface(pad);
+        auto* removeControl = QAccessible::queryAccessibleInterface(remove);
+        QVERIFY(padControl && padControl->actionInterface() && removeControl && removeControl->actionInterface());
+        auto* padAction = padControl->actionInterface();
+        auto* deleteAction = removeControl->actionInterface();
+        const auto press = QAccessibleActionInterface::pressAction();
+
+        // An accessibility client can keep the original actions after a stem bank replaces the pads.
+        for (const auto& stem : {QString("drums"), QString("source")}) {
+            ui_->endpoint.setOverviewStem(0, stem);
+            QTRY_VERIFY(!pad->isVisible() && !remove->isVisible());
+            padAction->doAction(press);
+            deleteAction->doAction(press);
+            QCoreApplication::processEvents();
+            QCOMPARE(ui_->endpoint.calls.size(), 0);
+            QVERIFY(!remove->parentItem()->property("indicatorOn").toBool());
+        }
+
+        ui_->endpoint.setOverviewStem(0, {});
+        QTRY_VERIFY(pad->isVisible() && pad->isEnabled() && remove->isVisible() && remove->isEnabled());
+        padAction->doAction(press);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls.front().toMap(), (QVariantMap{{"action","hotCue"}, {"deck",0}, {"slot",0}}));
+        deleteAction->doAction(press);
+        QTRY_VERIFY(remove->parentItem()->property("indicatorOn").toBool());
+    }
+
     void hotCuePadsWaitForAudioAcknowledgement_data()
     {
         QTest::addColumn<int>("deck");
@@ -3345,6 +4421,182 @@ private slots:
         }
     }
 
+    void accessibleCuePressFollowsTheDeckHoldLifecycle_data()
+    {
+        QTest::addColumn<int>("deck");
+        QTest::newRow("deckA") << 0;
+        QTest::newRow("deckB") << 1;
+    }
+
+    void accessibleCuePressFollowsTheDeckHoldLifecycle()
+    {
+        QFETCH(int, deck);
+        ui_->endpoint.loadState(0, 1);
+        ui_->endpoint.loadState(1, 2);
+        ui_->endpoint.setReady(true);
+        const auto objectName = QString("deck%1Cue").arg(deck).toUtf8();
+        auto* cue = ui_->item(objectName.constData());
+        QVERIFY(cue);
+        QTRY_VERIFY(cue->isEnabled());
+        auto* control = QAccessible::queryAccessibleInterface(cue);
+        QVERIFY(control && control->actionInterface());
+        auto* actions = control->actionInterface();
+        const auto press = QAccessibleActionInterface::pressAction();
+        QCOMPARE(actions->actionNames().count(press), 1);
+        QVERIFY(!actions->actionNames().contains(QAccessibleActionInterface::toggleAction()));
+        const auto peer = ui_->endpoint.decks()[1 - deck];
+
+        actions->doAction(press);
+        QTRY_COMPARE_WITH_TIMEOUT(ui_->endpoint.calls.size(), 2, 500);
+        verifyCueCall(0, "cuePress", deck);
+        verifyCueCall(1, "cueRelease", deck);
+        QVERIFY(!ui_->endpoint.decks()[deck].toMap()["cueHeld"].toBool());
+        QVERIFY(!ui_->endpoint.decks()[deck].toMap()["cuePreview"].toBool());
+
+        ui_->endpoint.setCueAccepted(false);
+        actions->doAction(press);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 3);
+        verifyCueCall(2, "cuePress", deck);
+        ui_->endpoint.setCueAccepted(true);
+
+        const auto point = ui_->center(cue);
+        QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 4);
+        actions->doAction(press);
+        QCoreApplication::processEvents();
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        QVERIFY(ui_->endpoint.decks()[deck].toMap()["cueHeld"].toBool());
+        QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 5);
+        verifyCueCall(3, "cuePress", deck);
+        verifyCueCall(4, "cueRelease", deck);
+
+        ui_->endpoint.setReplacing(deck, true);
+        QTRY_VERIFY(!cue->isEnabled());
+        actions->doAction(press);
+        QCoreApplication::processEvents();
+        QCOMPARE(ui_->endpoint.calls.size(), 5);
+        QCOMPARE(ui_->endpoint.decks()[1 - deck], peer);
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
+    void bothDecksHoldCueWithIndependentTouchContacts()
+    {
+        ui_->window->resize(1180, 760);
+        QTRY_COMPARE(ui_->window->size(), QSize(1180, 760));
+        ui_->endpoint.loadState(0, 0);
+        ui_->endpoint.loadState(1, 0);
+        ui_->endpoint.setReady(true);
+        auto* a = ui_->item("deck0Cue");
+        auto* b = ui_->item("deck1Cue");
+        QTRY_VERIFY(a->isEnabled() && b->isEnabled());
+        QSignalSpy polished(ui_->window, &QQuickWindow::frameSwapped);
+        a->polish();
+        b->polish();
+        ui_->window->update();
+        QTRY_VERIFY(polished.count() > 0);
+        const auto aPoint = ui_->center(a);
+        const auto bPoint = ui_->center(b);
+        auto touch = QTest::touchEvent(ui_->window, touchDevice_.get(), false);
+        touchActive_ = true;
+        touch.press(0, aPoint, ui_->window).commit();
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        verifyCueCall(0, "cuePress", 0);
+
+        secondTouchActive_ = true;
+        touch.stationary(0).press(1, bPoint, ui_->window).commit();
+        QTRY_COMPARE_WITH_TIMEOUT(ui_->endpoint.calls.size(), 2, 1500);
+        verifyCueCall(1, "cuePress", 1);
+        QCoreApplication::processEvents();
+        QCOMPARE(ui_->endpoint.calls.size(), 2);
+        QVERIFY(ui_->endpoint.decks()[0].toMap()["cueHeld"].toBool());
+        QVERIFY(ui_->endpoint.decks()[1].toMap()["cueHeld"].toBool());
+
+        touch.stationary(0).release(1, bPoint, ui_->window).commit();
+        secondTouchActive_ = false;
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 3);
+        verifyCueCall(2, "cueRelease", 1);
+        QVERIFY(ui_->endpoint.decks()[0].toMap()["cueHeld"].toBool());
+        QVERIFY(!ui_->endpoint.decks()[1].toMap()["cueHeld"].toBool());
+        touch.release(0, aPoint, ui_->window).commit();
+        touchActive_ = false;
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 4);
+        verifyCueCall(3, "cueRelease", 0);
+        QVERIFY(!ui_->endpoint.decks()[0].toMap()["cueHeld"].toBool());
+    }
+
+    void touchedCueSurvivesPeerPlayUntilEnded_data()
+    {
+        QTest::addColumn<bool>("replaceSource");
+        QTest::newRow("contact-leaves") << false;
+        QTest::newRow("source-replacing") << true;
+    }
+
+    void touchedCueSurvivesPeerPlayUntilEnded()
+    {
+        QFETCH(bool, replaceSource);
+        ui_->window->resize(1180, 760);
+        QTRY_COMPARE(ui_->window->size(), QSize(1180, 760));
+        ui_->endpoint.loadState(0, 0);
+        ui_->endpoint.loadState(1, 0);
+        ui_->endpoint.setReady(true);
+        auto* cue = ui_->item("deck0Cue");
+        auto* play = ui_->item("deck1Play");
+        QTRY_VERIFY(cue->isEnabled() && play->isEnabled());
+        QSignalSpy polished(ui_->window, &QQuickWindow::frameSwapped);
+        cue->polish();
+        play->polish();
+        ui_->window->update();
+        QTRY_VERIFY(polished.count() > 0);
+        const auto cuePoint = ui_->center(cue);
+        const auto playPoint = ui_->center(play);
+        auto touch = QTest::touchEvent(ui_->window, touchDevice_.get(), false);
+        touchActive_ = true;
+        touch.press(0, cuePoint, ui_->window).commit();
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        verifyCueCall(0, "cuePress", 0);
+
+        secondTouchActive_ = true;
+        touch.stationary(0).press(1, playPoint, ui_->window).commit();
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 2);
+        verifyCueCall(1, "playing", 1);
+        touch.stationary(0).release(1, playPoint, ui_->window).commit();
+        secondTouchActive_ = false;
+        QCoreApplication::processEvents();
+        QCOMPARE(ui_->endpoint.calls.size(), 2);
+        QVERIFY(ui_->endpoint.decks()[0].toMap()["cueHeld"].toBool());
+        QVERIFY(ui_->endpoint.decks()[1].toMap()["playing"].toBool());
+
+        auto releasePoint = cuePoint;
+        if (replaceSource) {
+            ui_->endpoint.setReplacing(0, true);
+        } else {
+            releasePoint -= QPoint(0, qRound(cue->height()));
+            touch.move(0, releasePoint, ui_->window).commit();
+        }
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 3);
+        verifyCueCall(2, "cueRelease", 0);
+        QVERIFY(!ui_->endpoint.decks()[0].toMap()["cueHeld"].toBool());
+        touch.release(0, releasePoint, ui_->window).commit();
+        touchActive_ = false;
+        QCoreApplication::processEvents();
+        QCOMPARE(ui_->endpoint.calls.size(), 3);
+        QVERIFY(ui_->endpoint.decks()[1].toMap()["playing"].toBool());
+
+        if (replaceSource)
+            ui_->endpoint.setReplacing(0, false);
+        QTRY_VERIFY(cue->isEnabled());
+        touchActive_ = true;
+        touch.press(0, cuePoint, ui_->window).commit();
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 4);
+        verifyCueCall(3, "cuePress", 0);
+        touch.release(0, cuePoint, ui_->window).commit();
+        touchActive_ = false;
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 5);
+        verifyCueCall(4, "cueRelease", 0);
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
     void keyboardCueHold_data()
     {
         QTest::addColumn<int>("deck");
@@ -3381,12 +4633,73 @@ private slots:
         QVERIFY(!ui_->endpoint.decks()[deck].toMap()["cueHeld"].toBool());
     }
 
+    void cueHoldIgnoresCompetingInputRelease_data()
+    {
+        QTest::addColumn<int>("deck");
+        QTest::addColumn<int>("ownerKey");
+        QTest::addColumn<bool>("useMouse");
+        for (int deck = 0; deck < 2; ++deck) {
+            for (const auto key : {Qt::Key_Return, Qt::Key_Enter})
+                for (const auto useMouse : {false, true})
+                    QTest::newRow(qPrintable(QString("deck%1-key%2-%3").arg(deck).arg(int(key))
+                                                   .arg(useMouse ? "mouse" : "space")))
+                        << deck << int(key) << useMouse;
+            QTest::newRow(qPrintable(QString("deck%1-space-first").arg(deck)))
+                << deck << int(Qt::Key_Space) << true;
+            QTest::newRow(qPrintable(QString("deck%1-pointer-first").arg(deck)))
+                << deck << 0 << false;
+        }
+    }
+
+    void cueHoldIgnoresCompetingInputRelease()
+    {
+        QFETCH(int, deck);
+        QFETCH(int, ownerKey);
+        QFETCH(bool, useMouse);
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        auto* cue = ui_->item(QString("deck%1Cue").arg(deck).toUtf8().constData());
+        QVERIFY(cue);
+        QTRY_VERIFY(cue->isEnabled());
+        cue->forceActiveFocus();
+        QTRY_VERIFY(cue->hasActiveFocus());
+        const auto peer = ui_->endpoint.decks()[1 - deck];
+
+        const auto point = ui_->center(cue);
+        if (ownerKey)
+            QTest::keyPress(ui_->window, Qt::Key(ownerKey));
+        else
+            QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        verifyCueCall(0, "cuePress", deck);
+        if (useMouse)
+            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        else
+            QTest::keyClick(ui_->window, Qt::Key_Space);
+        QCoreApplication::processEvents();
+        const auto callsWhileHeld = ui_->endpoint.calls.size();
+        const auto keptHolding = ui_->endpoint.decks()[deck].toMap()["cueHeld"].toBool();
+
+        if (ownerKey)
+            QTest::keyRelease(ui_->window, Qt::Key(ownerKey));
+        else
+            QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        QCOMPARE(callsWhileHeld, 1);
+        QVERIFY(keptHolding);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 2);
+        verifyCueCall(1, "cueRelease", deck);
+        QVERIFY(!ui_->endpoint.decks()[deck].toMap()["cueHeld"].toBool());
+        QCOMPARE(ui_->endpoint.decks()[1 - deck], peer);
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
     void cueCancellation_data()
     {
         QTest::addColumn<int>("deck");
         QTest::addColumn<QString>("reason");
         for (int deck = 0; deck < 2; ++deck)
-            for (const auto* reason : {"pointer-ungrab", "keyboard-focus", "output-loss", "unload", "hidden"})
+            for (const auto* reason : {"pointer-ungrab", "keyboard-focus", "output-loss", "output-cycle", "unload", "hidden"})
                 QTest::newRow(qPrintable(QString("deck%1-%2").arg(deck).arg(reason))) << deck << QString(reason);
     }
 
@@ -3416,7 +4729,24 @@ private slots:
             ui_->item("masterGain")->forceActiveFocus();
         else if (reason == "output-loss")
             ui_->endpoint.setReady(false);
-        else if (reason == "unload")
+        else if (reason == "output-cycle") {
+            ui_->endpoint.setReady(false);
+            ui_->endpoint.setReady(true);
+            QCOMPARE(ui_->endpoint.calls.size(), 1); // Disable dispatch waits for bindings.
+            QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+            QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+            QTRY_COMPARE(ui_->endpoint.calls.size(), 3);
+            verifyCueCall(1, "cueRelease", deck);
+            verifyCueCall(2, "cuePress", deck);
+            QCoreApplication::processEvents();
+            QCOMPARE(ui_->endpoint.calls.size(), 3);
+            QVERIFY(ui_->endpoint.decks()[deck].toMap()["cueHeld"].toBool());
+            QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+            QTRY_COMPARE(ui_->endpoint.calls.size(), 4);
+            verifyCueCall(3, "cueRelease", deck);
+            QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+            return;
+        } else if (reason == "unload")
             ui_->endpoint.unloadState(deck);
         else
             cue->parentItem()->setVisible(false);
@@ -3429,6 +4759,7 @@ private slots:
             QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
         QCoreApplication::processEvents();
         QCOMPARE(ui_->endpoint.calls.size(), 2);
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
     void rejectedCuePressHasNoRelease()
@@ -3449,6 +4780,34 @@ private slots:
             QCoreApplication::processEvents();
             QCOMPARE(ui_->endpoint.calls.size(), before + 1);
             QVERIFY(!ui_->endpoint.decks()[deck].toMap()["cueHeld"].toBool());
+        }
+    }
+
+    void playAndPauseComposeBeforeAcknowledgement()
+    {
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.snapshotDeck(1, {{"playing", true}});
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.deferPlaybackAcknowledgement();
+        for (int deck = 0; deck < 2; ++deck) {
+            const bool wasPlaying = deck == 1;
+            auto* play = ui_->item(QString("deck%1Play").arg(deck).toUtf8().constData());
+            QTRY_VERIFY(play->isEnabled());
+            play->forceActiveFocus();
+            QTRY_VERIFY(play->hasActiveFocus());
+            const auto before = ui_->endpoint.calls.size();
+            QTest::keyClick(ui_->window, Qt::Key_Space);
+            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(play));
+            QTRY_COMPARE(ui_->endpoint.calls.size(), before + 2);
+            QCOMPARE(ui_->endpoint.decks()[deck].toMap()["playing"].toBool(), wasPlaying);
+            const auto first = ui_->endpoint.calls[before].toMap();
+            const auto second = ui_->endpoint.calls[before + 1].toMap();
+            QCOMPARE(first["deck"].toInt(), deck);
+            QCOMPARE(second["deck"].toInt(), deck);
+            QCOMPARE(first["value"].toBool(), !wasPlaying);
+            QVERIFY2(second["value"].toBool() == wasPlaying,
+                     "Two presses must restore the original playback request");
         }
     }
 
@@ -3504,10 +4863,16 @@ private slots:
                 QTest::keyClick(ui_->window, QString(suffix) == "Gain" ? Qt::Key_Up : Qt::Key_Right);
                 QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
                 const auto call = ui_->endpoint.calls.last().toMap();
-                QCOMPARE(call.value("action").toString(), QString(suffix) == "Seek" ? QString("seek") : QString("gain"));
+                const bool gain = QString(suffix) == "Gain";
+                QCOMPARE(call.value("action").toString(), gain ? QString("gainStep") : QString("jog"));
                 QCOMPARE(call.value("deck").toInt(), deck);
-                QVERIFY(call.value("value").toDouble() > initial);
-                QCOMPARE(call.value("value").toDouble(), slider->property("value").toDouble());
+                if (gain) {
+                    QCOMPARE(call.value("delta").toDouble(), .01);
+                    QVERIFY(slider->property("value").toDouble() > initial);
+                } else {
+                    QCOMPARE(call.value("frames").toLongLong(), qint64{4800});
+                    QCOMPARE(slider->property("value").toDouble(), initial + .1);
+                }
             }
         }
         auto* master = ui_->item("masterGain");
@@ -3517,8 +4882,8 @@ private slots:
         QTest::keyClick(ui_->window, Qt::Key_Right);
         QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
         const auto call = ui_->endpoint.calls.last().toMap();
-        QCOMPARE(call.value("action").toString(), QString("master"));
-        QCOMPARE(call.value("value").toDouble(), ui_->endpoint.masterGain());
+        QCOMPARE(call.value("action").toString(), QString("masterStep"));
+        QCOMPARE(call.value("delta").toDouble(), .01);
         QVERIFY(ui_->endpoint.masterGain() > .5 && ui_->endpoint.masterGain() <= 1);
     }
 
@@ -3707,7 +5072,11 @@ private slots:
         QFETCH(bool, dark);
         ui_->window->resize(viewport);
         QTRY_COMPARE(ui_->window->size(), viewport);
-        if (!dark) QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(ui_->item("themeToggle")));
+        auto* theme = ui_->item("themeToggle");
+        QVERIFY(theme);
+        QTRY_VERIFY(QRect(QPoint{}, viewport).contains(ui_->center(theme)));
+        if (!dark) QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(theme));
+        QTRY_COMPARE(theme->property("text").toString(), dark ? QString("LIGHT") : QString("DARK"));
         ui_->endpoint.setReady(true);
         QStringList controls;
         for (int deck = 0; deck < 2; ++deck) {
@@ -3858,6 +5227,74 @@ private slots:
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
+    void rapidEqAndStemKeysComposeBeforeAcknowledgement_data()
+    {
+        QTest::addColumn<QByteArray>("object");
+        QTest::addColumn<int>("deck");
+        QTest::addColumn<int>("index");
+        QTest::addColumn<bool>("eq");
+        QTest::addColumn<bool>("viaAccessibility");
+        for (bool viaAccessibility : {false, true}) {
+            const auto input = viaAccessibility ? "action" : "key";
+            QTest::addRow("deck A high EQ crosses neutral (%s)", input)
+                << QByteArray("deck0EqHI") << 0 << 2 << true << viaAccessibility;
+            QTest::addRow("deck B low EQ crosses neutral (%s)", input)
+                << QByteArray("deck1EqLOW") << 1 << 0 << true << viaAccessibility;
+            QTest::addRow("prepared stem (%s)", input)
+                << QByteArray("deck0Stem0Gain") << 0 << 0 << false << viaAccessibility;
+            QTest::addRow("live stem (%s)", input)
+                << QByteArray("deck1Stem3Gain") << 1 << 3 << false << viaAccessibility;
+        }
+    }
+
+    void rapidEqAndStemKeysComposeBeforeAcknowledgement()
+    {
+        QFETCH(QByteArray, object);
+        QFETCH(int, deck);
+        QFETCH(int, index);
+        QFETCH(bool, eq);
+        QFETCH(bool, viaAccessibility);
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setOverviewStem(0, "drums");
+        ui_->endpoint.setOverviewStem(1, "source");
+        ui_->endpoint.setReady(true);
+        if (eq) ui_->endpoint.snapshotEqGain(deck, index, -.52);
+        else ui_->endpoint.snapshotStemGain(deck, index, .4);
+        ui_->endpoint.setNumericAcknowledgement(false);
+        auto* control = ui_->item(object.constData());
+        QVERIFY(control);
+        QTRY_VERIFY(control->isVisible() && control->isEnabled());
+        control->forceActiveFocus();
+        QTRY_VERIFY(control->hasActiveFocus());
+        const auto initial = control->property("value").toDouble();
+        queueNumericSteps(control, viaAccessibility);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        QCOMPARE(control->property("value").toDouble(), initial);
+        double rendered = initial;
+        const QString action = eq ? QString("eq") : QString("stemGain");
+        for (const auto& entry : ui_->endpoint.calls) {
+            const auto call = entry.toMap();
+            QCOMPARE(call["deck"].toInt(), deck);
+            QCOMPARE(call[eq ? "band" : "stem"].toInt(), index);
+            if (call["action"] == action + "Step")
+                rendered = std::clamp(rendered + call["delta"].toDouble(), 0., 1.);
+            else {
+                QCOMPARE(call["action"].toString(), action);
+                const auto amount = call["value"].toDouble();
+                rendered = eq ? .5 + amount / (amount <= 0. ? 52. : 12.) : amount;
+            }
+        }
+        QVERIFY2(std::abs(rendered - (initial + .02)) < 1e-6,
+                 qPrintable(QString("Four presses from %1 produced %2 instead of %3")
+                            .arg(initial).arg(rendered).arg(initial + .02)));
+        if (eq) ui_->endpoint.snapshotEqGain(deck, index, (rendered - .5) * (rendered <= .5 ? 52. : 12.));
+        else ui_->endpoint.snapshotStemGain(deck, index, rendered);
+        QTRY_VERIFY(std::abs(control->property("value").toDouble() - rendered) < 1e-6);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        QVERIFY(ui_->warnings.isEmpty());
+    }
+
     void channelEqPointerAndKeyboardKeepHeldAcknowledgement_data()
     {
         QTest::addColumn<int>("deck");
@@ -3926,7 +5363,9 @@ private slots:
         QTest::keyClick(ui_->window, Qt::Key_Right);
         ++count;
         QTRY_COMPARE(ui_->endpoint.calls.size(), count);
-        QVERIFY(std::abs(ui_->endpoint.calls.last().toMap()["value"].toDouble() - .12) < 1e-9);
+        const auto step = ui_->endpoint.calls.last().toMap();
+        QCOMPARE(step["action"].toString(), QString("eqStep"));
+        QCOMPARE(step["delta"].toDouble(), .01);
         QTRY_COMPARE(dial->property("value").toDouble(), .5);
         QTest::keyClick(ui_->window, Qt::Key_Home);
         ++count;
@@ -3964,6 +5403,13 @@ private slots:
             QTRY_COMPARE(rail->property("value").toDouble(), 117.0);
             QCOMPARE(value->property("text").toString(), QString("117.0"));
             QVERIFY(!lock->parentItem()->property("indicatorOn").toBool());
+            auto* accessibleLock = QAccessible::queryAccessibleInterface(lock);
+            QVERIFY(accessibleLock);
+            QCOMPARE(accessibleLock->role(), QAccessible::CheckBox);
+            QVERIFY(accessibleLock->state().checkable);
+            QVERIFY(!accessibleLock->state().checked);
+            const QString lockName = deck == 0 ? "Deck A Master Tempo" : "Deck B Master Tempo";
+            QCOMPARE(accessibleLock->text(QAccessible::Name), lockName + ", off");
             QVERIFY(reset->isEnabled());
             const auto before = ui_->endpoint.decks();
             auto count = ui_->endpoint.calls.size();
@@ -3971,8 +5417,8 @@ private slots:
             QTRY_VERIFY(rail->hasActiveFocus());
             QTest::keyClick(ui_->window, Qt::Key_Down);
             QTRY_COMPARE(ui_->endpoint.calls.size(), count + 1);
-            verifyCueCall(count, "tempoBpm", deck);
-            QVERIFY(std::abs(ui_->endpoint.calls.last().toMap()["value"].toDouble() - 117.1) < 1e-9);
+            verifyCueCall(count, "tempoBpmStep", deck);
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["value"].toDouble(), .1);
             QCOMPARE(ui_->endpoint.decks(), before);
             QCOMPARE(rail->property("value").toDouble(), 117.0);
 
@@ -3981,19 +5427,23 @@ private slots:
             QTRY_COMPARE(ui_->endpoint.calls.size(), count + 1);
             verifyCueCall(count, "masterTempo", deck);
             QVERIFY(!lock->parentItem()->property("indicatorOn").toBool());
+            QCOMPARE(accessibleLock->text(QAccessible::Name), lockName + ", off");
+            QVERIFY(!accessibleLock->state().checked);
             QCOMPARE(ui_->endpoint.decks(), before);
             tempo["percent"] = -2.0; tempo["keyLock"] = true; tempo["pending"] = true;
             ui_->endpoint.snapshotTempo(deck, tempo);
             QTRY_COMPARE(rail->property("value").toDouble(), 117.6);
             QVERIFY(lock->parentItem()->property("indicatorOn").toBool());
+            QTRY_COMPARE(accessibleLock->text(QAccessible::Name), lockName + ", on");
+            QVERIFY(accessibleLock->state().checked);
             QCOMPARE(status->property("text").toString(), QString("PENDING"));
             QVERIFY(rail->isEnabled() && lock->isEnabled()); // Pending input configuration accepts another request.
             rail->forceActiveFocus();
             count = ui_->endpoint.calls.size();
             QTest::keyClick(ui_->window, Qt::Key_Up, Qt::ShiftModifier);
             QTRY_COMPARE(ui_->endpoint.calls.size(), count + 1);
-            verifyCueCall(count, "tempoBpm", deck);
-            QVERIFY(std::abs(ui_->endpoint.calls.last().toMap()["value"].toDouble() - 116.6) < 1e-9);
+            verifyCueCall(count, "tempoBpmStep", deck);
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["value"].toDouble(), -1.);
             QCOMPARE(rail->property("value").toDouble(), 117.6);
 
             count = ui_->endpoint.calls.size();
@@ -4009,16 +5459,88 @@ private slots:
             QCOMPARE(rail->property("value").toDouble(), 120.0);
             QCOMPARE(value->property("text").toString(), QString("120.0"));
             QVERIFY(lock->parentItem()->property("indicatorOn").toBool());
+            QTRY_COMPARE(accessibleLock->text(QAccessible::Name), lockName + ", on");
+            QVERIFY(accessibleLock->state().checked);
             QCOMPARE(status->property("text").toString(), QString("ORIGINAL"));
             QCOMPARE(ui_->endpoint.decks()[deck].toMap()["bpm"], beforeReset[deck].toMap()["bpm"]);
+
+            auto* lockAction = accessibleLock->actionInterface();
+            QVERIFY(lockAction);
+            const auto toggle = QAccessibleActionInterface::toggleAction();
+            const auto press = QAccessibleActionInterface::pressAction();
+            for (const auto& action : {toggle, press}) {
+                QCOMPARE(lockAction->actionNames().count(action), 1);
+                const bool acknowledged = tempo["keyLock"].toBool();
+                count = ui_->endpoint.calls.size();
+                lockAction->doAction(action);
+                QTRY_COMPARE(ui_->endpoint.calls.size(), count + 1);
+                verifyCueCall(count, "masterTempo", deck);
+                QCOMPARE(bool(accessibleLock->state().checked), acknowledged);
+                tempo["keyLock"] = !acknowledged;
+                ui_->endpoint.snapshotTempo(deck, tempo);
+                QTRY_COMPARE(bool(accessibleLock->state().checked), !acknowledged);
+            }
         }
         for (const auto& value : ui_->endpoint.calls) {
             const auto action = value.toMap()["action"].toString();
-            QVERIFY(action == "tempoBpm" || action == "masterTempo" || action == "tempoReset");
+            QVERIFY(action == "tempoBpmStep" || action == "masterTempo" || action == "tempoReset");
         }
         QCOMPARE(ui_->endpoint.masterGain(), master);
         QCOMPARE(ui_->endpoint.cueGain(), cue);
         QCOMPARE(ui_->endpoint.crossfader(), crossfader);
+    }
+
+    void rapidTempoStepsComposeBeforeAcknowledgement()
+    {
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        for (int deck = 0; deck < 2; ++deck) {
+            auto tempo = UiEndpoint::tempoState(true);
+            tempo["percent"] = -2.5;
+            tempo["active"] = true;
+            tempo["pending"] = true;
+            ui_->endpoint.snapshotTempo(deck, tempo);
+            auto* rail = ui_->item(QString("deck%1Tempo").arg(deck).toUtf8().constData());
+            QVERIFY(rail);
+            QTRY_COMPARE(rail->property("value").toDouble(), 117.);
+            rail->forceActiveFocus();
+            QTRY_VERIFY(rail->hasActiveFocus());
+            auto* accessible = QAccessible::queryAccessibleInterface(rail);
+            QVERIFY(accessible && accessible->actionInterface());
+            const auto start = ui_->endpoint.calls.size();
+            const auto before = ui_->endpoint.decks();
+            QTest::keyClick(ui_->window, Qt::Key_Down);
+            QTest::keyClick(ui_->window, Qt::Key_Down, Qt::ShiftModifier);
+            QTest::keyClick(ui_->window, Qt::Key_Up);
+            QTest::keyClick(ui_->window, Qt::Key_PageDown);
+            QTest::keyClick(ui_->window, Qt::Key_PageUp);
+            accessible->actionInterface()->doAction(QAccessibleActionInterface::increaseAction());
+            accessible->actionInterface()->doAction(QAccessibleActionInterface::increaseAction());
+            QCOMPARE(ui_->endpoint.calls.size(), start + 7);
+            QCOMPARE(rail->property("value").toDouble(), 117.);
+            QCOMPARE(ui_->endpoint.decks(), before);
+
+            double requested = 117.;
+            for (auto index = start; index < ui_->endpoint.calls.size(); ++index) {
+                const auto call = ui_->endpoint.calls[index].toMap();
+                QCOMPARE(call["deck"].toInt(), deck);
+                if (call["action"] == "tempoBpmStep")
+                    requested = std::clamp(requested + call["value"].toDouble(), 112.8, 127.2);
+                else {
+                    QCOMPARE(call["action"].toString(), QString("tempoBpm"));
+                    requested = call["value"].toDouble();
+                }
+            }
+            QVERIFY2(std::abs(requested - 118.2) < 1e-9,
+                     qPrintable(QString("Seven tempo steps requested %1 BPM instead of 118.2").arg(requested)));
+            tempo["percent"] = (requested / 120. - 1.) * 100.;
+            ui_->endpoint.snapshotTempo(deck, tempo);
+            QTRY_VERIFY(std::abs(rail->property("value").toDouble() - 118.2) < 1e-9);
+            QCOMPARE(ui_->endpoint.decks()[1 - deck], before[1 - deck]);
+            QCOMPARE(ui_->endpoint.calls.size(), start + 7);
+        }
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
     void tempoPointerDirectionAndRejectedRequestRestore()
@@ -4149,7 +5671,10 @@ private slots:
             Scenario{"loop-out-stored", {}, {}, {{"outSet", true}}, true, true, false},
             Scenario{"loop-exit-remainder", {}, {}, {{"cached", true}}, true, true, false},
             Scenario{"pending", {}, {{"active", true}, {"pending", true}}, {}, true, true, true},
-            Scenario{"processed-zero", {}, {{"active", true}, {"percent", 0.0}}, {}, true, true, true}
+            Scenario{"processed-zero", {}, {{"active", true}, {"percent", 0.0}}, {}, true, true, true},
+            Scenario{"resident-recovery", {{"liveStems", true},
+                {"residentHold", QVariantMap{{"configured", true}, {"active", true}}}},
+                {{"active", true}}, {}, true, false, false}
         };
         for (int deck = 0; deck < 2; ++deck) {
             const auto prefix = QString("deck%1").arg(deck);
@@ -4157,7 +5682,8 @@ private slots:
             auto* lock = ui_->item((prefix + "MasterTempo").toUtf8().constData());
             auto* reset = ui_->item((prefix + "TempoReset").toUtf8().constData());
             auto* in = ui_->item((prefix + "LoopIn").toUtf8().constData());
-            QVERIFY(rail && lock && reset && in);
+            auto* status = ui_->item((prefix + "TempoStatus").toUtf8().constData());
+            QVERIFY(rail && lock && reset && in && status);
             for (const auto& scenario : scenarios) {
                 ui_->endpoint.loadState(deck);
                 ui_->endpoint.setReady(scenario.ready);
@@ -4183,6 +5709,21 @@ private slots:
                     verifyCueCall(before, "tempoReset", deck);
                 }
             }
+
+            auto* accessibleRail = QAccessible::queryAccessibleInterface(rail);
+            auto* accessibleStatus = QAccessible::queryAccessibleInterface(status);
+            QVERIFY(accessibleRail && accessibleStatus);
+            QCOMPARE(status->property("text").toString(), QString("RECOVERY"));
+            QCOMPARE(accessibleStatus->text(QAccessible::Name),
+                     QString("Deck %1 tempo RECOVERY").arg(deck == 0 ? "A" : "B"));
+            QCOMPARE(accessibleRail->text(QAccessible::Description),
+                     QString("Leave recovery before changing BPM."));
+
+            ui_->endpoint.snapshotDeck(deck, {{"residentHold", QVariantMap{
+                {"configured", true}, {"active", false}}}});
+            QTRY_VERIFY(rail->isEnabled() && lock->isEnabled() && reset->isEnabled());
+            QCOMPARE(status->property("text").toString(), QString("READY"));
+            QVERIFY(!accessibleRail->text(QAccessible::Description).contains("Leave recovery"));
         }
     }
 
@@ -4408,6 +5949,45 @@ private slots:
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
+    void localKeyDisplayPreservesAmbiguityAndClearsDuringReplacement()
+    {
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.loadState(0);
+        auto* label = ui_->item("deck0LocalTempo");
+        QVERIFY(label);
+        auto* accessible = QAccessible::queryAccessibleInterface(label);
+        QVERIFY(accessible);
+        auto tempo = UiEndpoint::tempoState(true);
+        tempo["active"] = true;
+        tempo["percent"] = 6.0;
+        tempo["appliedPercent"] = 6.0;
+        tempo["keyLock"] = false;
+        ui_->endpoint.snapshotTempo(0, tempo);
+
+        const auto before = ui_->endpoint.calls.size();
+        auto harmony = QVariantMap{{"status", "Estimated"},
+            {"candidates", QVariantList{QVariantMap{{"tonic", 3}, {"mode", "Minor"}}}}};
+        ui_->endpoint.snapshotDeck(0, {{"harmony", harmony}});
+        QTRY_VERIFY(label->property("text").toString().endsWith("SOURCE KEY EST. E♭ MIN"));
+        QVERIFY(accessible->text(QAccessible::Description).contains("original recording"));
+        QVERIFY(accessible->text(QAccessible::Description).contains("key confidence is unknown"));
+        tempo["keyLock"] = true;
+        ui_->endpoint.snapshotTempo(0, tempo);
+        QTRY_VERIFY(label->property("text").toString().endsWith("SOURCE KEY EST. E♭ MIN"));
+        harmony["status"] = "Ambiguous";
+        ui_->endpoint.snapshotDeck(0, {{"harmony", harmony}});
+        QTRY_VERIFY(label->property("text").toString().endsWith("SOURCE KEY AMBIGUOUS"));
+        ui_->endpoint.snapshotDeck(0, {{"replacing", true}});
+        QTRY_COMPARE(label->property("text").toString(), QString("LOCAL UNKNOWN"));
+        ui_->endpoint.snapshotDeck(0, {{"replacing", false}});
+        ui_->endpoint.snapshotDeck(0, {{"loading", true}, {"harmony", harmony}});
+        QTRY_COMPARE(label->property("text").toString(), QString("LOCAL PREPARING"));
+        ui_->endpoint.snapshotDeck(0, {{"loading", false}, {"loaded", false}});
+        QTRY_COMPARE(label->property("text").toString(), QString("LOCAL UNKNOWN"));
+        QCOMPARE(ui_->endpoint.calls.size(), before);
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
     void bpmReferenceChangesAndUnknownStateDoNotSubmitTempo()
     {
         ui_->endpoint.setReady(true);
@@ -4538,6 +6118,49 @@ private slots:
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
+    void bpmEditorRetainsRejectedEditWhileOtherDeckPrepares()
+    {
+        ui_->endpoint.loadState(0);
+        auto manual = UiEndpoint::bpmState(128);
+        manual["manual"] = true;
+        ui_->endpoint.snapshotBpm(0, manual);
+        auto* reference = ui_->item("deck0BpmReference");
+        QVERIFY(reference);
+        for (bool clear : {false, true}) {
+            ui_->endpoint.setPreparation("Preparing", 1);
+            ui_->endpoint.acceptBpmEdit = false;
+            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(reference));
+            auto* popup = ui_->object("deck0BpmEditor");
+            QVERIFY(popup);
+            QTRY_VERIFY(popup->property("opened").toBool());
+            auto* input = ui_->item("deck0BpmInput");
+            auto* automatic = ui_->item("deck0BpmAutomatic");
+            QVERIFY(input && automatic);
+            QVERIFY(input->setProperty("text", QStringLiteral("137.4")));
+            const auto submit = [&] {
+                if (clear)
+                    QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(automatic));
+                else {
+                    input->forceActiveFocus();
+                    QTest::keyClick(ui_->window, Qt::Key_Return);
+                }
+            };
+            const auto before = ui_->endpoint.calls.size();
+            submit();
+            QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
+            QVERIFY(popup->property("opened").toBool());
+            QCOMPARE(input->property("text").toString(), QStringLiteral("137.4"));
+            ui_->endpoint.setPreparation("Complete", 1);
+            ui_->endpoint.acceptBpmEdit = true;
+            submit();
+            QTRY_VERIFY(!popup->property("visible").toBool());
+            QCOMPARE(ui_->endpoint.calls.size(), before + 2);
+            QCOMPARE(ui_->endpoint.calls.last(), ui_->endpoint.calls.at(before));
+            verifyCueCall(before, clear ? "bpmAutomatic" : "bpmOverride", 0);
+            if (!clear) QCOMPARE(ui_->endpoint.calls.last().toMap()["value"].toDouble(), 137.4);
+        }
+    }
+
     void bpmEditorDoesNotTransferDraftAcrossAtomicSourceReplacement()
     {
         for (int deck = 0; deck < 2; ++deck) {
@@ -4625,12 +6248,21 @@ private slots:
             QCOMPARE(accessible->valueInterface()->currentValue().toDouble(), 118.5);
             QVERIFY(accessible->valueInterface()->minimumValue().toDouble() <= 112.8);
             QVERIFY(accessible->valueInterface()->maximumValue().toDouble() >= 127.2);
-            QVERIFY(accessible->actionInterface());
+            auto* actions = accessible->actionInterface();
+            QVERIFY(actions);
+            QCOMPARE(actions->actionNames().count(QAccessibleActionInterface::increaseAction()), 1);
+            QCOMPARE(actions->actionNames().count(QAccessibleActionInterface::decreaseAction()), 1);
             auto before = ui_->endpoint.calls.size();
-            accessible->actionInterface()->doAction(QAccessibleActionInterface::increaseAction());
+            actions->doAction(QAccessibleActionInterface::increaseAction());
             QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
-            verifyCueCall(before, "tempoBpm", deck);
-            QVERIFY(std::abs(ui_->endpoint.calls.last().toMap()["value"].toDouble() - 118.6) < 1e-9);
+            verifyCueCall(before, "tempoBpmStep", deck);
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["value"].toDouble(), .1);
+            QCOMPARE(rail->property("value").toDouble(), 118.5);
+            before = ui_->endpoint.calls.size();
+            actions->doAction(QAccessibleActionInterface::decreaseAction());
+            QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
+            verifyCueCall(before, "tempoBpmStep", deck);
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["value"].toDouble(), -.1);
             QCOMPARE(rail->property("value").toDouble(), 118.5);
             auto* reset = ui_->item((prefix + "TempoReset").toUtf8().constData());
             auto* resetAccessible = QAccessible::queryAccessibleInterface(reset);
@@ -4640,7 +6272,7 @@ private slots:
             before = ui_->endpoint.calls.size();
             QTest::keyClick(ui_->window, Qt::Key_Down);
             QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
-            verifyCueCall(before, "tempoBpm", deck);
+            verifyCueCall(before, "tempoBpmStep", deck);
             QTest::keyClick(ui_->window, Qt::Key_Tab);
             QTRY_VERIFY(!rail->hasActiveFocus());
         }
@@ -4708,6 +6340,10 @@ private slots:
         QTest::keyClick(ui_->window, Qt::Key_Right);
         QTRY_COMPARE(ui_->endpoint.calls.size(), 2);
         QVERIFY(std::abs(ui_->endpoint.crossfader() - .5) < 1e-6);
+        QCOMPARE(ui_->endpoint.calls[0].toMap()["action"].toString(), QString("crossfaderStep"));
+        QCOMPARE(ui_->endpoint.calls[0].toMap()["delta"].toDouble(), -.01);
+        QCOMPARE(ui_->endpoint.calls[1].toMap()["action"].toString(), QString("crossfaderStep"));
+        QCOMPARE(ui_->endpoint.calls[1].toMap()["delta"].toDouble(), .01);
 
         const auto left = fader->mapToScene(QPointF(1, 34)).toPoint();
         const auto right = fader->mapToScene(QPointF(fader->width() - 1, 34)).toPoint();
@@ -4729,7 +6365,7 @@ private slots:
         QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, right);
         QTRY_COMPARE(ui_->endpoint.crossfader(), 1.0);
         QTRY_COMPARE(fader->property("value").toDouble(), 1.0);
-        for (const auto& entry : ui_->endpoint.calls) {
+        for (const auto& entry : ui_->endpoint.calls.sliced(2)) {
             const auto call = entry.toMap();
             QCOMPARE(call["action"].toString(), QString("crossfader"));
             QVERIFY(call["value"].toDouble() >= 0 && call["value"].toDouble() <= 1);
@@ -4740,6 +6376,109 @@ private slots:
         QTest::keyClick(ui_->window, Qt::Key_Tab);
         QTRY_VERIFY(!fader->hasActiveFocus());
         QVERIFY(ui_->window->activeFocusItem());
+    }
+
+    void rapidCrossfaderKeysComposeBeforeAcknowledgement_data()
+    {
+        QTest::addColumn<bool>("viaAccessibility");
+        QTest::newRow("key") << false;
+        QTest::newRow("action") << true;
+    }
+
+    void rapidCrossfaderKeysComposeBeforeAcknowledgement()
+    {
+        QFETCH(bool, viaAccessibility);
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.setNumericAcknowledgement(false);
+        const auto decks = ui_->endpoint.decks();
+        auto* fader = ui_->item("crossfader");
+        QVERIFY(fader);
+        fader->forceActiveFocus();
+        QTRY_VERIFY(fader->hasActiveFocus());
+        queueNumericSteps(fader, viaAccessibility);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        QCOMPARE(fader->property("value").toDouble(), .5);
+        double audioPosition = .5;
+        for (const auto& entry : ui_->endpoint.calls) {
+            const auto call = entry.toMap();
+            if (call["action"] == "crossfaderStep")
+                audioPosition = std::clamp(audioPosition + call["delta"].toDouble(), 0., 1.);
+            else {
+                QCOMPARE(call["action"].toString(), QString("crossfader"));
+                audioPosition = call["value"].toDouble();
+            }
+        }
+        QVERIFY2(std::abs(audioPosition - .52) < 1e-6,
+                 qPrintable(QString("Four queued presses produce %1 instead of 0.52").arg(audioPosition)));
+        ui_->endpoint.snapshotCrossfader(audioPosition);
+        QTRY_COMPARE(fader->property("value").toDouble(), audioPosition);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        QCOMPARE(ui_->endpoint.decks(), decks);
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
+    void rapidGainKeysComposeBeforeAcknowledgement_data()
+    {
+        QTest::addColumn<QByteArray>("object");
+        QTest::addColumn<QString>("action");
+        QTest::addColumn<bool>("vertical");
+        QTest::addColumn<bool>("viaAccessibility");
+        for (bool viaAccessibility : {false, true}) {
+            const auto input = viaAccessibility ? "action" : "key";
+            QTest::addRow("deck A (%s)", input) << QByteArray("deck0Gain") << QString("gain") << true << viaAccessibility;
+            QTest::addRow("deck B (%s)", input) << QByteArray("deck1Gain") << QString("gain") << true << viaAccessibility;
+            QTest::addRow("master (%s)", input) << QByteArray("masterGain") << QString("master") << false << viaAccessibility;
+            QTest::addRow("headphone cue (%s)", input)
+                << QByteArray("cueGain") << QString("cueGain") << false << viaAccessibility;
+        }
+    }
+
+    void rapidGainKeysComposeBeforeAcknowledgement()
+    {
+        QFETCH(QByteArray, object);
+        QFETCH(QString, action);
+        QFETCH(bool, vertical);
+        QFETCH(bool, viaAccessibility);
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.snapshotMasterGain(.5);
+        ui_->endpoint.snapshotCueGain(.5);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.setNumericAcknowledgement(false);
+        auto* control = ui_->item(object.constData());
+        QVERIFY(control);
+        control->forceActiveFocus();
+        QTRY_VERIFY(control->hasActiveFocus());
+        const auto initial = control->property("value").toDouble();
+        queueNumericSteps(control, viaAccessibility, vertical);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        QCOMPARE(control->property("value").toDouble(), initial);
+        double renderGain = initial;
+        for (const auto& entry : ui_->endpoint.calls) {
+            const auto call = entry.toMap();
+            if (call["action"] == action + "Step")
+                renderGain = std::clamp(renderGain + call["delta"].toDouble(), 0., 1.);
+            else {
+                QCOMPARE(call["action"].toString(), action);
+                renderGain = call["value"].toDouble();
+            }
+            if (vertical)
+                QCOMPARE(call["deck"].toInt(), object == "deck0Gain" ? 0 : 1);
+        }
+        QVERIFY2(std::abs(renderGain - (initial + .02)) < 1e-6,
+                 qPrintable(QString("Four presses from %1 produced %2 instead of %3")
+                            .arg(initial).arg(renderGain).arg(initial + .02)));
+        if (vertical)
+            ui_->endpoint.snapshotDeckGain(object == "deck0Gain" ? 0 : 1, renderGain);
+        else if (object == "masterGain")
+            ui_->endpoint.snapshotMasterGain(renderGain);
+        else
+            ui_->endpoint.snapshotCueGain(renderGain);
+        QTRY_COMPARE(control->property("value").toDouble(), renderGain);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
     void crossfaderAccessibleAtLaptopSizes_data()
@@ -4758,8 +6497,12 @@ private slots:
         QFETCH(bool, dark);
         ui_->window->resize(viewport);
         QTRY_COMPARE(ui_->window->size(), viewport);
+        auto* theme = ui_->item("themeToggle");
+        QVERIFY(theme);
+        QTRY_VERIFY(QRect(QPoint{}, viewport).contains(ui_->center(theme)));
         if (!dark)
-            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(ui_->item("themeToggle")));
+            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(theme));
+        QTRY_COMPARE(theme->property("text").toString(), dark ? QString("LIGHT") : QString("DARK"));
         ui_->endpoint.loadState(0);
         ui_->endpoint.loadState(1);
         ui_->endpoint.setReady(true);
@@ -4781,7 +6524,59 @@ private slots:
         QTRY_VERIFY(fader->hasActiveFocus());
         QTest::keyClick(ui_->window, Qt::Key_Left);
         QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
-        QCOMPARE(ui_->endpoint.calls.last().toMap()["action"].toString(), QString("crossfader"));
+        QCOMPARE(ui_->endpoint.calls.last().toMap()["action"].toString(), QString("crossfaderStep"));
+        QCOMPARE(ui_->endpoint.calls.last().toMap()["delta"].toDouble(), -.01);
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
+    void rapidOverviewStepsComposeBeforeAcknowledgement_data()
+    {
+        QTest::addColumn<int>("deck");
+        QTest::addColumn<bool>("viaAccessibility");
+        for (int deck = 0; deck < 2; ++deck) {
+            QTest::addRow("deck %d keyboard", deck) << deck << false;
+            QTest::addRow("deck %d accessible actions", deck) << deck << true;
+        }
+    }
+
+    void rapidOverviewStepsComposeBeforeAcknowledgement()
+    {
+        QFETCH(int, deck);
+        QFETCH(bool, viaAccessibility);
+        ui_->endpoint.loadState(0, 2.5);
+        ui_->endpoint.loadState(1, 2.5);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.setNumericAcknowledgement(false);
+        auto* overview = ui_->item(QString("deck%1Seek").arg(deck).toUtf8().constData());
+        auto* peer = ui_->item(QString("deck%1Seek").arg(1 - deck).toUtf8().constData());
+        QVERIFY(overview && peer);
+        overview->forceActiveFocus();
+        QTRY_VERIFY(overview->hasActiveFocus());
+        const double initial = overview->property("value").toDouble();
+        const double peerPosition = peer->property("value").toDouble();
+
+        queueNumericSteps(overview, viaAccessibility);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        QCOMPARE(overview->property("value").toDouble(), initial);
+        const qint64 initialFrame = std::llround(initial * 48000);
+        const qint64 endFrame = std::llround(overview->property("to").toDouble() * 48000);
+        qint64 finalFrame = initialFrame;
+        for (const auto& entry : ui_->endpoint.calls) {
+            const auto call = entry.toMap();
+            QCOMPARE(call["deck"].toInt(), deck);
+            if (call["action"] == "jog")
+                finalFrame = std::clamp(finalFrame + call["frames"].toLongLong(), qint64{0}, endFrame);
+            else {
+                QCOMPARE(call["action"].toString(), QString("seek"));
+                finalFrame = std::llround(call["value"].toDouble() * 48000);
+            }
+        }
+
+        QCOMPARE(finalFrame, initialFrame + 9600);
+        ui_->endpoint.snapshotPosition(deck, finalFrame / 48000.0);
+        QTRY_COMPARE(overview->property("value").toDouble(), finalFrame / 48000.0);
+        QCOMPARE(peer->property("value").toDouble(), peerPosition);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
@@ -4790,20 +6585,138 @@ private slots:
         ui_->endpoint.loadState(0, 1.0);
         ui_->endpoint.setReady(true);
         auto* seek = ui_->item("deck0Seek");
+        auto* elapsed = ui_->item("deck0Elapsed");
+        QVERIFY(seek && elapsed);
         QTRY_VERIFY(seek->isEnabled());
+        auto* accessible = QAccessible::queryAccessibleInterface(seek);
+        QVERIFY(accessible && accessible->valueInterface());
+        auto* numeric = accessible->valueInterface();
         const auto start = seek->mapToScene(QPointF(seek->width() * .25, seek->height() / 2)).toPoint();
         const auto end = seek->mapToScene(QPointF(seek->width() * .75, seek->height() / 2)).toPoint();
         QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, start);
         QTRY_VERIFY(seek->property("pressed").toBool());
         QTest::mouseMove(ui_->window, end);
+        QTRY_VERIFY(seek->property("value").toDouble() > 5.0);
+        const auto preview = seek->property("value").toDouble();
+        const auto previewTime = elapsed->property("text").toString();
+        // Qt writes the slider value directly even while the pointer owns it.
+        numeric->setCurrentValue(2.0);
+        const auto heldValue = numeric->currentValue().toDouble();
+        const auto heldTime = elapsed->property("text").toString();
         QCOMPARE(ui_->endpoint.calls.size(), 0);
         QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, end);
+        QCOMPARE(heldValue, preview);
+        QCOMPARE(heldTime, previewTime);
         QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
         const auto call = ui_->endpoint.calls.last().toMap();
         QCOMPARE(call.value("action").toString(), QString("seek"));
         QCOMPARE(call.value("deck").toInt(), 0);
-        QVERIFY(call.value("value").toDouble() > 5.0);
+        QCOMPARE(call.value("value").toDouble(), preview);
         QCOMPARE(call.value("value").toDouble(), seek->property("value").toDouble());
+    }
+
+    void waveformDragDoesNotSeekAfterPreparedHandoff()
+    {
+        ui_->endpoint.loadState(0, 1.0);
+        ui_->endpoint.loadState(1, 1.0);
+        ui_->endpoint.setReady(true);
+        auto* seek = ui_->item("deck0Seek");
+        QTRY_VERIFY(seek->isEnabled());
+        const auto initial = ui_->endpoint.decks().at(0).toMap();
+        const auto peer = ui_->endpoint.decks().at(1);
+        const auto start = seek->mapToScene(QPointF(seek->width() * .25, seek->height() / 2)).toPoint();
+        const auto end = seek->mapToScene(QPointF(seek->width() * .75, seek->height() / 2)).toPoint();
+
+        QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, start);
+        QTRY_VERIFY(seek->property("pressed").toBool());
+        QTest::mouseMove(ui_->window, end);
+        QTRY_VERIFY(seek->property("value").toDouble() > 5.0);
+
+        // A same-deck continuation changes the acknowledged owner while
+        // preserving the source ID and leaving the control enabled.
+        ui_->endpoint.snapshotDeck(0, {{"sourceGeneration", qulonglong(2)}, {"positionSeconds", 2.5}});
+        QCOMPARE(ui_->endpoint.decks().at(0).toMap().value("sourceId"), initial.value("sourceId"));
+        QVERIFY(seek->isEnabled());
+        const auto previewCancelled = !seek->property("pressed").toBool();
+        const auto restoredPosition = seek->property("value").toDouble();
+        QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, end);
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QVERIFY(previewCancelled);
+        QCOMPARE(restoredPosition, 2.5);
+        QCOMPARE(seek->property("value").toDouble(), 2.5);
+        QCOMPARE(ui_->endpoint.decks().at(1), peer);
+
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, end);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        verifyCueCall(0, "seek", 0);
+    }
+
+    void bothWaveformsTrackIndependentTouchSeeks_data()
+    {
+        QTest::addColumn<bool>("replaceFirstDeck");
+        QTest::newRow("release-separately") << false;
+        QTest::newRow("replace-first-owner") << true;
+    }
+
+    void bothWaveformsTrackIndependentTouchSeeks()
+    {
+        QFETCH(bool, replaceFirstDeck);
+        ui_->window->resize(1180, 760);
+        QTRY_COMPARE(ui_->window->size(), QSize(1180, 760));
+        ui_->endpoint.loadState(0, 1.0);
+        ui_->endpoint.loadState(1, 2.0);
+        ui_->endpoint.setReady(true);
+        auto* a = ui_->item("deck0Seek");
+        auto* b = ui_->item("deck1Seek");
+        QVERIFY(a && b && a->isEnabled() && b->isEnabled());
+        QSignalSpy polished(ui_->window, &QQuickWindow::frameSwapped);
+        a->polish();
+        b->polish();
+        ui_->window->update();
+        QTRY_VERIFY(polished.count() > 0);
+        const auto locate = [](QQuickItem* wave, qreal percent) {
+            return wave->mapToScene(QPointF(wave->width() * percent, wave->height() / 2)).toPoint();
+        };
+        const auto aStart = locate(a, .25), aEnd = locate(a, .80);
+        const auto bStart = locate(b, .75), bEnd = locate(b, .35);
+        auto touch = QTest::touchEvent(ui_->window, touchDevice_.get(), false);
+        touchActive_ = true;
+        touch.press(0, aStart, ui_->window).commit();
+        QTRY_VERIFY(a->property("pressed").toBool());
+        secondTouchActive_ = true;
+        touch.stationary(0).press(1, bStart, ui_->window).commit();
+        QTRY_VERIFY_WITH_TIMEOUT(b->property("pressed").toBool(), 1500);
+        QVERIFY2(a->property("pressed").toBool(), "Touching deck B cancelled deck A's waveform preview");
+
+        touch.move(0, aEnd, ui_->window).move(1, bEnd, ui_->window).commit();
+        QTRY_VERIFY(a->property("value").toDouble() > 7.0);
+        QTRY_VERIFY(b->property("value").toDouble() > 3.0);
+        QVERIFY(b->property("value").toDouble() < 4.0);
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+
+        if (replaceFirstDeck) {
+            ui_->endpoint.snapshotDeck(0, {{"sourceGeneration", qulonglong(2)}, {"positionSeconds", 1.5}});
+            QTRY_VERIFY(!a->property("pressed").toBool());
+            QCOMPARE(a->property("value").toDouble(), 1.5);
+            QVERIFY(b->property("pressed").toBool());
+        }
+        touch.stationary(0).release(1, bEnd, ui_->window).commit();
+        secondTouchActive_ = false;
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        verifyCueCall(0, "seek", 1);
+        const auto bSeek = ui_->endpoint.calls[0].toMap()["value"].toDouble();
+        QVERIFY(3.0 < bSeek && bSeek < 4.0);
+        QCOMPARE(a->property("pressed").toBool(), !replaceFirstDeck);
+
+        touch.release(0, aEnd, ui_->window).commit();
+        touchActive_ = false;
+        QTRY_COMPARE(ui_->endpoint.calls.size(), replaceFirstDeck ? 1 : 2);
+        if (!replaceFirstDeck) {
+            verifyCueCall(1, "seek", 0);
+            QVERIFY(ui_->endpoint.calls[1].toMap()["value"].toDouble() > 7.0);
+        }
+        QVERIFY(!a->property("pressed").toBool() && !b->property("pressed").toBool());
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
     void touchSeekCancellationRestoresAcknowledgedPosition_data()
@@ -4829,7 +6742,7 @@ private slots:
         ui_->endpoint.setReady(true);
         auto* seek = ui_->item(QString("deck%1Seek").arg(deck).toUtf8().constData());
         auto* peer = ui_->item(QString("deck%1Seek").arg(1 - deck).toUtf8().constData());
-        auto* input = ui_->item(QString("deck%1SeekInput").arg(deck).toUtf8().constData());
+        auto* input = ui_->item(QString("deck%1SeekTouch").arg(deck).toUtf8().constData());
         QVERIFY(seek && peer && input && seek->isEnabled() && peer->isEnabled());
         QSignalSpy polishedFrame(ui_->window, &QQuickWindow::frameSwapped);
         seek->polish();
@@ -4859,11 +6772,9 @@ private slots:
             QFAIL("Platform-cancel rows require Qt6.12 or later");
 #endif
         } else {
-            // MouseArea owns Qt's synthesized single-touch mouse grab. Losing
-            // that actual grab must cancel; the contact is still down.
-            input->ungrabMouse();
+            // Losing the touch grab must cancel a preview while its contact is still down.
+            input->ungrabTouchPoints();
         }
-        QTRY_VERIFY(!input->property("pressed").toBool());
         QTRY_VERIFY(!seek->property("pressed").toBool());
         QCOMPARE(ui_->endpoint.calls.size(), 0);
         QTRY_COMPARE(seek->property("value").toDouble(), 2.5);
@@ -5027,13 +6938,12 @@ private slots:
             QTest::keyClick(ui_->window, Qt::Key_Space);
             QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
             auto call = ui_->endpoint.calls.last().toMap();
-            QCOMPARE(call["action"].toString(), QString("cueSelected"));
+            QCOMPARE(call["action"].toString(), QString("cueToggle"));
             QCOMPARE(call["deck"].toInt(), deck);
-            QVERIFY(call["value"].toBool());
             QTRY_VERIFY(cue->property("checked").toBool());
             QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(cue));
             QTRY_COMPARE(ui_->endpoint.calls.size(), before + 2);
-            QVERIFY(!ui_->endpoint.calls.last().toMap()["value"].toBool());
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["action"].toString(), QString("cueToggle"));
             QTRY_VERIFY(!cue->property("checked").toBool());
         }
         auto* gain = ui_->item("cueGain");
@@ -5042,9 +6952,195 @@ private slots:
         const auto before = ui_->endpoint.calls.size();
         QTest::keyClick(ui_->window, Qt::Key_Right);
         QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
-        QCOMPARE(ui_->endpoint.calls.last().toMap()["action"].toString(), QString("cueGain"));
+        const auto level = ui_->endpoint.calls.last().toMap();
+        QCOMPARE(level["action"].toString(), QString("cueGainStep"));
+        QCOMPARE(level["delta"].toDouble(), .01);
         QVERIFY(ui_->endpoint.cueGain() > .5);
         QCOMPARE(gain->property("value").toDouble(), ui_->endpoint.cueGain());
+    }
+
+    void headphoneCueReportsAcknowledgedSelection_data()
+    {
+        QTest::addColumn<QString>("input");
+        QTest::newRow("keyboard-space") << QString("keyboard-space");
+        QTest::newRow("keyboard-return") << QString("keyboard-return");
+        QTest::newRow("keyboard-enter") << QString("keyboard-enter");
+        QTest::newRow("pointer") << QString("pointer");
+        QTest::newRow("accessible-press") << QAccessibleActionInterface::pressAction();
+        QTest::newRow("accessible-toggle") << QAccessibleActionInterface::toggleAction();
+    }
+
+    void headphoneCueReportsAcknowledgedSelection()
+    {
+        QFETCH(QString, input);
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.deferCueAcknowledgement();
+        for (int deck = 0; deck < 2; ++deck) {
+            const auto name = QString("deck%1CueSelect").arg(deck).toUtf8();
+            auto* cue = ui_->item(name.constData());
+            QTRY_VERIFY(cue->isEnabled());
+            auto* accessible = QAccessible::queryAccessibleInterface(cue);
+            QVERIFY(accessible && accessible->actionInterface());
+            auto* action = accessible->actionInterface();
+            QCOMPARE(action->actionNames().count(QAccessibleActionInterface::pressAction()), 1);
+            QCOMPARE(action->actionNames().count(QAccessibleActionInterface::toggleAction()), 1);
+            QVERIFY(accessible->state().checkable);
+            for (const bool selected : {true, false}) {
+                QCOMPARE(accessible->state().checked, !selected);
+                const auto before = ui_->endpoint.calls.size();
+                if (input.startsWith(QStringLiteral("keyboard-"))) {
+                    cue->forceActiveFocus();
+                    QTRY_VERIFY(cue->hasActiveFocus());
+                    const auto key = input.endsWith(QStringLiteral("-space")) ? Qt::Key_Space
+                        : input.endsWith(QStringLiteral("-return")) ? Qt::Key_Return : Qt::Key_Enter;
+                    if (selected && key != Qt::Key_Space) {
+                        QTest::keyPress(ui_->window, key);
+                        auto* gain = ui_->item("cueGain");
+                        gain->forceActiveFocus();
+                        QTRY_VERIFY(gain->hasActiveFocus());
+                        cue->forceActiveFocus();
+                        QTRY_VERIFY(cue->hasActiveFocus());
+                        QTest::keyRelease(ui_->window, key);
+                        QCOMPARE(ui_->endpoint.calls.size(), before);
+                    }
+                    QTest::keyPress(ui_->window, key);
+                    QCOMPARE(ui_->endpoint.calls.size(), before);
+                    if (key != Qt::Key_Space) {
+                        QKeyEvent repeat(QEvent::KeyPress, key, Qt::NoModifier, QString(), true, 1);
+                        QCoreApplication::sendEvent(ui_->window, &repeat);
+                        QTest::keyRelease(ui_->window, key == Qt::Key_Return ? Qt::Key_Enter : Qt::Key_Return);
+                        QCOMPARE(ui_->endpoint.calls.size(), before);
+                    }
+                    QTest::keyRelease(ui_->window, key);
+                } else if (input == QStringLiteral("pointer")) {
+                    QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(cue));
+                } else {
+                    action->doAction(input);
+                }
+                QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
+                const auto call = ui_->endpoint.calls.last().toMap();
+                QCOMPARE(call["action"].toString(), QString("cueToggle"));
+                QCOMPARE(call["deck"].toInt(), deck);
+                QCOMPARE(cue->property("checked").toBool(), !selected);
+                QCOMPARE(accessible->state().checked, !selected);
+                ui_->endpoint.snapshotDeck(deck, {{"cueSelected", selected}});
+                QTRY_COMPARE(cue->property("checked").toBool(), selected);
+                QCOMPARE(accessible->state().checked, selected);
+            }
+            ui_->endpoint.snapshotDeck(deck, {{"loaded", false}});
+            QTRY_VERIFY(!cue->isEnabled());
+            const auto before = ui_->endpoint.calls.size();
+            action->doAction(QAccessibleActionInterface::pressAction());
+            action->doAction(QAccessibleActionInterface::toggleAction());
+            QCOMPARE(ui_->endpoint.calls.size(), before);
+            QVERIFY(!cue->property("checked").toBool());
+        }
+    }
+
+    void headphoneCueKeepsEnterPressOwnership_data()
+    {
+        QTest::addColumn<QString>("secondary");
+        QTest::addColumn<bool>("enterReleasedFirst");
+        QTest::newRow("mouse-releases-first") << QString("mouse") << false;
+        QTest::newRow("mouse-releases-last") << QString("mouse") << true;
+        QTest::newRow("touch-releases-first") << QString("touch") << false;
+        QTest::newRow("touch-releases-last") << QString("touch") << true;
+        QTest::newRow("space-releases-first") << QString("space") << false;
+        QTest::newRow("space-releases-last") << QString("space") << true;
+        QTest::newRow("accessible-press") << QAccessibleActionInterface::pressAction() << false;
+        QTest::newRow("accessible-toggle") << QAccessibleActionInterface::toggleAction() << false;
+    }
+
+    void headphoneCueKeepsEnterPressOwnership()
+    {
+        QFETCH(QString, secondary);
+        QFETCH(bool, enterReleasedFirst);
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.deferCueAcknowledgement();
+        auto* cue = ui_->item("deck0CueSelect");
+        QVERIFY(cue && cue->isEnabled());
+        cue->forceActiveFocus();
+        QTRY_VERIFY(cue->hasActiveFocus());
+        const auto point = ui_->center(cue);
+        auto touch = QTest::touchEvent(ui_->window, touchDevice_.get(), false);
+        auto releaseSecondary = [&] {
+            if (secondary == "mouse") {
+                QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+            } else if (secondary == "touch") {
+                touch.release(0, point, ui_->window).commit();
+                touchActive_ = false;
+            } else if (secondary == "space") {
+                QTest::keyRelease(ui_->window, Qt::Key_Space);
+            }
+        };
+
+        const auto before = ui_->endpoint.calls.size();
+        QTest::keyPress(ui_->window, Qt::Key_Return);
+        if (secondary == "mouse") {
+            QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        } else if (secondary == "touch") {
+            touchActive_ = true;
+            touch.press(0, point, ui_->window).commit();
+        } else if (secondary == "space") {
+            QTest::keyPress(ui_->window, Qt::Key_Space);
+        } else {
+            auto* accessible = QAccessible::queryAccessibleInterface(cue);
+            QVERIFY(accessible && accessible->actionInterface());
+            accessible->actionInterface()->doAction(secondary);
+        }
+        QCOMPARE(ui_->endpoint.calls.size(), before);
+        if (!enterReleasedFirst) {
+            releaseSecondary();
+            QCOMPARE(ui_->endpoint.calls.size(), before);
+        }
+        QTest::keyRelease(ui_->window, Qt::Key_Return);
+        QCOMPARE(ui_->endpoint.calls.size(), before + 1);
+        if (enterReleasedFirst)
+            releaseSecondary();
+        QCOMPARE(ui_->endpoint.calls.size(), before + 1);
+        verifyCueCall(before, "cueToggle", 0);
+        QVERIFY(!cue->property("checked").toBool());
+        QVERIFY(!ui_->endpoint.decks()[1].toMap()["cueSelected"].toBool());
+        ui_->endpoint.snapshotDeck(0, {{"cueSelected", true}});
+        QTRY_VERIFY(cue->property("checked").toBool());
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        QCOMPARE(ui_->endpoint.calls.size(), before + 2);
+        verifyCueCall(before + 1, "cueToggle", 0);
+    }
+
+    void headphoneCueDoublePressBeforeAcknowledgement()
+    {
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.deferCueAcknowledgement();
+        for (int deck = 0; deck < 2; ++deck) {
+            auto* cue = ui_->item(QString("deck%1CueSelect").arg(deck).toUtf8().constData());
+            QTRY_VERIFY(cue->isEnabled());
+            cue->forceActiveFocus();
+            QTRY_VERIFY(cue->hasActiveFocus());
+            const auto before = ui_->endpoint.calls.size();
+            QTest::keyClick(ui_->window, Qt::Key_Space);
+            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(cue));
+            QTRY_COMPARE(ui_->endpoint.calls.size(), before + 2);
+            QVERIFY(!cue->property("checked").toBool());
+            bool selected = false;
+            for (auto index = before; index < before + 2; ++index) {
+                const auto call = ui_->endpoint.calls[index].toMap();
+                QCOMPARE(call["deck"].toInt(), deck);
+                if (call["action"] == "cueToggle")
+                    selected = !selected;
+                else {
+                    QCOMPARE(call["action"].toString(), QString("cueSelected"));
+                    selected = call["value"].toBool();
+                }
+            }
+            QVERIFY2(!selected, "Two cue presses must restore the original audio-owner selection");
+        }
     }
 
     void actualMetersFollowSnapshotsAndShowOverrange()
@@ -5107,6 +7203,135 @@ private slots:
         QCOMPARE(ui_->endpoint.calls.size(), 0);
     }
 
+    void mixerAndAudioSettingsReportCueRouteChanges()
+    {
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.snapshotDeck(0, {{"cueSelected", true}});
+        auto* cueA = ui_->item("deck0CueSelect");
+        auto* cueB = ui_->item("deck1CueSelect");
+        QVERIFY(cueA && cueB);
+        const auto* a11yA = QAccessible::queryAccessibleInterface(cueA);
+        const auto* a11yB = QAccessible::queryAccessibleInterface(cueB);
+        QVERIFY(a11yA && a11yB);
+
+        QVERIFY(ui_->openAudioSettings());
+        auto* settings = ui_->item("routingStatus");
+        QVERIFY(settings);
+        ui_->endpoint.calls.clear();
+        const auto verify = [&](const QString& label, const QString& detail, bool ready) {
+            ui_->endpoint.setCueRouteFeedback(label, detail, ready);
+            QTRY_VERIFY(settings->property("text").toString().contains(label));
+            const auto* indicator = ui_->item("cueRouteFeedback");
+            QVERIFY(indicator);
+            QCOMPARE(indicator->property("text").toString(), label);
+            QVERIFY(a11yA->text(QAccessible::Description).contains(detail));
+            QVERIFY(a11yB->text(QAccessible::Description).contains(detail));
+            QVERIFY(a11yA->state().checked);
+            QVERIFY(!a11yB->state().checked);
+        };
+        verify("CUE WAITING", "Waiting for headphone output. Cue is silent.", false);
+        verify("CUE ROUTED", "Separate headphone output is ready.", true);
+        verify("CUE MISSING", "Headphone output disconnected. Reconnect it and reselect the outputs. Cue is silent.", false);
+        verify("CUE MUTED", "Headphone routing failed. Check Audio / Rec. Cue is silent.", false);
+        verify("CUE ROUTED", "Separate headphone output is ready.", true);
+        verify("CUE UNROUTED", "Choose separate headphone outputs in Audio / Rec. Cue is silent.", false);
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
+    void announcesSelectedCueRouteChangesWithoutMovingFocus()
+    {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+        static QList<QPair<QString, QString>> messages;
+        messages.clear();
+        const auto original = QAccessible::installUpdateHandler([](QAccessibleEvent* event) {
+            if (event->type() != QAccessible::Announcement)
+                return;
+            const auto* announcement = static_cast<QAccessibleAnnouncementEvent*>(event);
+            if (announcement->politeness() == QAccessible::AnnouncementPoliteness::Polite)
+                messages.append({event->object()->objectName(), announcement->message()});
+        });
+        const auto reset = qScopeGuard([original] { QAccessible::installUpdateHandler(original); });
+
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        const QString missing = "Headphone output disconnected. Reconnect it and reselect the outputs. Cue is silent.";
+        const QString ready = "Separate headphone output is ready.";
+        ui_->endpoint.setCueRouteFeedback("CUE MISSING", missing, false);
+        ui_->endpoint.setCueRouteFeedback("CUE ROUTED", ready, true);
+        QVERIFY(messages.isEmpty());
+
+        // Deck B is the only deck selected for cue. The operator is on a
+        // different control when the independent headphone device disappears.
+        ui_->endpoint.snapshotDeck(1, {{"cueSelected", true}});
+        auto* crossfader = ui_->item("crossfader");
+        QVERIFY(crossfader);
+        crossfader->forceActiveFocus();
+        QTRY_COMPARE(ui_->window->activeFocusItem(), crossfader);
+        ui_->endpoint.setCueRouteFeedback("CUE MISSING", missing, false);
+        QTRY_COMPARE(messages.size(), 1);
+        QCOMPARE(messages.last().first, QString("audioSettingsOpen"));
+        QCOMPARE(messages.last().second, missing);
+        QCOMPARE(ui_->window->activeFocusItem(), crossfader);
+        ui_->endpoint.setCueRouteFeedback("CUE MISSING", missing, false);
+        QCOMPARE(messages.size(), 1);
+
+        QVERIFY(ui_->openAudioSettings());
+        auto* focus = ui_->window->activeFocusItem();
+        ui_->endpoint.setCueRouteFeedback("CUE ROUTED", ready, true);
+        QTRY_COMPARE(messages.size(), 2);
+        QCOMPARE(messages.last().first, QString("routingStatus"));
+        QCOMPARE(messages.last().second, ready);
+        QCOMPARE(ui_->window->activeFocusItem(), focus);
+        QVERIFY(ui_->item("deck1CueSelect")->property("checked").toBool());
+        QCOMPARE(ui_->endpoint.calls.size(), 1); // Opening Audio / Rec refreshes discovery.
+        QCOMPARE(ui_->endpoint.calls.last().toMap()["action"].toString(), QString("refreshRouting"));
+        QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+#else
+        QSKIP("Qt does not expose accessibility announcements.");
+#endif
+    }
+
+    void firstCuePortSelectionSurvivesDrawerOpening()
+    {
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.configureAudioRouting({}, {}, "port3", "port4");
+        ui_->endpoint.calls.clear();
+        auto* drawer = ui_->object("audioSettingsDrawer");
+        QVERIFY(drawer);
+
+        // Give the test a deterministic interval in which the controls exist
+        // and the opening animation has yet to emit opened.
+        QQmlComponent animation(&ui_->engine);
+        animation.setData(R"qml(import QtQuick
+Transition { NumberAnimation { property: "position"; duration: 350 } }
+)qml", QUrl());
+        auto* enter = animation.create();
+        QVERIFY2(enter, qPrintable(animation.errorString()));
+        enter->setParent(drawer);
+        QVERIFY(drawer->setProperty("enter", QVariant::fromValue(enter)));
+        QVERIFY(QMetaObject::invokeMethod(drawer, "open"));
+        QVERIFY(drawer->property("visible").toBool());
+        QVERIFY(!drawer->property("opened").toBool());
+        auto* left = ui_->item("cueLeftPort");
+        QVERIFY(left);
+
+        // An input can reach the picker's activated handler while the drawer
+        // is opening. That first draft edit must survive the transition.
+        QVERIFY(QMetaObject::invokeMethod(left, "activated", Q_ARG(int, 0)));
+        QCOMPARE(drawer->property("cueLeft").toString(), QString());
+        QTRY_VERIFY(drawer->property("opened").toBool());
+        QCOMPARE(drawer->property("cueLeft").toString(), QString());
+        QCOMPARE(drawer->property("cueRight").toString(), QString("port4"));
+        QVERIFY(!ui_->item("audioRoutingApply")->isEnabled());
+        QCOMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls[0].toMap()["action"].toString(), QString("refreshRouting"));
+    }
+
     void audioSettingsRejectIncompleteOrDuplicatePairsAndRouteKeys()
     {
         ui_->endpoint.loadState(0);
@@ -5118,7 +7343,23 @@ private slots:
         auto* apply = ui_->item("audioRoutingApply");
         QVERIFY(apply);
         QTRY_VERIFY(apply->isEnabled());
+        const auto portDescription = [this](const char* name) {
+            const auto* accessible = QAccessible::queryAccessibleInterface(ui_->item(name));
+            return accessible ? accessible->text(QAccessible::Description) : QString{};
+        };
+        QCOMPARE(portDescription("masterLeftPort"), QString("Default master"));
+        QCOMPARE(portDescription("cueLeftPort"), QString("Cue disabled"));
+        choosePort("cueLeftPort", 1);
+        choosePort("cueRightPort", 2);
+        QTRY_VERIFY(!apply->isEnabled());
+        QTRY_COMPARE(ui_->item("routingValidation")->property("text").toString(),
+                     QString("Master and cue must use distinct playback ports."));
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        choosePort("cueLeftPort", 0);
+        choosePort("cueRightPort", 0);
+        QTRY_VERIFY(apply->isEnabled());
         choosePort("masterLeftPort", 1);
+        QTRY_COMPARE(portDescription("masterLeftPort"), QString("Interface output 1"));
         QTRY_VERIFY(!apply->isEnabled());
         QVERIFY(ui_->item("routingValidation")->isVisible());
         choosePort("masterRightPort", 2);
@@ -5128,6 +7369,7 @@ private slots:
         choosePort("cueRightPort", 2);
         QVERIFY(!apply->isEnabled());
         choosePort("cueRightPort", 4);
+        QTRY_COMPARE(portDescription("cueRightPort"), QString("Interface output 4"));
         QTRY_VERIFY(apply->isEnabled());
         QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(apply));
         QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
@@ -5137,6 +7379,14 @@ private slots:
         QCOMPARE(call["masterRight"].toString(), QString("port2"));
         QCOMPARE(call["cueLeft"].toString(), QString("port3"));
         QCOMPARE(call["cueRight"].toString(), QString("port4"));
+        // A hot-unplug can remove a chosen port before the next Apply.
+        auto availablePorts = ui_->endpoint.audioRouting()["ports"].toList();
+        availablePorts.removeLast();
+        ui_->endpoint.setPlaybackPorts(availablePorts);
+        QTRY_COMPARE(portDescription("cueRightPort"), QString("Selected playback port is unavailable"));
+        QTRY_VERIFY(!apply->isEnabled());
+        QTRY_COMPARE(ui_->item("routingValidation")->property("text").toString(),
+                     QString("An output is unavailable. Select another playback port."));
         ui_->endpoint.setRoutingError("Cue device disconnected");
         QTRY_COMPARE(ui_->item("routingError")->property("text").toString(), QString("Cue device disconnected"));
         const QString cueError = "CUE command <b>invalid & unsafe</b> <img src='file:///tmp/private'>";
@@ -5146,6 +7396,229 @@ private slots:
         QCOMPARE(routingError->property("textFormat").toInt(), int(Qt::PlainText));
         QCOMPARE(ui_->endpoint.calls.size(), 1); // Error snapshots never submit another routing command.
         QVERIFY(ui_->closeAudioSettings());
+    }
+
+    void audioSettingsCanChangeOnlyCueWhileRecording()
+    {
+        ui_->endpoint.setActiveMasterPorts({"port1", "port2"});
+        ui_->endpoint.setRecording("Recording", true);
+        QVERIFY(ui_->openAudioSettings());
+        auto* apply = ui_->item("audioRoutingApply");
+        auto* validation = ui_->item("routingValidation");
+        QVERIFY(apply && validation);
+        ui_->endpoint.calls.clear();
+
+        ui_->endpoint.setDefaultMasterPorts({"port3", "port4"});
+        choosePort("cueLeftPort", 3);
+        choosePort("cueRightPort", 4);
+        QVERIFY(apply->isEnabled());
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(apply));
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        const auto call = ui_->endpoint.calls.last().toMap();
+        QCOMPARE(call["action"].toString(), QString("routing"));
+        QCOMPARE(call["cueLeft"].toString(), QString("port3"));
+        QCOMPARE(call["cueRight"].toString(), QString("port4"));
+        QVERIFY(call["preserveMaster"].toBool());
+        QVERIFY(call["masterLeft"].toString().isEmpty());
+        QVERIFY(call["masterRight"].toString().isEmpty());
+        QVERIFY(ui_->endpoint.recording()["active"].toBool());
+        choosePort("masterLeftPort", 1);
+        choosePort("masterRightPort", 2);
+        QVERIFY(apply->isEnabled());
+        ui_->endpoint.setActiveMasterPorts({});
+        QVERIFY(!apply->isEnabled());
+        ui_->endpoint.setActiveMasterPorts({"port1", "port2"});
+        QVERIFY(apply->isEnabled());
+
+        choosePort("cueLeftPort", 0);
+        choosePort("cueRightPort", 0);
+        choosePort("masterLeftPort", 3);
+        choosePort("masterRightPort", 4);
+        QVERIFY(!apply->isEnabled());
+        QCOMPARE(validation->property("text").toString(), QString("Stop recording before changing the master outputs."));
+        QCOMPARE(ui_->endpoint.calls.size(), 1);
+        ui_->endpoint.setRecording("Complete", false);
+        QVERIFY(apply->isEnabled());
+    }
+
+    void audioSettingsRejectsChannelsFromDifferentSinks()
+    {
+        QVERIFY(ui_->openAudioSettings());
+        auto* apply = ui_->item("audioRoutingApply");
+        auto* validation = ui_->item("routingValidation");
+        QVERIFY(apply && validation);
+        ui_->endpoint.calls.clear();
+
+        choosePort("masterLeftPort", 1);
+        choosePort("masterRightPort", 4);
+        QTRY_VERIFY(!apply->isEnabled());
+        QTRY_COMPARE(validation->property("text").toString(),
+                     QString("Choose both channels of each pair from the same output device."));
+        choosePort("masterLeftPort", 3);
+        QTRY_VERIFY(apply->isEnabled());
+
+        // The cue can also straddle devices without using any master port.
+        choosePort("masterLeftPort", 0);
+        choosePort("masterRightPort", 0);
+        auto ports = ui_->endpoint.audioRouting()["ports"].toList();
+        ports.append(QVariantMap{{"key", "port5"}, {"label", "Other output 1"}, {"sinkKey", "2"}});
+        ui_->endpoint.setPlaybackPorts(ports);
+        choosePort("cueLeftPort", 3);
+        choosePort("cueRightPort", 5);
+        QTRY_VERIFY(!apply->isEnabled());
+        QTRY_COMPARE(validation->property("text").toString(),
+                     QString("Choose both channels of each pair from the same output device."));
+        choosePort("cueRightPort", 4);
+        QTRY_VERIFY(apply->isEnabled());
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+    }
+
+    void matchingOutputDescriptionsKeepRoutesDistinguishableAcrossRefresh()
+    {
+        const auto port = [](const char* key, const char* label, const char* node, const char* channel) {
+            return QVariantMap{{"key", QString::fromLatin1(key)}, {"label", QString::fromLatin1(label)},
+                               {"nodeName", QString::fromLatin1(node)}, {"sinkKey", QString::fromLatin1(node)},
+                               {"portName", QString::fromLatin1(channel)}};
+        };
+        const auto masterLeft = port("port1", "Left output", "master-node", "playback_FL");
+        const auto masterRight = port("port2", "Right output", "master-node", "playback_FR");
+        const auto cueLeft = port("port3", "Left output", "cue-node", "playback_FL");
+        const auto cueRight = port("port4", "Right output", "cue-node", "playback_FR");
+        ui_->endpoint.setPlaybackPorts({masterLeft, masterRight, cueLeft, cueRight});
+        QVERIFY(ui_->openAudioSettings());
+        ui_->endpoint.calls.clear();
+
+        choosePort("masterLeftPort", 1);
+        choosePort("masterRightPort", 2);
+        choosePort("cueLeftPort", 3);
+        choosePort("cueRightPort", 4);
+        const auto description = [this](const char* name) {
+            const auto* accessible = QAccessible::queryAccessibleInterface(ui_->item(name));
+            return accessible ? accessible->text(QAccessible::Description) : QString{};
+        };
+        QTRY_COMPARE(description("masterLeftPort"), QString("Left output (master-node / playback_FL)"));
+        QTRY_COMPARE(description("cueLeftPort"), QString("Left output (cue-node / playback_FL)"));
+        QTRY_COMPARE(description("masterRightPort"), QString("Right output (master-node / playback_FR)"));
+        QTRY_COMPARE(description("cueRightPort"), QString("Right output (cue-node / playback_FR)"));
+
+        // A fresh enumeration can reorder identical device descriptions.
+        ui_->endpoint.setPlaybackPorts({cueRight, cueLeft, masterRight, masterLeft});
+        auto* leftPicker = ui_->item("masterLeftPort");
+        QTRY_COMPARE(leftPicker->property("currentIndex").toInt(), 4);
+        QTRY_COMPARE(description("masterLeftPort"), QString("Left output (master-node / playback_FL)"));
+        QTRY_COMPARE(description("cueRightPort"), QString("Right output (cue-node / playback_FR)"));
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        auto* apply = ui_->item("audioRoutingApply");
+        QTRY_VERIFY(apply && apply->isEnabled());
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(apply));
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        const auto request = ui_->endpoint.calls.last().toMap();
+        QCOMPARE(request["action"].toString(), QString("routing"));
+        QCOMPARE(request["masterLeft"].toString(), QString("port1"));
+        QCOMPARE(request["masterRight"].toString(), QString("port2"));
+        QCOMPARE(request["cueLeft"].toString(), QString("port3"));
+        QCOMPARE(request["cueRight"].toString(), QString("port4"));
+        QVERIFY(ui_->warnings.isEmpty());
+    }
+
+    void outputPickerExposesAnAccessibleMenuAction()
+    {
+        QVERIFY(ui_->openAudioSettings());
+        ui_->endpoint.calls.clear();
+        const auto press = QAccessibleActionInterface::pressAction();
+        for (const auto* name : {"masterLeftPort", "masterRightPort", "cueLeftPort", "cueRightPort"}) {
+            auto* picker = ui_->item(name);
+            QVERIFY(picker);
+            auto* popup = picker->property("popup").value<QObject*>();
+            auto* accessible = QAccessible::queryAccessibleInterface(picker);
+            QVERIFY(popup && accessible && accessible->actionInterface());
+            QCOMPARE(accessible->role(), QAccessible::ComboBox);
+            auto* actions = accessible->actionInterface();
+            QCOMPARE(actions->actionNames().count(press), 1);
+            const auto selection = picker->property("currentIndex");
+            actions->doAction(press);
+            QTRY_VERIFY(popup->property("opened").toBool());
+            actions->doAction(press);
+            QTRY_VERIFY(!popup->property("visible").toBool());
+            QCOMPARE(picker->property("currentIndex"), selection);
+        }
+        auto* cueLeft = ui_->item("cueLeftPort");
+        auto* cueActions = QAccessible::queryAccessibleInterface(cueLeft)->actionInterface();
+        cueActions->doAction(press);
+        auto* popup = cueLeft->property("popup").value<QObject*>();
+        QTRY_VERIFY(popup->property("opened").toBool());
+        auto* view = popup->property("contentItem").value<QQuickItem*>();
+        QVERIFY(view);
+        auto* rows = view->property("contentItem").value<QQuickItem*>();
+        QVERIFY(rows);
+        const auto cueOption = [rows]() -> QQuickItem* {
+            for (auto* row : rows->childItems())
+                if (row->isVisible() && row->property("text").toString() == "Interface output 3")
+                    return row;
+            return nullptr;
+        };
+        QTRY_VERIFY(cueOption());
+        auto* option = QAccessible::queryAccessibleInterface(cueOption());
+        QVERIFY(option && option->actionInterface());
+        QCOMPARE(option->actionInterface()->actionNames().count(press), 1);
+        option->actionInterface()->doAction(press);
+        QTRY_VERIFY(!popup->property("visible").toBool());
+        QTRY_COMPARE(cueLeft->property("currentIndex").toInt(), 3);
+        QVERIFY(!ui_->item("audioRoutingApply")->isEnabled());
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QVERIFY(ui_->warnings.isEmpty());
+    }
+
+    void outputPickerPreservesPendingSelectionAcrossRefresh_data()
+    {
+        QTest::addColumn<bool>("removeHighlighted");
+        QTest::newRow("reordered") << false;
+        QTest::newRow("removed") << true;
+    }
+
+    void outputPickerPreservesPendingSelectionAcrossRefresh()
+    {
+        QFETCH(bool, removeHighlighted);
+        QVERIFY(ui_->openAudioSettings());
+        ui_->endpoint.calls.clear();
+        choosePort("masterRightPort", 2);
+
+        auto* picker = ui_->item("masterLeftPort");
+        QVERIFY(picker);
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(picker));
+        auto* popup = picker->property("popup").value<QObject*>();
+        QVERIFY(popup);
+        QTRY_VERIFY(popup->property("opened").toBool());
+        QTest::keyClick(ui_->window, Qt::Key_Down);
+        QTRY_COMPARE(picker->property("highlightedIndex").toInt(), 1);
+
+        auto ports = ui_->endpoint.audioRouting()["ports"].toList();
+        const auto highlighted = ports.takeFirst();
+        QCOMPARE(highlighted.toMap()["key"].toString(), QString("port1"));
+        if (!removeHighlighted)
+            ports.append(highlighted);
+        ui_->endpoint.setPlaybackPorts(ports);
+        QCoreApplication::processEvents();
+
+        QTest::keyClick(ui_->window, Qt::Key_Return);
+        QTRY_VERIFY(!popup->property("visible").toBool());
+        auto* apply = ui_->item("audioRoutingApply");
+        QVERIFY(apply);
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        if (removeHighlighted) {
+            QTRY_COMPARE(picker->property("currentIndex").toInt(), -1);
+            QTRY_VERIFY(!apply->isEnabled());
+            QTRY_COMPARE(ui_->item("routingValidation")->property("text").toString(),
+                         QString("An output is unavailable. Select another playback port."));
+        } else {
+            QTRY_COMPARE(picker->property("currentText").toString(), QString("Interface output 1"));
+            QTRY_VERIFY(apply->isEnabled());
+            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(apply));
+            QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["masterLeft"].toString(), QString("port1"));
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["masterRight"].toString(), QString("port2"));
+        }
+        QVERIFY(ui_->warnings.isEmpty());
     }
 
     void recordingHeaderIndicatorIsCentered_data()
@@ -5557,10 +8030,11 @@ private slots:
         QTest::keyClick(ui_->window, Qt::Key_Right);
         QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
         const auto keyboard = ui_->endpoint.calls.last().toMap();
-        QCOMPARE(keyboard["action"].toString(), QString("stemGain"));
+        QCOMPARE(keyboard["action"].toString(), QString("stemGainStep"));
         QCOMPARE(keyboard["deck"].toInt(), 0);
         QCOMPARE(keyboard["stem"].toInt(), 0);
-        QVERIFY(std::abs(keyboard["value"].toDouble() - .41) < 1e-6);
+        QCOMPARE(keyboard["delta"].toDouble(), .01);
+        QVERIFY(std::abs(drums->property("value").toDouble() - .41) < 1e-6);
         const auto point = vocals->mapToScene(QPointF(vocals->width() * .3, 32)).toPoint();
         QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
         QTRY_VERIFY(ui_->endpoint.calls.size() > 1);
@@ -5847,13 +8321,19 @@ private slots:
     void platformTextSizeGrowsWithoutScalingDeckGeometry_data()
     {
         QTest::addColumn<QSize>("viewport");
-        QTest::newRow("minimum") << QSize(1180, 760);
-        QTest::newRow("normal") << QSize(1680, 1020);
+        QTest::addColumn<int>("pixelSize");
+        QTest::newRow("minimum-19") << QSize(1180, 760) << 19;
+        QTest::newRow("normal-19") << QSize(1680, 1020) << 19;
+        QTest::newRow("minimum-22") << QSize(1180, 760) << 22;
+        QTest::newRow("minimum-24") << QSize(1180, 760) << 24;
+        QTest::newRow("laptop-24") << QSize(1280, 800) << 24;
+        QTest::newRow("normal-24") << QSize(1680, 1020) << 24;
     }
 
     void platformTextSizeGrowsWithoutScalingDeckGeometry()
     {
         QFETCH(QSize, viewport);
+        QFETCH(int, pixelSize);
         const auto originalFont = QGuiApplication::font();
         const auto restoreFont = qScopeGuard([this, originalFont] {
             ui_.reset();
@@ -5920,7 +8400,7 @@ private slots:
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
 
         ui_.reset();
-        platformFont.setPixelSize(19);
+        platformFont.setPixelSize(pixelSize);
         QGuiApplication::setFont(platformFont);
         ui_ = std::make_unique<UiFixture>();
         ui_->load();
@@ -6016,6 +8496,51 @@ private slots:
         verifyControlsFit({"deck0Cue", "deck0Play", "deck0Seek", "deck0Gain", "deck0Ownership", "deck0Jog",
                            "deck1Cue", "deck1Play", "deck1Seek", "deck1Gain", "deck1Ownership", "deck1Jog",
                            "masterGain", "cueGain", "crossfader", "audioSettingsOpen", "themeToggle"});
+        const auto sceneRect = [](const QQuickItem* item) {
+            return item->mapRectToScene(QRectF(QPointF{}, item->size()));
+        };
+        const auto findLabel = [](auto&& self, QQuickItem* item, const QString& longText,
+                                  const QString& shortText) -> QQuickItem* {
+            const auto text = item->property("text").toString();
+            if (item->isVisible() && (text == longText || text == shortText)) return item;
+            for (auto* child : item->childItems())
+                if (auto* found = self(self, child, longText, shortText)) return found;
+            return nullptr;
+        };
+        const auto find = [&](const QString& longText, const QString& shortText) {
+            return findLabel(findLabel, ui_->window->contentItem(), longText, shortText);
+        };
+        const auto panel = [](QQuickItem* item, int ancestors) {
+            while (item && ancestors-- > 0) item = item->parentItem();
+            return item;
+        };
+        const auto letters = QStringLiteral("CABD");
+        QStringList overflow;
+        for (int index = 0; index < letters.size(); ++index) {
+            const auto shortName = QString("%1 / %2").arg(index + 1).arg(letters[index]);
+            auto* label = find("CH " + shortName, shortName);
+            QVERIFY2(label, qPrintable(shortName));
+            auto* strip = panel(label, 3);
+            QVERIFY(strip);
+            const auto bounds = sceneRect(strip).adjusted(-.5, -.5, .5, .5);
+            if (!bounds.contains(sceneRect(label)) || label->implicitWidth() > label->width() + .5)
+                overflow.append(label->property("text").toString());
+            for (auto* sibling : label->parentItem()->childItems()) {
+                const auto caption = sibling->property("text").toString();
+                if (sibling == label || caption.isEmpty()) continue;
+                if (!bounds.contains(sceneRect(sibling)) || sibling->implicitWidth() > sibling->width() + .5)
+                    overflow.append(caption);
+            }
+        }
+        const auto footerText = QStringLiteral("A / B LEVEL · EQ · HEADPHONE CUE · METERS\nTRIM · FILTER · FX INACTIVE");
+        const auto* footer = find(footerText, footerText);
+        QVERIFY(footer);
+        const auto* mixer = panel(footer->parentItem(), 1);
+        QVERIFY(mixer);
+        if (!sceneRect(mixer).adjusted(-.5, -.5, .5, .5).contains(sceneRect(footer))
+            || footer->implicitHeight() > footer->height() + .5)
+            overflow.append("mixer footer");
+        QVERIFY2(overflow.isEmpty(), qPrintable(overflow.join(", ")));
         QVERIFY(ui_->endpoint.calls.isEmpty()); // Font/layout updates are never input requests.
         const auto captureDirectory = qEnvironmentVariable("CONFLUX_UI_CAPTURE_DIR");
         if (!captureDirectory.isEmpty()) {
@@ -6023,7 +8548,7 @@ private slots:
             const auto image = ui_->window->grabWindow();
             QVERIFY(!image.isNull());
             QVERIFY(image.save(QDir(captureDirectory).filePath(
-                QString("text-19px-%1x%2.png").arg(viewport.width()).arg(viewport.height()))));
+                QString("text-%1px-%2x%3.png").arg(pixelSize).arg(viewport.width()).arg(viewport.height()))));
         }
         const auto peer = ui_->endpoint.decks()[1];
         auto* seek = ui_->item("deck0Seek");
@@ -6036,7 +8561,8 @@ private slots:
         QTRY_VERIFY(seek->hasActiveFocus());
         QTest::keyClick(ui_->window, Qt::Key_Right);
         QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
-        verifyCueCall(0, "seek", 0);
+        verifyCueCall(0, "jog", 0);
+        QCOMPARE(ui_->endpoint.calls[0].toMap()["frames"].toLongLong(), qint64{4800});
         QCOMPARE(ui_->endpoint.decks()[1], peer);
         QCoreApplication::processEvents();
         QCOMPARE(ui_->endpoint.calls.size(), 1);
@@ -6177,8 +8703,8 @@ private slots:
             const auto count = ui_->endpoint.calls.size();
             QTest::keyClick(ui_->window, Qt::Key_Right);
             QTRY_COMPARE(ui_->endpoint.calls.size(), count + 1);
-            QCOMPARE(ui_->endpoint.calls.last().toMap()["action"].toString(), QString("seek"));
-            QCOMPARE(ui_->endpoint.calls.last().toMap()["deck"].toInt(), deck);
+            verifyCueCall(count, "jog", deck);
+            QCOMPARE(ui_->endpoint.calls.last().toMap()["frames"].toLongLong(), qint64{4800});
         }
         verifyControlsFit({"deck0Cue", "deck0Play", "deck0Seek", "deck0Gain", "deck1Cue", "deck1Play", "deck1Seek", "deck1Gain"});
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
@@ -6218,6 +8744,26 @@ private slots:
     }
 
 private:
+    void queueNumericSteps(QQuickItem* item, bool viaAccessibility, bool vertical = false)
+    {
+        if (!viaAccessibility) {
+            const auto increase = vertical ? Qt::Key_Up : Qt::Key_Right;
+            const auto decrease = vertical ? Qt::Key_Down : Qt::Key_Left;
+            for (const auto key : {increase, increase, decrease, increase})
+                QTest::keyClick(ui_->window, key);
+            return;
+        }
+        auto* accessible = QAccessible::queryAccessibleInterface(item);
+        QVERIFY(accessible && accessible->actionInterface());
+        auto* actions = accessible->actionInterface();
+        const auto increase = QAccessibleActionInterface::increaseAction();
+        const auto decrease = QAccessibleActionInterface::decreaseAction();
+        QCOMPARE(actions->actionNames().count(increase), 1);
+        QCOMPARE(actions->actionNames().count(decrease), 1);
+        for (const auto& action : {increase, increase, decrease, increase})
+            actions->doAction(action);
+    }
+
     void choosePort(const char* name, int index)
     {
         auto* combo = ui_->item(name);

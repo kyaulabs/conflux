@@ -2,6 +2,17 @@
 
 #include <cstdio>
 
+extern "C" bool ggml_vk_conflux_checkpoint_pipeline_cache() noexcept {
+    bool complete = true;
+    for (const auto & device : vk_instance.devices) {
+        if (device && device->device &&
+            !device->pipeline_cache.checkpoint(static_cast<VkDevice>(device->device),
+                static_cast<const VkPhysicalDeviceProperties&>(device->properties)))
+            complete = false;
+    }
+    return complete;
+}
+
 extern "C" bool ggml_vk_conflux_shutdown() {
     if (!vk_instance.instance) {
         return true;
@@ -39,6 +50,9 @@ extern "C" bool ggml_vk_conflux_shutdown() {
         if (device) {
             delete static_cast<ggml_backend_vk_buffer_type_context *>(device->buffer_type.context);
             device->buffer_type.context = nullptr;
+            if (all_devices_idle)
+                device->pipeline_cache.save(static_cast<VkDevice>(device->device),
+                    static_cast<const VkPhysicalDeviceProperties&>(device->properties));
             device.reset();
         }
     }
