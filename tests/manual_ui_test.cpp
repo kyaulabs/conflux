@@ -1827,6 +1827,10 @@ private slots:
         QVERIFY(title && artist && image && seek && reference && feedback && progress && status && display);
         auto* surface = display->parentItem();
         const auto oldArtwork = image->property("source").toUrl();
+        auto* overview = QAccessible::queryAccessibleInterface(seek);
+        QVERIFY(overview && overview->valueInterface());
+        auto* position = overview->valueInterface();
+        const auto oldPosition = position->currentValue().toDouble();
         QQmlExpression waveform(qmlContext(surface), surface, "JSON.stringify(cachedWaveform)");
         const auto oldWaveform = waveform.evaluate().toString();
         QVERIFY(!waveform.hasError());
@@ -1838,6 +1842,10 @@ private slots:
         QTRY_COMPARE(title->property("text").toString(), pending);
         QTRY_VERIFY(feedback->isVisible());
         QTRY_VERIFY(!seek->isVisible()); // New overview must never seek the still-active source.
+        // An accessibility client can keep the value interface across a load.
+        position->setCurrentValue(4.5);
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QTRY_COMPARE(position->currentValue().toDouble(), oldPosition);
         QVERIFY(!reference->isEnabled());
         QCOMPARE(progress->width(), 0.0);
         QVERIFY(status->property("text").toString().contains("0/4 STAGES"));
@@ -1889,6 +1897,14 @@ private slots:
         QVERIFY(reference->isEnabled());
         QCOMPARE(ui_->endpoint.decks(), accepted);
         QVERIFY(ui_->endpoint.calls.isEmpty());
+
+        position->setCurrentValue(4.5);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        const auto call = ui_->endpoint.calls.front().toMap();
+        QCOMPARE(call["action"].toString(), QString("seek"));
+        QCOMPARE(call["deck"].toInt(), deck);
+        QCOMPARE(call["value"].toDouble(), 4.5);
+        QCOMPARE(ui_->endpoint.decks()[1 - deck], peer);
     }
 
     void acceptedWaveformRevisionSkipsPayloadAndPreservesInvalidation()
