@@ -1419,7 +1419,11 @@ public:
             // block. A returned invalid buffer still faults at a steady quantum.
             const bool onlyMissing = (!buffers[2] || valid[2]) && (!buffers[3] || valid[3]);
             const bool missedPreviousBlock = !repeated && self.cueMissedBlock_;
-            if (!changingQuantum && (!onlyMissing ||
+            // A retry of the same resizing block may see the same short
+            // mapping until its first complete stereo pair is published.
+            const bool retryingResize = repeated && self.cueMissedBlock_ &&
+                self.lastPublication_->changingQuantum;
+            if (!changingQuantum && !retryingResize && (!onlyMissing ||
                 (missedPreviousBlock && (cueStateAtEntry & cuePublished)))) {
                 self.markCueBufferFault(cueStateAtEntry);
             }
@@ -1649,7 +1653,7 @@ public:
             publishedSamples && queuedChunks[0] && queuedChunks[0]->size && queuedChunks[1] && queuedChunks[1]->size) {
             const bool hasCueSamples = stageCue && self.cueActivationOpen(cueStateAtEntry) &&
                 (!resumed || self.retained_.includesCue);
-            self.lastPublication_ = PublishedOutput{clock, hasCueSamples};
+            self.lastPublication_ = PublishedOutput{clock, hasCueSamples, changingQuantum};
         }
         // Replay is safe only if no channel received a nonempty chunk from
         // this block before the clock changed.
@@ -1882,7 +1886,7 @@ public:
     std::array<std::array<float, publicationFrames>, 4> publishScratch_{};
     struct PublishedOutput {
         CallbackTiming::DriverClock clock;
-        bool hasCueSamples;
+        bool hasCueSamples, changingQuantum;
     };
     std::optional<PublishedOutput> lastPublication_;
     bool readersStopped_=false, detached_=false, startFailed_=false;
