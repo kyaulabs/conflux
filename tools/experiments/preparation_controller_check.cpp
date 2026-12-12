@@ -137,6 +137,8 @@ void writeFixture(const QString& path, qint16 left, qint16 right, std::uint32_t 
         throw std::runtime_error("Cannot finish private PCM fixture");
 }
 
+constexpr std::uint64_t cueProbeFrames = 1024;
+
 class Sink {
 public:
     explicit Sink(std::string name, float tolerance = 0.F,
@@ -191,6 +193,15 @@ public:
         if (!clockChangeReady_.load(std::memory_order_acquire)) return {};
         return {{"start", clockJson(firstClockChange_[0])}, {"end", clockJson(firstClockChange_[1])}};
     }
+    // Read only after both channels have completed and acknowledged disarm.
+    QJsonObject cueSampleTrace() const
+    {
+        const auto channel = [&](std::size_t index) {
+            return QString::fromLatin1(trace_[index].data(), traceSize_[index]);
+        };
+        return {{"left", channel(0)}, {"right", channel(1)},
+                {"legend", "| callback start, . expected, 0 silence, ! other mismatch, ? unreadable"}};
+    }
     QJsonObject firstMismatch() const
     {
         if (!mismatchReady_.load(std::memory_order_acquire)) return {};
@@ -200,6 +211,7 @@ public:
                 mismatch_.start != mismatch_.observed},
             {"checked_before_callback", qint64(mismatch_.checked)}, {"channel", int(mismatch_.channel)},
             {"first_bad_frame", int(mismatch_.frame)}, {"callback_frames", int(mismatch_.frames)},
+            {"checked_frames", int(mismatch_.checkedFrames)},
             {"buffer_present", mismatch_.bufferPresent}, {"readable_input", mismatch_.readable},
             {"mapped_bytes", qint64(mismatch_.maxsize)},
             {"chunk_bytes", qint64(mismatch_.size)}, {"chunk_offset", qint64(mismatch_.offset)},
@@ -207,6 +219,9 @@ public:
         if (mismatch_.readable) {
             detail["first_value"] = QString::number(mismatch_.first, 'g', 9);
             detail["last_value"] = QString::number(mismatch_.last, 'g', 9);
+            detail["last_checked_value"] = QString::number(mismatch_.lastChecked, 'g', 9);
+            detail["tail_changed"] = std::bit_cast<std::uint32_t>(mismatch_.last) !=
+                                     std::bit_cast<std::uint32_t>(mismatch_.lastChecked);
         }
         return detail;
     }
@@ -240,15 +255,20 @@ private:
     }
     void stageMismatch(bool& pending, ReceiverClock start, const spa_io_clock& clock,
                        std::size_t channel, std::uint32_t frame, std::uint32_t frames,
-                       bool bufferPresent, const spa_data* plane, const float* samples, float sample) noexcept
+                       std::uint32_t checked, bool bufferPresent, const spa_data* plane,
+                       const float* samples, float sample) noexcept
     {
         if (pending || mismatchReady_.load(std::memory_order_relaxed)) return;
         const auto* chunk = plane ? plane->chunk : nullptr;
+        // Compare an early look at the checked tail with the detector's
+        // eventual read of that same frame, even in a clipped callback.
+        const auto tail = samples && frame + 1 < checked ?
+            std::atomic_ref<const float>(samples[checked - 1]).load(std::memory_order_relaxed) : sample;
         mismatch_ = {start, readClock(clock), {},
-            received_[channel].load(std::memory_order_relaxed), std::uint32_t(channel), frame, frames,
+            received_[channel].load(std::memory_order_relaxed), std::uint32_t(channel), frame, frames, checked,
             plane ? plane->maxsize : 0, chunk ? chunk->size : 0, chunk ? chunk->offset : 0,
             chunk ? chunk->stride : 0, chunk ? chunk->flags : 0, bufferPresent, samples != nullptr,
-            sample, samples ? samples[frames - 1] : 0.F};
+            sample, tail, 0.F};
         pending = true;
     }
     static void process(void* data, spa_io_position* position) noexcept
@@ -264,6 +284,7 @@ private:
         const bool bounded = self.validationFrames_ != std::numeric_limits<std::uint64_t>::max();
         if (armed && !self.wasArmed_) {
             self.remaining_.fill(self.validationFrames_);
+            self.traceSize_.fill(0);
             self.nextValidatedFrame_.fill(std::nullopt);
         }
         self.wasArmed_ = armed;
@@ -278,7 +299,13 @@ private:
             const auto* plane = view && view->n_datas == 1 ? view->datas : nullptr;
             const auto* samples = conflux::experiments::pipeWireInputSamples(plane, frames);
             if (samples) processed[channel] = frames;
-            const auto checked = armed ? std::min<std::uint64_t>(frames, self.remaining_[channel]) : 0;
+            const auto checked = armed ? std::uint32_t(std::min<std::uint64_t>(frames, self.remaining_[channel])) : 0U;
+            char* trace = nullptr;
+            if (checked && self.validationFrames_ == cueProbeFrames) {
+                trace = self.trace_[channel].data() + self.traceSize_[channel];
+                *trace++ = '|';
+                self.traceSize_[channel] += checked + 1;
+            }
             if (checked && bounded) {
                 auto& next = self.nextValidatedFrame_[channel];
                 if (next && graphFrame != *next) {
@@ -293,18 +320,22 @@ private:
                 // Missing or invalid input fails the PCM check without reading
                 // stale bytes or counting unread samples as silence.
                 wrong = checked;
+                if (trace) std::fill_n(trace, checked, '?');
                 self.stageMismatch(mismatchPending, entryClock, position->clock,
-                                   channel, 0, frames, buffer != nullptr, plane, nullptr, 0.F);
+                                   channel, 0, frames, checked, buffer != nullptr, plane, nullptr, 0.F);
             } else {
                 for (std::uint32_t frame = 0; frame < checked; ++frame) {
                     // Count and report the same value read from the shared PipeWire buffer.
-                    const auto sample = samples[frame];
+                    const auto sample = std::atomic_ref<const float>(samples[frame]).load(std::memory_order_relaxed);
                     zeros += sample == 0.F;
                     const auto wanted = expected[channelsReversed ? 1 - channel : channel];
                     const bool bad = !std::isfinite(sample) || std::abs(sample - wanted) > self.tolerance_;
                     wrong += bad;
+                    if (trace) trace[frame] = sample == 0.F ? '0' : bad ? '!' : '.';
                     if (bad) self.stageMismatch(mismatchPending, entryClock, position->clock,
-                                                channel, frame, frames, true, plane, samples, sample);
+                                                channel, frame, frames, checked, true, plane, samples, sample);
+                    if (mismatchPending && self.mismatch_.channel == channel && frame + 1 == checked)
+                        self.mismatch_.lastChecked = sample;
                 }
             }
             if (buffer) (void)pw_filter_queue_buffer(port, buffer);
@@ -350,6 +381,9 @@ private:
     const std::uint64_t validationFrames_;
     // Callback-owned budgets restart only after an acknowledged disarm.
     std::array<std::uint64_t, 2> remaining_{};
+    // At most one callback marker per checked sample, even at quantum 1.
+    std::array<std::array<char, 2 * cueProbeFrames>, 2> trace_{};
+    std::array<std::size_t, 2> traceSize_{};
     std::array<std::optional<std::uint64_t>, 2> nextValidatedFrame_{};
     std::array<std::atomic<std::uint64_t>, 2> clockBreaks_{}, missingGraphFrames_{};
     bool wasArmed_ = false;
@@ -361,11 +395,11 @@ private:
     struct Mismatch {
         ReceiverClock start, observed, end;
         std::uint64_t checked = 0;
-        std::uint32_t channel = 0, frame = 0, frames = 0;
+        std::uint32_t channel = 0, frame = 0, frames = 0, checkedFrames = 0;
         std::uint32_t maxsize = 0, size = 0, offset = 0;
         std::int32_t stride = 0, flags = 0;
         bool bufferPresent = false, readable = false;
-        float first = 0, last = 0;
+        float first = 0, last = 0, lastChecked = 0;
     } mismatch_;
     std::atomic<bool> mismatchReady_{false};
     std::atomic<std::uint64_t> wrong_{0}, zeros_{0};
@@ -1293,7 +1327,6 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
     conflux::DeckController controller;
     Sink master("conflux-eq-master-" + std::to_string(::getpid()));
     Sink nextMaster("conflux-eq-next-master-" + std::to_string(::getpid()));
-    constexpr std::uint64_t cueProbeFrames = 1024;
     Sink cue("conflux-eq-cue-" + std::to_string(::getpid()), 1e-6F, cueProbeFrames);
     controller.refreshAudioRouting();
     std::array<QString, 2> masterPorts, nextMasterPorts, cuePorts;
@@ -1400,6 +1433,7 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
                 {"first_receiver_clock_change", cue.firstReceiverClockChange()},
                 {"wrong_samples", qint64(cue.wrong())}, {"zero_samples", qint64(cue.zeros())},
                 {"validation_frames_per_channel", qint64(cueProbeFrames)},
+                {"sample_trace", cue.cueSampleTrace()},
                 {"clock_continuous", continuous},
                 {"clock_discontinuities", QJsonArray{qint64(breaksLeft), qint64(breaksRight)}},
                 {"missing_graph_frames", QJsonArray{qint64(cue.missingGraphFrames(0) - missingBefore[0]),
@@ -1506,6 +1540,7 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
                 cue.wrong() == 2 * cueProbeFrames && cue.zeros() == 2 * cueProbeFrames && !cue.firstMismatch().isEmpty(),
                 "Bounded cue probe rejects every intentionally silent sample on both channels");
         detail["negative_cue_probe"] = QJsonObject{{"expected_silence", true},
+            {"sample_trace", cue.cueSampleTrace()},
             {"checked_left_frames", qint64(cue.received(0) - negativeLeft)},
             {"checked_right_frames", qint64(cue.received(1) - negativeRight)},
             {"wrong_samples", qint64(cue.wrong())}, {"zero_samples", qint64(cue.zeros())},
