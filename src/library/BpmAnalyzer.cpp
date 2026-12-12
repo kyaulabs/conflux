@@ -400,6 +400,7 @@ BpmEstimate timingResult(const QByteArray& bytes, std::uint64_t frames, const QB
     estimate.analysisFrames = frames;
     estimate.pcmSha256 = digest;
     estimate.beats.reserve(std::size_t(count));
+    bool hasMeasuredInterval = false;
     for (std::size_t index = 0; index < std::size_t(count); ++index) {
         const auto event = next();
         const auto frameValue = event.value("frame");
@@ -413,7 +414,10 @@ BpmEstimate timingResult(const QByteArray& bytes, std::uint64_t frames, const QB
             (!estimate.beats.empty() && frame <= double(estimate.beats.back().frame)))
             throw std::runtime_error("BPM timing frames must be distinct, increasing and inside the source");
         estimate.beats.push_back({std::uint32_t(frame), event.value("downbeat").toBool(), unmeasured.toBool()});
+        if (index && !estimate.beats.back().unmeasuredBefore) hasMeasuredInterval = true;
     }
+    if (estimate.bpm && !hasMeasuredInterval)
+        throw std::runtime_error("BPM estimate has no measured interval");
     if (offset != bytes.size())
         throw std::runtime_error("BPM timing stream has extra records or bytes");
     parser.finish();
