@@ -498,7 +498,16 @@ void coldSeekRetainsItsAudibleReserve()
             const auto muted = source.read(source.context, replacement, output);
             require(!muted.failed && !muted.frames && muted.positionValid && muted.nominalPosition == double(replacement),
                     "An obsolete seek or a partial tail opened the replacement reserve");
+            // A restarted session must wait for the same reserve as the
+            // render callback, even when processed audio is already queued.
+            source.setRenderActive(source.context, false);
+            require(!owner->resumeForSession(double(replacement), std::chrono::milliseconds(150), {}) &&
+                        owner->errorCode() == ETIMEDOUT,
+                    "Session resumed a processed seek before its last required frame");
             control->allowance.store(extent);
+            require(owner->resumeForSession(double(replacement), std::chrono::seconds(4), {}) && !owner->errorCode(),
+                    "A completed reserve could not resume the paused session");
+            source.setRenderActive(source.context, true);
         }
         double cursor = replacement;
         std::vector<float> pcm;
@@ -565,6 +574,46 @@ void bufferedForwardSeekKeepsTheProcessedReserve()
     const auto buffered = collect(true);
     require(cold == buffered && std::ranges::any_of(buffered, [](float value) { return value != 0; }),
             "Buffered seek mixed different Master Tempo audio than the fresh worker at the same position");
+}
+
+void forwardSeekIntoOpeningKeepsBufferedSuffix()
+{
+    constexpr auto sourceFrames = PreparedPlayback::liveReserveFrames + 6 * LiveStemBuffer::blockFrames;
+    constexpr auto target = PreparedPlayback::liveReserveFrames - 22017;
+    const auto collect = [&](bool buffered) {
+        const auto start = buffered ? 0 : target;
+        auto control = std::make_shared<Control>();
+        auto owner = PreparedPlayback::makeLive(5093, sourceFrames, producer(control, sourceFrames));
+        require(owner->prime(start, std::chrono::seconds(4)), "Opening seek fixture did not prime");
+        const auto source = owner->sourceRef();
+        source.setRenderActive(source.context, true);
+        require(source.tempoControl(source.context, AudioTempoCommand::Set, 6, true, start),
+                "Opening seek fixture rejected Master Tempo");
+        std::array<float, 2048> output{};
+        double cursor = start;
+        if (buffered) read(source, cursor, output);
+        await([&] { return control->published.load() == sourceFrames; });
+        const auto epoch = control->epoch.load();
+        if (buffered) {
+            // Every frame is resident. No replacement packets will arrive.
+            control->allowance.store(0);
+            source.discontinuity(source.context, target);
+            cursor = target;
+        }
+        std::vector<float> pcm;
+        await([&] {
+            const auto result = source.read(source.context, std::uint64_t(cursor), output);
+            require(control->epoch.load() == epoch, "Opening seek discarded the already buffered suffix");
+            require(!result.failed && result.positionValid && result.nominalPosition >= cursor,
+                    "Opening seek lost its source clock");
+            cursor = result.nominalPosition;
+            pcm.insert(pcm.end(), output.begin(), output.begin() + result.frames * 2);
+            return result.finished;
+        });
+        require(cursor == sourceFrames && !pcm.empty(), "Opening seek failed to play through EOF");
+        return pcm;
+    };
+    require(collect(false) == collect(true), "Opening seek changed audio across the buffered suffix");
 }
 
 void renderCommands()
@@ -1089,6 +1138,7 @@ int main(int argc, char** argv)
         }
         if (argc == 2 && std::string_view(argv[1]) == "--buffered-forward-seek") {
             bufferedForwardSeekKeepsTheProcessedReserve();
+            forwardSeekIntoOpeningKeepsBufferedSuffix();
             return 0;
         }
         require(argc == 1, "Unknown live tempo test case");
@@ -1099,6 +1149,7 @@ int main(int argc, char** argv)
         repeatedProcessedSeekKeepsItsPendingGeneration();
         coldSeekRetainsItsAudibleReserve();
         bufferedForwardSeekKeepsTheProcessedReserve();
+        forwardSeekIntoOpeningKeepsBufferedSuffix();
         renderCommands();
         preservesConfiguredRecovery();
         recoveryAtSelectedTempo();

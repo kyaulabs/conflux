@@ -14,6 +14,7 @@
 #include <functional>
 #include <stop_token>
 #include <memory>
+#include <span>
 #include <string>
 
 namespace conflux::audio {
@@ -42,6 +43,9 @@ public:
     public:
         bool tryRequest(LiveStemBuffer::Request&) const noexcept;
         LiveStemBuffer::PublishResult tryPublish(const LiveStemBuffer::Packet&) noexcept;
+        // Producer only. The complete, immutable opening is packed as four
+        // stereo pairs per frame and lives as long as this owner.
+        [[nodiscard]] std::span<const float> cachedOpening() const noexcept;
         void fail(int errorCode) noexcept;
         // Sole producer: service even while Full or without a new raw event.
         // Uses the real monotonic clock off callback; false means terminal/stop.

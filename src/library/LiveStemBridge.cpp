@@ -552,6 +552,7 @@ private:
     {
         observeDiscard();
         packetReadyNs_ = firstFullNs_ = 0; fullObserved_ = false;
+        replayOpening_ = {};
         converter_.reset(); pendingFrames_ = inputFrames_ = inputOffset_ = 0; inputSlot_ = -1;
         finished_ = false;
         for (auto& lease : leases_) if (lease.occupied && !lease.ackSent && lease.validated) {
@@ -583,7 +584,16 @@ private:
         // Outstanding leases remain immutable and are ACKed with their old key.
         if (!diagnosticDrain_ && latest_.epoch != initial_.epoch && latest_.epoch != acceptedEpoch_) {
             require(generation_ < wireMaximum, "Stem service generation exhausted");
-            converter_ = std::make_unique<Converter>(plan_, latest_.firstFrame);
+            // Only a rewind from a completed output can reuse the whole
+            // opening. Keep the render request at zero and start Best conversion
+            // at the first uncached frame, with the usual seek preroll.
+            constexpr auto reserve = audio::PreparedPlayback::liveReserveFrames;
+            // A seek directly to EOF also seeds publishedEnd_ at the end,
+            // but has no input and never published a final packet.
+            if (latest_.firstFrame == 0 && plan_.outputFrames() > reserve &&
+                rawFirst_ < plan_.inputFrames() && publishedEnd_ == plan_.outputFrames())
+                replayOpening_ = port_.cachedOpening();
+            converter_ = std::make_unique<Converter>(plan_, replayOpening_.empty() ? latest_.firstFrame : reserve);
             const auto anchor = converter_->inputStartFrame();
             const auto queuedNs = send(loaded_ ? "seek" : "load", {{"frame", double(anchor)}});
             pending_.frame = anchor; pending_.epoch = latest_.epoch; pending_.target = latest_.firstFrame;
@@ -994,6 +1004,20 @@ private:
                 if (!publish() || publishedEnd_ >= through) return false;
             }
             if (finished_) { (void)publish(); return false; }
+            if (!replayOpening_.empty() && publishedEnd_ < audio::PreparedPlayback::liveReserveFrames) {
+                // Use normal publication, epoch checks and backpressure. A
+                // rejected packet stays staged for the next producer turn.
+                static_assert(audio::PreparedPlayback::liveReserveFrames % Buffer::blockFrames == 0);
+                pendingFirst_ = publishedEnd_;
+                pendingFrames_ = Buffer::blockFrames;
+                for (std::size_t frame = 0; frame < pendingFrames_; ++frame) {
+                    const auto* src = replayOpening_.data() + (pendingFirst_ + frame) * Buffer::stemCount * 2;
+                    for (std::size_t role = 0; role < Buffer::stemCount; ++role)
+                        std::copy_n(src + role * 2, 2, output_[role].data() + frame * 2);
+                }
+                if (!publish()) return false;
+                continue;
+            }
             fillInput();
             const bool eof = rawComplete_ && convertedInput_ == plan_.inputFrames() && !inputFrames_;
             std::array<std::span<const float>, 4> input;
@@ -1052,6 +1076,7 @@ private:
     Buffer::Request initial_{}, latest_{};
     Command pending_{};
     std::unique_ptr<Converter> converter_;
+    std::span<const float> replayOpening_;
     std::array<std::array<float, 4096 * 2>, 4> input_{}, output_{};
     std::size_t pendingFrames_ = 0, inputFrames_ = 0, inputOffset_ = 0;
     int inputSlot_ = -1;

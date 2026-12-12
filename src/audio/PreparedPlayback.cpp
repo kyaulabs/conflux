@@ -124,6 +124,13 @@ public:
         publishDemand();
         return true;
     }
+    // Processed audio can be queued before the seek reserve is complete.
+    // A later grant also proves this generation's earlier wait was opened.
+    [[nodiscard]] bool tempoReserveReady(std::uint64_t generation) const noexcept
+    {
+        return tempoPrefillGeneration.load(std::memory_order_acquire) != generation ||
+            grant.load(std::memory_order_acquire) >= tempoPrefillWait.load(std::memory_order_relaxed);
+    }
     void setActive(bool value) noexcept
     {
         if (demand.active == value || !advance()) return;
@@ -207,6 +214,12 @@ LiveStemBuffer::PublishResult PreparedPlayback::LiveProducerPort::tryPublish(
         state_->condition.notify_all();
     }
     return result;
+}
+
+std::span<const float> PreparedPlayback::LiveProducerPort::cachedOpening() const noexcept
+{
+    if (state_->tempoOpeningEnd.load(std::memory_order_acquire) != liveReserveFrames) return {};
+    return {state_->tempoOpening.get(), liveReserveFrames * stemCount * 2};
 }
 
 void PreparedPlayback::LiveProducerPort::fail(int errorCode) noexcept { state_->fail(errorCode); }
@@ -830,10 +843,7 @@ AudioReadResult PreparedPlayback::readTempo(std::span<float> output) noexcept
          result.frames < output.size() / StemBankSource::channels; ++slot) {
         const auto view = tempoSource_->peekPrepared();
         if (!view) break;
-        // The acquired slot carries its seek barrier. A later grant also
-        // proves that the worker opened this generation's earlier wait.
-        if (live_ && live_->tempoPrefillGeneration.load(std::memory_order_acquire) == view.generation &&
-            live_->grant.load(std::memory_order_acquire) < live_->tempoPrefillWait.load(std::memory_order_relaxed)) break;
+        if (live_ && !live_->tempoReserveReady(view.generation)) break;
         if (view.generation != tempoSource_->generation()) { result.failed = true; break; }
         if (view.errorCode) {
             (void)tempoSource_->consume(0);
@@ -1145,8 +1155,12 @@ AudioReadResult PreparedPlayback::readUnmixedLive(std::uint64_t generation, std:
                             if (!live_->closeGate(openingSuffix)) return {0,true};
                             live_->publishDemand();
                         }
-                    } else if (newReserve || resume != frame || !retainBufferedLiveInput(frame)) {
-                        seekLiveInput(resume, openingSuffix);
+                    } else {
+                        // A forward jump into the cached opening needs the raw
+                        // bank at the end of the opening, not at the seek point.
+                        const bool forward = frame > live_->demand.cursor;
+                        if (newReserve || (resume != frame && !forward) || !retainBufferedLiveInput(resume))
+                            seekLiveInput(resume, openingSuffix);
                     }
                     if (resume == frame && live_->demand.waitSerial && !live_->code()) {
                         live_->tempoPrefillWait.store(live_->demand.waitSerial, std::memory_order_relaxed);
@@ -1462,7 +1476,8 @@ bool PreparedPlayback::awaitTempoPrime(Clock::time_point deadline, std::stop_tok
         if (const int code = preparedRenderError()) { primeError_.store(code, std::memory_order_relaxed); return false; }
         const auto view = tempoSource_->peekPrepared();
         if (view.errorCode) { primeError_.store(view.errorCode, std::memory_order_relaxed); return false; }
-        if (view && view.generation == tempoSource_->generation()) return true;
+        if (view && view.generation == tempoSource_->generation() &&
+            (!live_ || live_->tempoReserveReady(view.generation))) return true;
         const auto current = Clock::now();
         if (current >= deadline) { primeError_.store(ETIMEDOUT, std::memory_order_relaxed); return false; }
         std::this_thread::sleep_until(std::min(deadline, current + std::chrono::milliseconds(1)));
