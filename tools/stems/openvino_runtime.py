@@ -252,6 +252,10 @@ def cancellable_infer(inference, cancel_fd, request_id, inputs, outputs):
                 if not str(error).rstrip().endswith("Infer Request was canceled"):
                     raise
             return None
+    # A seek can supersede this request during the final successful wait.
+    # Skip reconstruction without cancelling an already completed graph.
+    if cancellation_requested(cancel_fd, token):
+        return None
     return {port: inference.get_tensor(port).data for port in outputs.values()}
 
 
