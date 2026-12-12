@@ -925,6 +925,41 @@ private slots:
         QVERIFY(!timing.at(estimate.beats.back().frame));
     }
 
+    void localTempoAcceptsSingleSharedPeriodOnTenIntervals()
+    {
+        // At 160 BPM the 50 Hz model sees 18.75 ticks per beat. With ties
+        // rounded to even, the four-beat spans include both 74 and 76 ticks.
+        constexpr std::array<std::uint32_t, 11> ticks{0, 19, 38, 56, 75, 94, 112, 131, 150, 169, 188};
+        library::BpmEstimate estimate;
+        estimate.analysisFrames = 300000;
+        for (const auto tick : ticks)
+            estimate.beats.push_back({48000U + tick * 960U});
+
+        const library::BpmTiming timing(estimate);
+        for (std::size_t i = 0; i + 1 < ticks.size(); ++i) {
+            const auto first = estimate.beats[i].frame;
+            const auto end = estimate.beats[i + 1].frame;
+            const auto interval = timing.at(first);
+            const auto direct = library::localTempoAt(estimate, end - 1);
+            QVERIFY(interval && direct);
+            QCOMPARE(interval->firstFrame, first);
+            QCOMPARE(interval->endFrame, end);
+            QCOMPARE(interval->bpm, 160.);
+            QCOMPARE(direct->bpm, interval->bpm);
+        }
+
+        // A further tick of disagreement rules out a common period.
+        for (const auto early : {true, false}) {
+            auto changed = estimate;
+            if (early) changed.beats[6].frame -= 960U;
+            else changed.beats[2].frame += 960U;
+            const auto index = early ? 5U : 1U;
+            const auto measured = library::localTempoAt(changed, changed.beats[index].frame);
+            QVERIFY(measured);
+            QCOMPARE(measured->bpm, 2880000. / ((early ? 17 : 20) * 960));
+        }
+    }
+
     void localTempoFitsShortMeasuredRunsWithoutMovingEitherEdge()
     {
         library::BpmEstimate estimate;

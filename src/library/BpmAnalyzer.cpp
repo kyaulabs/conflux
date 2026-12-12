@@ -614,9 +614,8 @@ double steadyLocalPeriod(const std::vector<BpmBeat>& beats, std::size_t interval
         }
         low = std::max(low, (double(longest) - modelTick) / separation);
         high = std::min(high, (double(shortest) + modelTick) / separation);
-        // Match the worker's closed bound for short clocks while keeping
-        // the established ten-interval fit's positive-width requirement.
-        if (high < low || (high == low && intervals == maxIntervals)) return adjacent;
+        // Touching bounds identify one shared period, as in the worker.
+        if (high < low) return adjacent;
     }
     const auto middle = (low + high) / 2.;
     return high - low <= .01 * middle ? middle : adjacent;

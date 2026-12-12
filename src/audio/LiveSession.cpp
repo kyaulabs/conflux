@@ -1419,8 +1419,8 @@ public:
             // block. A returned invalid buffer still faults at a steady quantum.
             const bool onlyMissing = (!buffers[2] || valid[2]) && (!buffers[3] || valid[3]);
             const bool missedPreviousBlock = !repeated && self.cueMissedBlock_;
-            if (!changingQuantum && (!onlyMissing || missedPreviousBlock) &&
-                (cueStateAtEntry & cueStateMask) == (cueActive | cuePublished)) {
+            if (!changingQuantum && (!onlyMissing ||
+                (missedPreviousBlock && (cueStateAtEntry & cuePublished)))) {
                 self.markCueBufferFault(cueStateAtEntry);
             }
             // A repeated callback can only replay this block's existing audio.
