@@ -1714,8 +1714,8 @@ Item {
             const bpm = Number(bpmInput.text)
             if (!Number.isFinite(bpm) || bpm < 20 || bpm > 400)
                 return
-            surface.controller.setBpmOverride(surface.deckIndex, bpm)
-            close()
+            if (surface.controller.setBpmOverride(surface.deckIndex, bpm))
+                close()
         }
         contentItem: Column {
             spacing: 10
@@ -1760,8 +1760,8 @@ Item {
                     onClicked: {
                         if (!surface.canEditBpm || !bpmEditor.sameSource)
                             return
-                        surface.controller.clearBpmOverride(surface.deckIndex)
-                        bpmEditor.close()
+                        if (surface.controller.clearBpmOverride(surface.deckIndex))
+                            bpmEditor.close()
                     }
                 }
             }

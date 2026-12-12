@@ -465,6 +465,37 @@ class AnalyzeBpmTest(unittest.TestCase):
                                                             signal_bounds=(first, last))
                 self.assertEqual(bars, [offset + index * .5 for index in expected])
 
+    def test_dithered_break_is_not_a_bar_accent_but_quiet_tails_are_preserved(self):
+        import numpy as np
+
+        period = bpm.RATE // 2
+        pulse = np.zeros((period, 2), dtype="<f4")
+        pulse[:4000, 0] = .15
+        pulse[-4000:, 1] = -.15
+        flat = np.tile(pulse, (16, 1))
+        accented = flat.copy()
+        accented.reshape(16, period, 2)[::4] *= 1.5
+        rng = np.random.default_rng(449)
+        shape = (4 * bpm.RATE + 131, 2)
+        rest = (bpm.DITHER_FLOOR * (rng.random(shape) - rng.random(shape))).astype("<f4")
+        tail = rest.copy()
+        tail[:1200, 0] = .8 * bpm.DITHER_FLOOR * np.sin(np.arange(1200) * .06)
+        beats = [index * .5 for index in (*range(16), *range(24, 40))]
+        bars = beats[::4]
+        for label, left, gap, right, expected in (
+            ("flat", flat, rest, flat, []),
+            ("second accented", flat, rest, accented, bars[4:]),
+            ("first accented", accented, rest, flat, bars[:4]),
+            ("both accented", accented, rest, accented, bars),
+            ("quiet release", flat, tail, flat, bars[:4]),
+            ("quiet pickup", flat, tail[::-1], flat, bars[4:]),
+        ):
+            with self.subTest(label=label):
+                stereo = np.concatenate((left, gap, right))
+                gaps = bpm.interior_silence_cores(stereo, 0, len(stereo) - 1)
+                self.assertEqual(len(gaps), 1)
+                self.assertEqual(bpm.filter_repeated_pulse_downbeats(stereo, beats, bars, gaps), expected)
+
     def test_exact_pulse_repetition_searches_past_clipped_peak_ambiguity(self):
         import numpy as np
 

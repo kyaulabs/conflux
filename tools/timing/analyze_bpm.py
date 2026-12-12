@@ -574,13 +574,19 @@ def filter_repeated_pulse_downbeats(stereo, beats, downbeats, gaps, *, signal_bo
     for stop, next_start in (*gaps, (len(stereo), len(stereo))):
         first = bisect_left(beat_frames, start)
         last = bisect_left(beat_frames, stop, lo=first)
-        # Compare only supported audio, while keeping the decoder's edge
-        # margin in the set of bar labels belonging to this passage.
-        origin = max(start, signal_first)
-        passage = stereo[origin:min(stop, signal_last + 1)]
+        origin, limit = max(start, signal_first), min(stop, signal_last + 1)
+        # The decoder keeps a margin inside each confirmed break. Ignore
+        # it only for the waveform comparison and only when it matches the
+        # quiet core. Keep structured pickups and tails as possible accents.
+        margin, width = SILENCE_MARGIN_FRAMES, DITHER_CORRELATION_FRAMES
+        if start and not has_signal_structure(stereo[start - width:start + margin]):
+            origin = max(origin, start + margin)
+        if stop < len(stereo) and not has_signal_structure(stereo[stop - margin:stop + width][::-1]):
+            limit = min(limit, stop - margin)
         start = next_start
         if last - first < 13:
             continue
+        passage = stereo[origin:limit]
         lead = first_nonzero_frame(passage)
         if lead is None:
             continue

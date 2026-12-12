@@ -1387,7 +1387,11 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
             QVERIFY(controller.decks()[0].toMap()["loaded"].toBool());
             const auto before = controller.submittedCommands();
-            controller.setBpmOverride(0, 128.4);
+            QVERIFY(controller.setBpmOverride(0, 128.4));
+            QVERIFY(controller.busy());
+            QVERIFY(!controller.setBpmOverride(0, 143.5));
+            QVERIFY(!controller.clearBpmOverride(0));
+            QVERIFY(controller.error().contains("Wait"));
             QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
             QVERIFY2(controller.libraryError().isEmpty(), qPrintable(controller.libraryError()));
             QCOMPARE(bpm(controller, 0)["reference"].toDouble(), 128.4);
@@ -1405,7 +1409,7 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(!reopened.busy(), 5000);
             QCOMPARE(bpm(reopened, 0)["reference"].toDouble(), 128.4);
             const auto before = reopened.submittedCommands();
-            reopened.clearBpmOverride(0);
+            QVERIFY(reopened.clearBpmOverride(0));
             QTRY_VERIFY_WITH_TIMEOUT(!reopened.busy(), 5000);
             QVERIFY2(reopened.libraryError().isEmpty(), qPrintable(reopened.libraryError()));
             QVERIFY(!bpm(reopened, 0)["manual"].toBool());
@@ -2654,10 +2658,10 @@ private slots:
         QCOMPARE(controller.submittedCommands(), submitted);
         for (double invalid : {19.9, 400.1, std::numeric_limits<double>::quiet_NaN(),
                                std::numeric_limits<double>::infinity()}) {
-            controller.setBpmOverride(0, invalid);
+            QVERIFY(!controller.setBpmOverride(0, invalid));
             QCOMPARE(controller.decks(), before);
         }
-        controller.setBpmOverride(0, 120);
+        QVERIFY(controller.setBpmOverride(0, 120));
         bpm = controller.decks()[0].toMap()["bpm"].toMap();
         QCOMPARE(bpm["reference"].toDouble(), 120.);
         QVERIFY(bpm["manual"].toBool());
@@ -2670,7 +2674,7 @@ private slots:
         QCOMPARE(controller.submittedCommands(), submitted);
         controller.setTempoBpm(0, 128);
         QVERIFY(controller.error().contains("range"));
-        controller.clearBpmOverride(0);
+        QVERIFY(controller.clearBpmOverride(0));
         QCOMPARE(controller.decks()[0].toMap()["bpm"].toMap()["reference"].toDouble(), 0.);
         controller.setBpmOverride(0, 128);
         controller.loadDeck(0, QUrl::fromLocalFile(directory.filePath("missing.wav")));
