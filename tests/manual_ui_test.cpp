@@ -552,6 +552,8 @@ public:
     }
     Q_INVOKABLE bool hotCue(int deck, int slot)
     { calls.append(QVariantMap{{"action", "hotCue"}, {"deck", deck}, {"slot", slot}}); return true; }
+    Q_INVOKABLE bool jumpToNextVocalEntry(int deck, const QString& source, const QString& generation)
+    { calls.append(QVariantMap{{"action", "vocalEntry"}, {"deck", deck}, {"source", source}, {"generation", generation}}); return true; }
     Q_INVOKABLE bool clearHotCue(int deck, int slot)
     { calls.append(QVariantMap{{"action", "clearHotCue"}, {"deck", deck}, {"slot", slot}}); return true; }
     Q_INVOKABLE bool cuePress(int deck)
@@ -4206,6 +4208,43 @@ private slots:
         QTest::mouseMove(ui_->window, ui_->center(jog));
         QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(jog));
         QCOMPARE(ui_->endpoint.calls.size(), 2); // Replacement cannot revive the pointer token.
+    }
+
+    void nextVocalCueRequiresPreparedStemsAndAnEstimate()
+    {
+        auto* cue = ui_->item("deck0NextVocalEntry");
+        QVERIFY(cue && !cue->isVisible());
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.setOverviewStem(0, "drums");
+        QTRY_VERIFY(cue->isVisible());
+        QVERIFY(!cue->isEnabled());
+        auto* accessible = QAccessible::queryAccessibleInterface(cue);
+        QVERIFY(accessible && accessible->text(QAccessible::Description).contains("No later vocal entry"));
+        ui_->endpoint.snapshotDeck(0, {{"nextVocalEntrySeconds", 1.8}, {"sourceGeneration", QString("42")},
+                                       {"sourceId", QString("verified-source")}});
+        QTRY_VERIFY(cue->isEnabled());
+        QVERIFY(accessible->text(QAccessible::Description).contains("1.80 seconds"));
+        ui_->endpoint.snapshotDeck(0, {{"scratch", QVariantMap{{"active", true}}}});
+        QTRY_VERIFY(!cue->isEnabled());
+        QVERIFY(accessible->text(QAccessible::Description).contains("Finish scratching"));
+        ui_->endpoint.snapshotDeck(0, {{"scratch", QVariantMap{{"active", false}}}});
+        QTRY_VERIFY(cue->isEnabled());
+        ui_->endpoint.setReady(false);
+        QTRY_VERIFY(!cue->isEnabled());
+        QVERIFY(accessible->text(QAccessible::Description).contains("Wait for audio output"));
+        ui_->endpoint.setReady(true);
+        QTRY_VERIFY(cue->isEnabled());
+        cue->forceActiveFocus();
+        QTest::keyClick(ui_->window, Qt::Key_Return);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls.front().toMap(),
+            (QVariantMap{{"action","vocalEntry"}, {"deck",0}, {"source","verified-source"}, {"generation","42"}}));
+        ui_->endpoint.setOverviewStem(0, "source");
+        QTRY_VERIFY(!cue->isVisible());
+        ui_->endpoint.setOverviewStem(0, {});
+        QTRY_VERIFY(ui_->item("deck0HotCue0")->isVisible());
+        QCOMPARE(ui_->endpoint.calls.size(), 1);
     }
 
     void hotCuePadsWaitForAudioAcknowledgement_data()

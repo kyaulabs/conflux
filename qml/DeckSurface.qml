@@ -1104,8 +1104,30 @@ Item {
             unavailableReason: "Set a prepared IN and OUT loop before using RELOOP or EXIT."
             onPressed: surface.controller.loopToggle(surface.deckIndex)
         }
-        DeckButton { focusColor: surface.deckColor; width: 45; height: 36; text: "CALL ◀"; fontPixelSize: 9; available: false; unavailableReason: "Memory cue navigation is not implemented." }
-        DeckButton { focusColor: surface.deckColor; width: 45; height: 36; text: "CALL ▶"; fontPixelSize: 9; available: false; unavailableReason: "Memory cue navigation is not implemented." }
+        DeckButton {
+            id: vocalCue
+            focusColor: surface.deckColor
+            width: 95; height: 36; fontPixelSize: 10
+            visible: Boolean(surface.deck.stemBank) && !surface.liveStems
+            readonly property real nextSeconds: Number(surface.deck.nextVocalEntrySeconds)
+            readonly property bool hasEntry: Number.isFinite(nextSeconds) && nextSeconds >= 0
+            buttonObjectName: "deck" + surface.deckIndex + "NextVocalEntry"
+            text: "NEXT VOCAL"
+            displayText: hasEntry ? text + "\n≈ " + surface.timeText(nextSeconds)
+                                   + "." + Math.round(nextSeconds * 10) % 10 : text
+            accessibleName: surface.deckName + " next estimated vocal cue"
+            available: visible && surface.canControl && hasEntry && !surface.deck.sourceReadError
+                       && !surface.scratchState.active
+            actionDescription: available ? "Jump to the estimated vocal entry at " + nextSeconds.toFixed(2)
+                                           + " seconds without changing play or pause." : unavailableReason
+            unavailableReason: !surface.canControl ? "Wait for audio output."
+                               : surface.deck.sourceReadError ? "The track could not be read."
+                               : surface.scratchState.active ? "Finish scratching before jumping to a vocal cue."
+                               : "No later vocal entry was detected."
+            onPressed: surface.controller.jumpToNextVocalEntry(surface.deckIndex, surface.sourceId, surface.sourceGeneration)
+        }
+        DeckButton { visible: !vocalCue.visible; focusColor: surface.deckColor; width: 45; height: 36; text: "CALL ◀"; fontPixelSize: 9; available: false; unavailableReason: "Memory cue navigation is not implemented." }
+        DeckButton { visible: !vocalCue.visible; focusColor: surface.deckColor; width: 45; height: 36; text: "CALL ▶"; fontPixelSize: 9; available: false; unavailableReason: "Memory cue navigation is not implemented." }
     }
     Label {
         objectName: "deck" + surface.deckIndex + "LoopStatus"

@@ -20,7 +20,7 @@ import sys
 RATE, CHANNELS, MAX_FRAMES = 48000, 2, 33554432
 WINDOW, FFT, HOP = 192000, 32768, 16384
 MAX_OUTPUT = 128*1024
-RECIPE = "local-chroma-krumhansl-v4"
+RECIPE = "local-chroma-krumhansl-v5"
 # C-relative semitone order. These are raw profile weights, not probabilities.
 MAJOR = (6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88)
 MINOR = (6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17)
@@ -219,13 +219,14 @@ def window_result(raw,first,end):
     chroma=np.zeros(12,dtype=np.float64)
     active=[]
     if evidence:
-        # Preserve equal weighting for the audible blocks. A near-silent
-        # region 60 dB below this window's strongest band power must not
-        # be promoted to the same weight by unit normalization.
+        # Exclude near-silent regions before combining normalized chroma.
         floor=max(block[1] for block in evidence)*1e-6
+        # The end-aligned transform can advance as little as one frame.
+        # Count only that fraction of a hop, keeping the first transform whole.
+        last_weight = (starts[-1] - starts[-2]) / HOP if len(starts) > 1 else 1.
         for contribution,power,start,tonic,spectrum in evidence:
             if power>=floor:
-                chroma+=contribution
+                chroma += contribution * (last_weight if start == starts[-1] else 1.)
                 active.append((start,tonic,spectrum))
     total=float(chroma.sum())
     if not math.isfinite(total) or total<=0:

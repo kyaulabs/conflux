@@ -123,6 +123,8 @@ public:
     Q_INVOKABLE void setTempoPercent(int deck, double percent, bool relative = false);
     // Source-relative estimate from the installed, verified prepared vocal leaf.
     Q_INVOKABLE QString vocalActivityAt(int deck, qulonglong sourceFrame) const;
+    Q_INVOKABLE bool jumpToNextVocalEntry(int deck, const QString& sourceId,
+                                          const QString& sourceGeneration);
     Q_INVOKABLE void setTempoBpm(int deck, double bpm, bool relative = false);
     // True means applied locally or accepted for asynchronous library saving.
     Q_INVOKABLE bool setBpmOverride(int deck, double bpm);
@@ -181,6 +183,7 @@ private:
         std::unique_ptr<audio::PreparedPlayback> makePlayback() const;
         std::vector<audio::PreparedAudio> audioLeaves;
         library::VocalActivityMap vocalActivity;
+        std::vector<std::uint64_t> vocalEntries;
         std::uint64_t liveFrames = 0;
         std::vector<float> livePeaks;
         QString liveSourceSha256;
@@ -326,6 +329,7 @@ private:
     void submitCueSelection(int deck, audio::RenderCore::Command::Type type);
     bool flushCueReleases();
     bool submitHotCue(int deck, int slot, bool clear);
+    std::optional<std::uint64_t> nextVocalEntry(std::size_t deck) const;
     struct ScratchIdentity {
         QString token, sourceId;
         std::uint64_t nativeToken = 0, sourceGeneration = 0;

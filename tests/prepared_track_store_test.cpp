@@ -970,6 +970,19 @@ private slots:
         });
     }
 
+    void vocalEntryRequiresSupportedTransition()
+    {
+        using enum conflux::library::VocalActivity;
+        const conflux::library::VocalActivityMap activity{
+            {Active, Active, Active, Inactive, Inactive, Inactive, Unknown,
+             Active, Active, Active, Inactive, Inactive, Inactive, Unknown, Unknown,
+             Active, Active, Active, Inactive, Inactive, Inactive, Active, Active,
+             Inactive, Inactive, Inactive, Active, Active, Active}
+        };
+        QCOMPARE(activity.entryFrames(), (std::vector<std::uint64_t>{7*9600, 26*9600}));
+        QCOMPARE(conflux::library::VocalActivityMap{}.entryFrames().size(), std::size_t(0));
+    }
+
     void vocalActivityUsesVerifiedSourceIntervals()
     {
         checked([&] {
