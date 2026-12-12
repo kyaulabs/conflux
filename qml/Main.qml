@@ -681,6 +681,7 @@ ApplicationWindow {
             border.color: Brand.ConfluxTheme.divider
         }
         contentItem: ColumnLayout {
+            enabled: library.opened
             spacing: 12
             RowLayout {
                 Layout.fillWidth: true
@@ -832,6 +833,9 @@ ApplicationWindow {
                             Layout.minimumWidth: 116
                             Layout.minimumHeight: 44
                             onClicked: library.load(0)
+                            function accessiblePressAction() {
+                                if (enabled && !pressed) clicked()
+                            }
                             Accessible.name: "Load Deck A"
                         }
                     }
@@ -885,6 +889,9 @@ ApplicationWindow {
                             Layout.minimumWidth: 116
                             Layout.minimumHeight: 44
                             onClicked: library.load(1)
+                            function accessiblePressAction() {
+                                if (enabled && !pressed) clicked()
+                            }
                             Accessible.name: "Load Deck B"
                         }
                     }
@@ -986,7 +993,7 @@ ApplicationWindow {
                                 Accessible.focusable: true
                                 Accessible.selectable: true
                                 Accessible.selected: highlighted
-                                Accessible.onPressAction: clicked()
+                                Accessible.onPressAction: if (enabled) clicked()
                                 Accessible.name: modelData.name + (modelData.available ? "" : ", source missing")
                                 Accessible.description: "Select this track for Load A, Load B or cue-sheet import. Track details show levels and available analysis."
                                 background: Rectangle {
@@ -1083,6 +1090,9 @@ ApplicationWindow {
                                     Layout.minimumWidth: 140
                                     Layout.minimumHeight: 44
                                     onClicked: deckController.importCueSheet(library.selectedId, window.localUrl(cuePath.text))
+                                    function accessiblePressAction() {
+                                        if (enabled && !pressed) clicked()
+                                    }
                                     Accessible.name: "Import cue sheet for selected library track"
                                 }
                             }
