@@ -514,14 +514,32 @@ def scaled_pulse_repetition(stereo, low, high):
     return False
 
 
-def exact_pulse_repetition(stereo, beat_seconds):
+# Eight measured intervals support the short clock only when the stereo PCM
+# repeats exactly. Gain fitting still requires the longer observation.
+MIN_EXACT_PULSE_BEATS = 9
+MIN_SCALED_PULSE_BEATS = 13
+
+
+def exact_pulse_repetition(stereo, beat_seconds, *, bounds=None):
     # Identical source audio every beat cannot identify one phase as a bar start.
-    if len(beat_seconds) < 13:
+    if len(beat_seconds) < MIN_EXACT_PULSE_BEATS:
         return False
 
     import numpy as np
 
     beats = source_beat_frames(beat_seconds, len(stereo))
+    count = len(beats)
+    if bounds is not None:
+        begin, end = bounds
+        first, last = bisect_left(beats, begin), bisect_left(beats, end)
+        count = last - first
+        if count < MIN_EXACT_PULSE_BEATS:
+            return False
+        stereo = stereo[begin:end]
+        # A margin beat cannot supply evidence for a short clock, but must
+        # agree with its lag before we withhold the margin's bar label.
+        if count >= MIN_SCALED_PULSE_BEATS:
+            beats = beats[first:last]
     periods = [right - left for left, right in zip(beats, beats[1:])]
     period = round(statistics.median(periods))
     tick = RATE // FPS
@@ -550,7 +568,7 @@ def exact_pulse_repetition(stereo, beat_seconds):
     encoded = ":" + pcm.tobytes().hex(":", frame_bytes)
     match = encoded.find(encoded[:high * width], low * width)
     if match < 0:
-        return scaled_pulse_repetition(stereo, low, high)
+        return count >= MIN_SCALED_PULSE_BEATS and scaled_pulse_repetition(stereo, low, high)
     lag = match // width
     # If any candidate is a true period, its first cycle defines the whole
     # source. A prefix match at least that long then also matches everywhere.
@@ -563,9 +581,10 @@ def exact_pulse_repetition(stereo, beat_seconds):
 
 def filter_repeated_pulse_downbeats(stereo, beats, downbeats, gaps, *, signal_bounds=None):
     """Withhold bar labels only on a verified, identical-pulse passage."""
-    if not downbeats or len(beats) < 13:
+    if not downbeats or len(beats) < MIN_EXACT_PULSE_BEATS:
         return downbeats
-    if exact_pulse_repetition(stereo, beats):
+    check_full = len(beats) >= MIN_SCALED_PULSE_BEATS
+    if check_full and exact_pulse_repetition(stereo, beats):
         return []
     beat_frames = source_beat_frames(beats, len(stereo))
     rejected = set()
@@ -584,19 +603,16 @@ def filter_repeated_pulse_downbeats(stereo, beats, downbeats, gaps, *, signal_bo
         if stop < len(stereo) and not has_signal_structure(stereo[stop - margin:stop + width][::-1]):
             limit = min(limit, stop - margin)
         start = next_start
-        if last - first < 13:
+        if last - first < MIN_EXACT_PULSE_BEATS:
             continue
         passage = stereo[origin:limit]
         lead = first_nonzero_frame(passage)
         if lead is None:
             continue
         end = len(passage) - first_nonzero_frame(passage[::-1])
-        if not gaps and lead == 0 and end == len(stereo):
+        if check_full and not gaps and lead == 0 and end == len(stereo):
             continue  # This is the same full-file check already run above.
-        first_audible = bisect_left(beat_frames, origin + lead, first, last)
-        after_audible = bisect_left(beat_frames, origin + end, first_audible, last)
-        relative = [(frame - origin - lead) / RATE for frame in beat_frames[first_audible:after_audible]]
-        if exact_pulse_repetition(passage[lead:end], relative):
+        if exact_pulse_repetition(stereo, beats[first:last], bounds=(origin + lead, origin + end)):
             rejected.update(beats[first:last])
     return [time for time in downbeats if time not in rejected]
 

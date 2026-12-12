@@ -496,6 +496,57 @@ class AnalyzeBpmTest(unittest.TestCase):
                 self.assertEqual(len(gaps), 1)
                 self.assertEqual(bpm.filter_repeated_pulse_downbeats(stereo, beats, bars, gaps), expected)
 
+    def test_short_identical_pulses_withhold_bars_only_with_an_exact_clock(self):
+        import numpy as np
+
+        period = bpm.RATE // 2
+        pulse = np.zeros((period, 2), dtype="<f4")
+        pulse[:4000] = [.25, -.375]
+        source = np.tile(pulse, (12, 1))
+        # The decoder can put its first marker just before the audible edge.
+        pad = np.zeros((bpm.RATE + 131, 2), dtype="<f4")
+        beats = [1.0, 1.48] + [1.98 + i * .5 for i in range(10)]
+
+        def bars(pcm, times):
+            stereo = np.concatenate((pad, pcm, pad))
+            return bpm.filter_repeated_pulse_downbeats(stereo, times, times[::4], [])
+
+        self.assertEqual(bars(source, beats), [])
+        displaced = [.94] + [1. + i * .5 for i in range(1, 12)]
+        for times in (displaced, beats[:4] + beats[5:]):
+            self.assertEqual(bars(source, times), times[::4])
+        late = [1. + i * .5 for i in range(11)] + [6.56]
+        self.assertEqual(bars(source[:11 * period + 131], late), late[::4])
+        for frame in (0, 4 * period, len(source) - period + 3999):
+            accent = source.copy()
+            accent[frame, 1] *= 1.01
+            self.assertEqual(bars(accent, beats), beats[::4])
+
+        # Eight audible anchors and a ninth in the decoder margin are insufficient.
+        self.assertEqual(bars(source[:9 * period], beats[:9]), beats[:9:4])
+        faded = source.reshape(12, period, 2).copy()
+        faded *= (.97 ** np.arange(12))[:, None, None]
+        self.assertEqual(bars(faded.reshape(-1, 2), beats), beats[::4])
+
+    def test_short_unaccented_passage_does_not_hide_the_neighboring_bar_clock(self):
+        import numpy as np
+
+        period = 23606
+        pulse = np.random.default_rng(51).uniform(-.25, .25, size=(period, 2)).astype("<f4")
+        flat = np.tile(pulse, (9, 1))
+        accented = flat.copy()
+        accented.reshape(9, period, 2)[::3] *= 1.5
+        # Round the second passage's initial beat into the audio, so each
+        # passage supplies nine in-bounds anchors on the detector grid.
+        rest = np.zeros((4 * bpm.RATE + 420, 2), dtype="<f4")
+        start = len(flat) + len(rest)
+        beats = [round((offset + i * period) / 960) / bpm.FPS for offset in (0, start) for i in range(9)]
+        for first, second, expected in ((flat, accented, beats[9::3]), (accented, flat, beats[:9:3])):
+            stereo = np.concatenate((first, rest, second))
+            gaps = bpm.interior_silence_cores(stereo, 0, len(stereo) - 1)
+            self.assertEqual(len(gaps), 1)
+            self.assertEqual(bpm.filter_repeated_pulse_downbeats(stereo, beats, beats[::3], gaps), expected)
+
     def test_exact_pulse_repetition_searches_past_clipped_peak_ambiguity(self):
         import numpy as np
 
