@@ -259,6 +259,27 @@ class AnalyzeBpmTest(unittest.TestCase):
         self.assertEqual(bpm.summarize_beats(beats[:24], frames), (122., 24))
         self.assertEqual(bpm.summarize_beats(beats[:7], frames), (120., 7))
 
+    def test_short_tempo_survives_detector_jitter_on_a_steady_clock(self):
+        # A 123 BPM drum machine produces two adjacent tick counts, but
+        # these detector timestamps exceed the half-tick rounding error.
+        ticks = [25, 50, 74, 98, 122, 147, 171, 196, 220, 244, 269, 293,
+                 317, 342, 366, 391, 415, 439, 464, 488, 513, 537, 561, 586]
+        beats = [tick / bpm.FPS for tick in ticks]
+        frames = 13 * bpm.RATE
+        tempo, count = bpm.summarize_beats(beats, frames)
+        self.assertEqual(count, len(beats))
+        self.assertAlmostEqual(tempo, 123., delta=.2)
+        # A missing beat or a known break makes that fit inapplicable.
+        self.assertEqual(bpm.summarize_beats(beats[:4] + beats[5:], frames), (125., 23))
+        self.assertEqual(bpm.summarize_beats(beats, frames, (6 * bpm.RATE,)), (125., 24))
+
+    def test_short_tempo_keeps_a_sustained_one_tick_change(self):
+        # The same two interval lengths can represent two actual tempos.
+        ticks = [24 * i for i in range(11)]
+        ticks.extend(240 + 25 * i for i in range(1, 14))
+        beat = [tick / bpm.FPS for tick in ticks]
+        self.assertEqual(bpm.summarize_beats(beat, 13 * bpm.RATE), (120., 24))
+
     def test_short_quantized_bpm_rejects_a_change_or_unmeasured_interval(self):
         rate = bpm.RATE
         beat = [round(index * 60 / 122 * bpm.FPS) / bpm.FPS for index in range(24)]
