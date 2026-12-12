@@ -329,12 +329,15 @@ ApplicationWindow {
                 color: deckController.outputReady ? Brand.ConfluxTheme.success : Brand.ConfluxTheme.muted
             }
             Label {
+                objectName: "audioStatus"
                 text: deckController.busy ? (library.preparation.status === "Preparing" ? "Preparing source…"
                                              : library.preparation.status === "Cancelling" ? "Cancelling preparation…"
                                              : library.preparation.status === "Installing" ? "Installing source…"
                                              : library.preparation.status === "Saving" ? "Saving library…"
                                              : "Updating audio…")
-                      : (deckController.outputReady ? "AUDIO READY" : "OPEN LIBRARY TO LOAD A TRACK")
+                      : deckController.outputReady ? "AUDIO READY"
+                      : (deckASurface.deck.loaded || deckBSurface.deck.loaded) ? "NO OUTPUT · CHECK AUDIO / REC"
+                      : "OPEN LIBRARY TO LOAD A TRACK"
                 font.family: Brand.ConfluxTheme.displayFont
                 font.pixelSize: Brand.ConfluxTheme.textPixels(13)
                 color: Brand.ConfluxTheme.muted

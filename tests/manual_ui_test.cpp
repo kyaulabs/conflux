@@ -1075,6 +1075,29 @@ private slots:
         QTRY_VERIFY(status->property("text").toString().startsWith("END OF TRACK"));
     }
 
+    void audioFooterFollowsLoadedDeckAndOutput()
+    {
+        auto* const status = ui_->item("audioStatus");
+        QVERIFY(status);
+        const auto text = [status] { return status->property("text").toString(); };
+        const auto empty = QStringLiteral("OPEN LIBRARY TO LOAD A TRACK");
+        const auto noOutput = QStringLiteral("NO OUTPUT · CHECK AUDIO / REC");
+        QTRY_COMPARE(text(), empty);
+        for (int deck : {0, 1}) {
+            ui_->endpoint.loadState(deck);
+            QTRY_COMPARE(text(), noOutput);
+            ui_->endpoint.setBusy(true);
+            QTRY_COMPARE(text(), QStringLiteral("Updating audio…"));
+            ui_->endpoint.setBusy(false);
+            ui_->endpoint.setReady(true);
+            QTRY_COMPARE(text(), QStringLiteral("AUDIO READY"));
+            ui_->endpoint.setReady(false);
+            QTRY_COMPARE(text(), noOutput);
+            ui_->endpoint.unloadState(deck);
+            QTRY_COMPARE(text(), empty);
+        }
+    }
+
     void playAccessibleDescriptionFollowsDeckStatus_data()
     {
         QTest::addColumn<QSize>("viewport");
