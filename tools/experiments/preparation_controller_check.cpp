@@ -1385,7 +1385,10 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
                     "Delayed observer cannot extend either channel beyond its exact cue probe");
             const auto breaksLeft = cue.clockBreaks(0) - breaksBefore[0];
             const auto breaksRight = cue.clockBreaks(1) - breaksBefore[1];
-            const bool continuous = !breaksLeft && !breaksRight;
+            // The last validated callback has no following entry to expose
+            // a clock advance while the receiver checked its samples.
+            const auto clockChanges = cue.receiverClockChanges() - clockChangesBefore;
+            const bool continuous = !breaksLeft && !breaksRight && !clockChanges;
             QJsonArray checks = detail["cue_checks"].toArray();
             checks.append(QJsonObject{{"received_left_before", qint64(left)}, {"received_right_before", qint64(right)},
                 {"received_left_after", qint64(cue.received(0))}, {"received_right_after", qint64(cue.received(1))},
@@ -1393,7 +1396,7 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
                 {"processed_left_before", qint64(processedLeft)}, {"processed_right_before", qint64(processedRight)},
                 {"processed_left_after", qint64(cue.processed(0))}, {"processed_right_after", qint64(cue.processed(1))},
                 {"first_mismatch", cue.firstMismatch()},
-                {"receiver_clock_changes", qint64(cue.receiverClockChanges() - clockChangesBefore)},
+                {"receiver_clock_changes", qint64(clockChanges)},
                 {"first_receiver_clock_change", cue.firstReceiverClockChange()},
                 {"wrong_samples", qint64(cue.wrong())}, {"zero_samples", qint64(cue.zeros())},
                 {"validation_frames_per_channel", qint64(cueProbeFrames)},
@@ -1405,7 +1408,9 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
                 {"output_frame", qint64(controller.audioState().outputFrame)}});
             detail["cue_checks"] = checks;
             require(!cue.wrong() && !cue.zeros(), "Prefader cue contains analytic boosted PCM independently of channel/master/crossfader gains");
-            require(functionalOnly || continuous, "Prefader cue probe skipped or repeated receiver graph frames");
+            require(functionalOnly || continuous, breaksLeft || breaksRight ?
+                "Prefader cue probe skipped or repeated receiver graph frames" :
+                "Prefader cue receiver clock changed during sample validation");
         };
         checkCue();
         const auto boostPath = QString::fromStdString((output / "generated-eq-boost.wav").string());
