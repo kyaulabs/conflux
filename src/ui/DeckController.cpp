@@ -2394,7 +2394,11 @@ bool DeckController::submitHotCue(int deck, int slot, bool clear)
         fail("This source has an audio read error.");
         return false;
     }
-    if (!clear && !state_.hotCues[deck].set[slot] &&
+    // A queued clear precedes this tap even if the display still shows a cue.
+    // Treat it as empty so a rejected capture cannot retire the scratch token.
+    const auto consumed = sessionCommandBase_ + state_.applied + state_.rejected;
+    const bool clearing = hotCueClearCommands_[deck][slot] > consumed;
+    if (!clear && (!state_.hotCues[deck].set[slot] || clearing) &&
         (state_.loops[deck].active || scratchBusy(deck) ||
          state_.sourceFrame[deck] >= clips_[deck]->frames())) {
         fail("Set a point cue before the track ends, outside an active loop or vinyl gesture.");
@@ -2405,7 +2409,9 @@ bool DeckController::submitHotCue(int deck, int slot, bool clear)
     command.deck = std::uint32_t(deck);
     command.hotCue = std::uint32_t(slot);
     command.sourceGeneration = state_.sourceGeneration[deck];
-    return submit(command);
+    if (!submit(command)) return false;
+    if (clear) hotCueClearCommands_[deck][slot] = submitted_;
+    return true;
 }
 
 bool DeckController::hotCue(int deck, int slot) { return submitHotCue(deck, slot, false); }

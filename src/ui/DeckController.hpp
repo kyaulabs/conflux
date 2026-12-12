@@ -368,6 +368,7 @@ private:
     std::array<QVariantList, 2> waveforms_{};
     std::array<std::uint64_t, 2> waveformRevisions_{};
     std::array<bool, 2> cueDown_{}, cueReleasePending_{};
+    std::array<std::array<std::uint64_t, audio::RenderCore::HotCues::count>, 2> hotCueClearCommands_{};
     // GUI ownership only, not optimistic render state. One pending release per
     // deck blocks a new gesture until queued or the old source is retired.
     std::array<std::optional<ScratchGesture>, 2> scratchGestures_{};
