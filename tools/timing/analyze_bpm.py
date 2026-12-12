@@ -529,6 +529,35 @@ MIN_EXACT_PULSE_BEATS = 9
 MIN_SCALED_PULSE_BEATS = 13
 
 
+def rounded_pulse_repetition(stereo, low, high):
+    """Check isolated copies of one hit placed on a fractional sample clock."""
+    import numpy as np
+
+    # Only a complete, silence-separated train can prove this. Keep both
+    # channels of the first hit and account for every intervening frame.
+    if not stereo[0].any() or not stereo[-1].any() or stereo[low - 1].any():
+        return False
+    width = low - first_nonzero_frame(stereo[:low][::-1])
+    hit = stereo[:width]
+    start = intervals = 0
+    lower, upper = low, high
+    while start + width < len(stereo):
+        if np.any(stereo[start + width:start + low]):
+            return False
+        offset = first_nonzero_frame(stereo[start + low:start + high + 1])
+        if offset is None:
+            return False
+        start += low + offset
+        intervals += 1
+        # Each rounded onset must be within half a frame of the same
+        # period measured from the first hit. Reject drift and ambiguous ties.
+        lower = max(lower, (start - .5) / intervals)
+        upper = min(upper, (start + .5) / intervals)
+        if lower >= upper or not np.array_equal(stereo[start:start + width], hit):
+            return False
+    return intervals + 1 >= MIN_EXACT_PULSE_BEATS
+
+
 def exact_pulse_repetition(stereo, beat_seconds, *, bounds=None):
     # Identical source audio every beat cannot identify one phase as a bar start.
     if len(beat_seconds) < MIN_EXACT_PULSE_BEATS:
@@ -567,6 +596,9 @@ def exact_pulse_repetition(stereo, beat_seconds, *, bounds=None):
         high = min(high, (span + 2 * tick) // index)
         if low > high:
             return False
+
+    if rounded_pulse_repetition(stereo, low, high):
+        return True
 
     # Search a prefix at least as long as every candidate lag. The separator
     # is outside the hex alphabet and enforces whole stereo-frame alignment.

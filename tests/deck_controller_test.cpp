@@ -120,7 +120,7 @@ if MODE in ('sleep','await-invalid'):
 if MODE=='flood':sys.stdout.write('x'*200000);sys.stdout.flush();raise SystemExit(0)
 if MODE in ('invalid','await-invalid'):print('invalid');raise SystemExit(0)
 count=(a.frames+191999)//192000
-head=dict(schema=1,recipe='local-chroma-krumhansl-v6',frames=a.frames,sample_rate=48000,channels=2,
+head=dict(schema=1,recipe='local-chroma-krumhansl-v7',frames=a.frames,sample_rate=48000,channels=2,
           pcm_sha256=hashlib.sha256(b).hexdigest(),window_frames=192000,window_count=count)
 if MODE=='hash':head['pcm_sha256']='0'*64
 if MODE=='bool-schema':head['schema']=True
@@ -146,6 +146,10 @@ for i in range(count):
             row.update(status='Ambiguous',reason='competing-keys')
         if MODE in ('flat-unknown','wrong-non-tonal'):
             row.update(status='Unknown',reason='non-tonal',candidates=[])
+        if MODE in ('short-active', 'short-active-candidates', 'short-active-chroma'):
+            row.update(status='Unknown', reason='short-active-span')
+            if MODE!='short-active-chroma':row['chroma']=[0.]*12
+            if MODE!='short-active-candidates':row['candidates']=[]
         if MODE=='competing-good':row['candidates'][0]['correlation']=.55
         if MODE=='weak-estimated':row['candidates'][0]['correlation']=.55
         if MODE in ('single-pitch-ambiguous','single-pitch-weak'):
@@ -2501,13 +2505,19 @@ private slots:
         }
         // Status/reason must follow observable frozen chroma admission,
         // including when callers pass an in-memory map directly to the query.
-        for (const auto* mode : {"sparse-estimated", "flat-estimated", "sparse-competing", "wrong-context",
+        for (const auto* mode : {"short-active-candidates", "short-active-chroma",
+                                 "sparse-estimated", "flat-estimated", "sparse-competing", "wrong-context",
                                  "flat-ambiguous", "matched-competing", "wrong-non-tonal", "weak-estimated",
                                  "single-pitch-weak", "single-pitch-estimated", "root-fifth-weak", "root-fifth-estimated", "dyad-weak", "dyad-estimated"}) {
             fixture.setMode(mode);
             const auto failed = conflux::library::analyzeHarmony(*fixture.pcm, fixture.engine);
             QCOMPARE(failed.status, QString("Failed")); QVERIFY(failed.windows.empty());
         }
+        fixture.setMode("short-active");
+        const auto padded = conflux::library::analyzeHarmony(*fixture.pcm, fixture.engine);
+        const auto* shortSpan = conflux::library::localHarmonyAt(padded, 191999);
+        QVERIFY(shortSpan && shortSpan->status == "Unknown" && shortSpan->reason == "short-active-span");
+        QVERIFY(shortSpan->candidates.empty());
         for (const auto* mode : {"sparse-ambiguous", "flat-unknown", "competing-good", "single-pitch-ambiguous", "root-fifth-ambiguous", "dyad-ambiguous"}) {
             fixture.setMode(mode);
             const auto accepted = conflux::library::analyzeHarmony(*fixture.pcm, fixture.engine);

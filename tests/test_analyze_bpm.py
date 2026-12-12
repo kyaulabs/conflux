@@ -565,6 +565,33 @@ class AnalyzeBpmTest(unittest.TestCase):
                 self.assertEqual(len(gaps), 1)
                 self.assertEqual(bpm.filter_repeated_pulse_downbeats(stereo, beats, bars, gaps), expected)
 
+    def test_identical_hits_on_a_fractional_sample_clock_have_no_bar_phase(self):
+        import numpy as np
+
+        for tempo in (101, 123, 137):
+            with self.subTest(tempo=tempo):
+                marks = [24000 + round(i * 60 * bpm.RATE / tempo) for i in range(24)]
+                beats = [round(frame * bpm.FPS / bpm.RATE) / bpm.FPS for frame in marks]
+                bars = beats[::4]
+                pcm = np.zeros((marks[-1] + 24000, 2), dtype="<f4")
+                for start in marks:
+                    pcm[start:start + 1200] = [.2, -.3]
+                    pcm[start + 2400, 1] = .1
+                self.assertEqual(bpm.filter_repeated_pulse_downbeats(pcm, beats, bars, []), [])
+                for index in (0, 8, 23):
+                    accented = pcm.copy()
+                    accented[marks[index] + 2400, 1] *= 1.01
+                    self.assertEqual(bpm.filter_repeated_pulse_downbeats(accented, beats, bars, []), bars)
+                for extra in (marks[3] + 5000, marks[-1] + 2401):
+                    pickup = pcm.copy()
+                    pickup[extra, 0] = .05
+                    self.assertEqual(bpm.filter_repeated_pulse_downbeats(pickup, beats, bars, []), bars)
+                # Identical waveforms with a displaced last hit no longer
+                # share a single rounded period.
+                tail = pcm[marks[-1]:]
+                tail[:] = np.roll(tail, 2, axis=0)
+                self.assertEqual(bpm.filter_repeated_pulse_downbeats(pcm, beats, bars, []), bars)
+
     def test_short_identical_pulses_withhold_bars_only_with_an_exact_clock(self):
         import numpy as np
 

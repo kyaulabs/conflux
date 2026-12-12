@@ -60,7 +60,8 @@ bool validWindow(const HarmonyWindow& window) noexcept
     if (length < 32768)
         return window.status == "Unknown" && window.reason == "short" && window.candidates.empty() && sum == 0;
     if (sum == 0)
-        return window.status == "Unknown" && window.reason == "silence" && window.candidates.empty();
+        return window.status == "Unknown" && window.candidates.empty() &&
+            (window.reason == "silence" || window.reason == "short-active-span");
     // Check observable frozen recipe admission without treating raw profile
     // correlation as confidence or recomputing features from the source here.
     const double maximum = *std::max_element(window.chroma.begin(), window.chroma.end()), mean = sum / 12;
