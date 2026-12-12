@@ -1354,7 +1354,10 @@ public:
         // same output. Keep its staged PCM and leave transport at its next frame.
         const bool repeated = canReplay && clock.nsec && self.lastPublication_ &&
             sameGraphBlock(self.lastPublication_->clock, clock);
-        if (!repeated && !unclockedHandoff) self.lastPublication_.reset();
+        // A clockless handoff returns empty buffers. Keep both the stamp
+        // and its staged samples intact in case the old cycle is retried.
+        const bool freshPublication = !repeated && !unclockedHandoff;
+        if (freshPublication) self.lastPublication_.reset();
 
         self.tap_.beginBlock();
         if (position && clock.rateNum)
@@ -1383,7 +1386,7 @@ public:
                 }
                 mapped[index] = static_cast<float*>(plane.data);
                 valid[index] = true;
-                if (!repeated) std::fill_n(outputs[index], frames, 0.F);
+                if (freshPublication) std::fill_n(outputs[index], frames, 0.F);
             }
         }
         // Missing buffers in a superseded callback cannot establish a route fault.
@@ -1398,21 +1401,26 @@ public:
         // renegotiates the quantum. One missing block uses the allowance
         // until the required buffers are seen again.
         const bool readyForQuantum = !expiredDuringAcquire && durationValid && rateValid && self.ready();
-        const bool changingQuantum = readyForQuantum &&
-            self.lastUsableQuantum_ && self.lastUsableQuantum_ != frames;
         // Count missing buffers by graph block. A callback can retry a block
         // that was already published or one that is still missing its pair.
         const bool sameMasterMiss = canReplay && clock.nsec && self.masterMissedBlock_ &&
             sameGraphBlock(*self.masterMissedBlock_, clock);
+        // A short master buffer can recur until this resize block renders.
+        // A different block cannot borrow its resize allowance.
+        const bool changingQuantum = readyForQuantum && (!self.masterMissedBlock_ || sameMasterMiss) &&
+            self.lastUsableQuantum_ && self.lastUsableQuantum_ != frames;
         const bool retryMaster = readyForQuantum && !masterValid &&
             (!self.masterMissedBlock_ || repeated || sameMasterMiss) &&
             self.playbackInitialized_.load(std::memory_order_acquire) &&
             (!buffers[0] || valid[0]) && (!buffers[1] || valid[1]);
         const bool duplicateMasterMiss = retryMaster && (repeated || sameMasterMiss);
         if (readyForQuantum && !repeated) {
-            if (masterValid) self.masterMissedBlock_.reset();
-            else self.masterMissedBlock_ = clock;
-            self.lastUsableQuantum_ = masterValid && (!cue || cueValid) ? frames : 0;
+            if (masterValid) {
+                self.masterMissedBlock_.reset();
+                self.lastUsableQuantum_ = !cue || cueValid ? frames : 0;
+            } else {
+                self.masterMissedBlock_ = clock;
+            }
         }
         if (cue && self.ready() && rateValid && masterValid && !cueValid) {
             // A paused link may become active before its first usable pair.
@@ -1432,7 +1440,6 @@ public:
             if (!repeated) self.cueMissedBlock_ = true;
             cue = false;
         }
-        if (cue && cueValid && !repeated) self.cueMissedBlock_ = false;
         // A recoverable cue miss may be followed by a complete retry of
         // this stamp. Stage its full stereo PCM even without mapped ports.
         bool stageCue = canReplay && acquireCue && self.cueActivationOpen(cueStateAtEntry);
@@ -1617,7 +1624,9 @@ public:
         if (!expired && (!renderedPlayback || (masterValid && self.ready()))) {
             // Publish neither channel when its stereo partner is missing.
             const bool publishMaster = queuedChunks[0] && queuedChunks[1];
-            const bool publishCue = queuedChunks[2] && queuedChunks[3] &&
+            // A missing master pair leaves the renderer idle. Do not publish
+            // the pre-cleared cue buffers as a block of prefader audio.
+            const bool publishCue = publishMaster && queuedChunks[2] && queuedChunks[3] &&
                 (copyCue || !renderedPlayback) && cueOpen && self.cueActivationOpen(cueStateAtEntry);
             for (std::size_t index = 0; index < queuedChunks.size(); ++index) {
                 if (index < 2 ? publishMaster : publishCue) {
@@ -1637,14 +1646,15 @@ public:
                 publishedSamples = false;
             }
         }
-        // Readiness needs a complete cue block from this activation that
-        // survived the final graph-clock check.
-        const bool establishingCue = !(cueStateAtEntry & cuePublished) &&
-            (rendered == frames || (resumed && self.retained_.includesCue));
-        if (copyCue && !expired && (repeated || establishingCue) &&
+        // Rearm the one-block allowance only after publishing a complete
+        // stereo cue. Mapped ports alone can mask alternating master/cue
+        // misses or a render that expired before publication.
+        const bool confirmCue = !(cueStateAtEntry & cuePublished) || self.cueMissedBlock_;
+        if (copyCue && !expired && (repeated || (confirmCue && (rendered == frames || resumed))) &&
             std::ranges::all_of(queuedChunks, [](const auto* chunk) { return chunk && chunk->size; })) {
-            if (repeated) self.cueMissedBlock_ = false;
-            if (cueStateAtEntry & cueActive) {
+            self.cueMissedBlock_ = false;
+            if (repeated) self.lastUsableQuantum_ = frames;
+            if ((cueStateAtEntry & cueActive) && !(cueStateAtEntry & cuePublished)) {
                 auto expected = cueStateAtEntry;
                 self.cueReadiness_.compare_exchange_strong(expected, cueStateAtEntry | cuePublished,
                     std::memory_order_release, std::memory_order_relaxed);
