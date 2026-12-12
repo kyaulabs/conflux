@@ -993,7 +993,7 @@ private slots:
             const auto engine = stemEngine(directory.path(), "vocal-activity");
             using enum VocalActivity;
             struct Interval { float vocals, backing; VocalActivity expected; };
-            constexpr std::array<Interval, 23> intervals{{
+            constexpr std::array<Interval, 42> intervals{{
                 {.0005F, .125F, Inactive}, {.0005F, .125F, Inactive}, {.23F, .125F, Inactive},
                 {.0005F, .125F, Unknown}, {.0135F, .125F, Unknown}, {.0135F, .125F, Unknown},
                 {.0135F, .125F, Unknown}, {.2F, .125F, Active}, {.2F, .125F, Active},
@@ -1003,7 +1003,19 @@ private slots:
                 {.01F, .125F, Inactive}, {.0001F, 0.F, Inactive}, {.1F, .1F, Inactive},
                 {.01F, .125F, Inactive}, {.0001F, 0.F, Inactive},
                 {.01F, .125F, Inactive}, {.01F, .125F, Inactive}, {.01F, .125F, Inactive},
-                {.1F, .1F, Active}, {.1F, .1F, Active}, {.1F, .1F, Active}
+                {.1F, .1F, Active}, {.1F, .1F, Active}, {.1F, .1F, Active},
+                // An isolated burst before silence must not pull a later entry
+                // into the silent window. Bridge the same gap inside a vocal.
+                {0.F, .1F, Inactive}, {0.F, .1F, Inactive}, {0.F, .1F, Inactive},
+                {.1F, .1F, Inactive}, {0.F, 0.F, Inactive},
+                {.1F, .1F, Active}, {.1F, .1F, Active}, {.1F, .1F, Active},
+                {0.F, 0.F, Active},
+                {.1F, .1F, Active}, {.1F, .1F, Active}, {.1F, .1F, Active},
+                // At the end, an uncertain window cannot supply the third
+                // active interval required for an entry.
+                {0.F, .1F, Inactive}, {0.F, .1F, Inactive}, {0.F, .1F, Inactive},
+                {.1F, .1F, Unknown}, {.0135F, .125F, Unknown},
+                {.1F, .1F, Active}, {.1F, .1F, Active}
             }};
             constexpr int inputWindowFrames = 8820; // A fifth of a second at 44.1 kHz.
             for (const auto gainDb : {-12, 0, 12}) {
@@ -1031,7 +1043,7 @@ private slots:
                 QVERIFY(cached.has_value() && cached->cacheHit);
                 for (const auto* candidate : {&bank, &*cached}) {
                     QVERIFY(candidate->stems[3].frames() > 9600 * intervals.size());
-                    QCOMPARE(candidate->vocalActivity.entryFrames(), (std::vector<std::uint64_t>{20 * 9600}));
+                    QCOMPARE(candidate->vocalActivity.entryFrames(), (std::vector<std::uint64_t>{20 * 9600, 28 * 9600}));
                     for (std::size_t i = 0; i < intervals.size(); ++i) {
                         const auto atStart = candidate->vocalActivity.at(i * 9600);
                         if (atStart != intervals[i].expected)

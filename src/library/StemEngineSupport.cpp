@@ -101,8 +101,12 @@ VocalActivityMap classifyVocalActivity(const std::array<std::vector<double>, 4>&
             // gaps and instrumental bleed can jointly promote a brief burst.
             margins[j] = std::min(vocalDb - db(instrumental) + 18., vocalDb + 55.);
         }
+        const auto current = margins[1];
         std::ranges::sort(margins);
-        const auto margin = margins[1];
+        // Smoothing may bridge a dropout inside a vocal, but the first
+        // active window is a cue target and needs its own vocal evidence.
+        const bool continuing = !map.windows.empty() && map.windows.back() == VocalActivity::Active;
+        const auto margin = margins[1] > 2. && !continuing ? current : margins[1];
         auto state = VocalActivity::Unknown;
         if (margin < -2.) state = VocalActivity::Inactive;
         if (margin > 2.) state = VocalActivity::Active;
