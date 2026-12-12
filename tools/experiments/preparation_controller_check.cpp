@@ -1202,8 +1202,32 @@ void runScratchController(const std::filesystem::path& output, const QString& a,
                 "End restores the paused linear cursor at actual scratch position and revokes the old token");
         note("paused-End");
 
-        controller.setPlaying(0, true);
-        wait([&] { return healthy().playing[0]; }, "Scratch target did not acknowledge Play");
+        // All three calls occur before the next controller poll. The display
+        // still shows the old cue when the second tap arrives.
+        require(controller.hotCue(0, 0) && controller.hotCue(0, 1), "Two paused hot cues are admitted");
+        wait([&] { const auto state = healthy(); return state.hotCues[0].set[0] && state.hotCues[0].set[1]; },
+             "Scratch hot cues were not acknowledged");
+        const auto clearToken = begin();
+        const auto beforeClear = healthy();
+        const auto clearCommands = controller.submittedCommands();
+        require(controller.clearHotCue(0, 0), "Deleting a point cue during scratch is allowed");
+        const bool retapped = controller.hotCue(0, 0);
+        require(controller.endScratch(0, clearToken), "Retapping a deleted cue must preserve scratch release");
+        require(!retapped && controller.submittedCommands() == clearCommands + 2,
+                "An empty pad cannot capture a point during scratch, even before the clear is acknowledged");
+        wait([&] { const auto state = controller.audioState(); return !state.scratch[0].active && !state.hotCues[0].set[0]; },
+             "Deleting and retapping a cue stranded native scratch");
+        require(controller.hotCue(0, 0), "The deleted pad can be set again after scratch ends");
+        wait([&] { return healthy().hotCues[0].set[0]; }, "Recapturing the deleted point failed");
+        require(!healthy().playing[0], "A cleared pad captures the paused position without starting playback");
+        peerAdvanced(beforeClear, healthy()); note("clear-retap-released");
+
+        const auto recallToken = begin();
+        require(controller.clearHotCue(0, 1) && controller.hotCue(0, 0) && !controller.endScratch(0, recallToken),
+                "Clearing another pad leaves stored recall in charge of ending scratch");
+        wait([&] { const auto state = healthy(); return !state.scratch[0].active && state.playing[0] && !state.hotCues[0].set[1]; },
+             "Stored recall did not take over playback after clearing another pad");
+        note("other-pad-recalled");
         const auto playingToken = begin();
         const auto playingHeld = healthy();
         const auto submitted = controller.submittedCommands();

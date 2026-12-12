@@ -111,10 +111,10 @@ class ProtocolTest(unittest.TestCase):
                              {port: completed.get_tensor.return_value.data})
             completed.cancel.assert_not_called()
 
-            def cancel_during_wait(request_id):
+            def cancel_during_wait(request_id, *, ready=False):
                 def wait(_timeout):
                     os.write(writer, request_id.to_bytes(8, "little"))
-                    return False
+                    return ready
                 return wait
 
             cancelled = Mock()
@@ -129,6 +129,17 @@ class ProtocolTest(unittest.TestCase):
             cancelled.wait.side_effect = RuntimeError("unexpected model error")
             with self.assertRaisesRegex(RuntimeError, "unexpected model error"):
                 cancellable_infer(cancelled, reader, 4, inputs, {"audio": port})
+
+            finished = Mock()
+            finished.wait_for.side_effect = cancel_during_wait(5, ready=True)
+            self.assertIsNone(cancellable_infer(finished, reader, 5, inputs, {"audio": port}))
+            finished.cancel.assert_not_called()
+            finished.get_tensor.assert_not_called()
+
+            # A late duplicate for request 5 must not discard request 6.
+            self.assertEqual(cancellable_infer(finished, reader, 6, inputs, {"audio": port}),
+                             {port: finished.get_tensor.return_value.data})
+            finished.cancel.assert_not_called()
 
     def test_cancelled_request_skips_reading_and_transforming_audio(self):
         infer = MODULE["infer"]
