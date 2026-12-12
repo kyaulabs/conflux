@@ -502,10 +502,17 @@ public:
     { calls.append(QVariantMap{{"action", "tempo"}, {"deck", deck}, {"value", percent}}); }
     Q_INVOKABLE void setTempoBpm(int deck, double bpm, bool relative = false)
     { calls.append(QVariantMap{{"action", relative ? "tempoBpmStep" : "tempoBpm"}, {"deck", deck}, {"value", bpm}}); }
-    Q_INVOKABLE void setBpmOverride(int deck, double bpm)
-    { calls.append(QVariantMap{{"action", "bpmOverride"}, {"deck", deck}, {"value", bpm}}); }
-    Q_INVOKABLE void clearBpmOverride(int deck)
-    { calls.append(QVariantMap{{"action", "bpmAutomatic"}, {"deck", deck}}); }
+    bool acceptBpmEdit = true;
+    Q_INVOKABLE bool setBpmOverride(int deck, double bpm)
+    {
+        calls.append(QVariantMap{{"action", "bpmOverride"}, {"deck", deck}, {"value", bpm}});
+        return acceptBpmEdit;
+    }
+    Q_INVOKABLE bool clearBpmOverride(int deck)
+    {
+        calls.append(QVariantMap{{"action", "bpmAutomatic"}, {"deck", deck}});
+        return acceptBpmEdit;
+    }
     Q_INVOKABLE void toggleMasterTempo(int deck)
     { calls.append(QVariantMap{{"action", "masterTempo"}, {"deck", deck}}); }
     Q_INVOKABLE void resetTempo(int deck)
@@ -5974,6 +5981,49 @@ private slots:
             QTRY_VERIFY(!reference->isEnabled());
         }
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
+    }
+
+    void bpmEditorRetainsRejectedEditWhileOtherDeckPrepares()
+    {
+        ui_->endpoint.loadState(0);
+        auto manual = UiEndpoint::bpmState(128);
+        manual["manual"] = true;
+        ui_->endpoint.snapshotBpm(0, manual);
+        auto* reference = ui_->item("deck0BpmReference");
+        QVERIFY(reference);
+        for (bool clear : {false, true}) {
+            ui_->endpoint.setPreparation("Preparing", 1);
+            ui_->endpoint.acceptBpmEdit = false;
+            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(reference));
+            auto* popup = ui_->object("deck0BpmEditor");
+            QVERIFY(popup);
+            QTRY_VERIFY(popup->property("opened").toBool());
+            auto* input = ui_->item("deck0BpmInput");
+            auto* automatic = ui_->item("deck0BpmAutomatic");
+            QVERIFY(input && automatic);
+            QVERIFY(input->setProperty("text", QStringLiteral("137.4")));
+            const auto submit = [&] {
+                if (clear)
+                    QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(automatic));
+                else {
+                    input->forceActiveFocus();
+                    QTest::keyClick(ui_->window, Qt::Key_Return);
+                }
+            };
+            const auto before = ui_->endpoint.calls.size();
+            submit();
+            QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
+            QVERIFY(popup->property("opened").toBool());
+            QCOMPARE(input->property("text").toString(), QStringLiteral("137.4"));
+            ui_->endpoint.setPreparation("Complete", 1);
+            ui_->endpoint.acceptBpmEdit = true;
+            submit();
+            QTRY_VERIFY(!popup->property("visible").toBool());
+            QCOMPARE(ui_->endpoint.calls.size(), before + 2);
+            QCOMPARE(ui_->endpoint.calls.last(), ui_->endpoint.calls.at(before));
+            verifyCueCall(before, clear ? "bpmAutomatic" : "bpmOverride", 0);
+            if (!clear) QCOMPARE(ui_->endpoint.calls.last().toMap()["value"].toDouble(), 137.4);
+        }
     }
 
     void bpmEditorDoesNotTransferDraftAcrossAtomicSourceReplacement()

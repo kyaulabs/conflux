@@ -2647,23 +2647,23 @@ void DeckController::setTempoBpm(int deck, double bpm, bool relative)
     setTempoPercent(deck, *percent, relative);
 }
 
-void DeckController::setBpmOverride(int deck, double bpm)
+bool DeckController::setBpmOverride(int deck, double bpm)
 {
     if (closing_ || deck < 0 || deck >= int(clips_.size()) || !clips_[deck] || replacing_[deck] ||
         !std::isfinite(bpm) || bpm < 20. || bpm > 400.) {
         fail("Original BPM must be between 20 and 400 for a loaded track.");
-        return;
+        return false;
     }
-    updateBpmOverride(deck, bpm);
+    return updateBpmOverride(deck, bpm);
 }
 
-void DeckController::clearBpmOverride(int deck)
+bool DeckController::clearBpmOverride(int deck)
 {
     if (closing_ || deck < 0 || deck >= int(clips_.size()) || !clips_[deck] || replacing_[deck]) {
         fail("Load a track before selecting automatic BPM.");
-        return;
+        return false;
     }
-    updateBpmOverride(deck, std::nullopt);
+    return updateBpmOverride(deck, std::nullopt);
 }
 
 const library::LibraryTrack* DeckController::cataloguedDeck(std::size_t deck) const
@@ -2685,7 +2685,7 @@ void DeckController::setDeckSource(std::size_t deck, const QString& sourceId)
     bpmOverrides_[deck] = track ? track->manualBpm : std::nullopt;
 }
 
-void DeckController::updateBpmOverride(int deck, std::optional<double> bpm)
+bool DeckController::updateBpmOverride(int deck, std::optional<double> bpm)
 {
     // A BPM reference is source metadata. The acknowledged audio ratio still
     // governs playback, and ad-hoc tracks can use a temporary deck reference.
@@ -2693,11 +2693,11 @@ void DeckController::updateBpmOverride(int deck, std::optional<double> bpm)
     if (!track) {
         bpmOverrides_[deck] = bpm;
         notifyStateChanged();
-        return;
+        return true;
     }
     if (busy_) {
         fail("Wait for the current operation to finish before saving BPM.");
-        return;
+        return false;
     }
     const auto sourceId = track->sourceSha256;
     const auto frames = track->frames;
@@ -2715,6 +2715,7 @@ void DeckController::updateBpmOverride(int deck, std::optional<double> bpm)
         catch (...) { return {{}, "Cannot save the reference BPM.", true}; }
     }));
     notifyStateChanged();
+    return true;
 }
 
 void DeckController::toggleMasterTempo(int deck)

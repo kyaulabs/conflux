@@ -124,8 +124,9 @@ public:
     // Source-relative estimate from the installed, verified prepared vocal leaf.
     Q_INVOKABLE QString vocalActivityAt(int deck, qulonglong sourceFrame) const;
     Q_INVOKABLE void setTempoBpm(int deck, double bpm, bool relative = false);
-    Q_INVOKABLE void setBpmOverride(int deck, double bpm);
-    Q_INVOKABLE void clearBpmOverride(int deck);
+    // True means applied locally or accepted for asynchronous library saving.
+    Q_INVOKABLE bool setBpmOverride(int deck, double bpm);
+    Q_INVOKABLE bool clearBpmOverride(int deck);
     Q_INVOKABLE void toggleMasterTempo(int deck);
     Q_INVOKABLE void resetTempo(int deck);
     Q_INVOKABLE void setCueGain(double gain, bool relative = false);
@@ -267,7 +268,7 @@ private:
     void catalogFinished();
     const library::LibraryTrack* cataloguedDeck(std::size_t deck) const;
     void setDeckSource(std::size_t deck, const QString& sourceId);
-    void updateBpmOverride(int deck, std::optional<double> bpm);
+    bool updateBpmOverride(int deck, std::optional<double> bpm);
     QString deckCueUnavailable(int deck, bool saving) const;
     QVariantMap savedDeckCue(std::size_t deck) const;
     void beginPreparation(int deck, const QUrl& url, bool importOnly,
