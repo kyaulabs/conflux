@@ -263,6 +263,38 @@ class HarmonyWorkerTest(unittest.TestCase):
                 self.assertEqual((rows[0]['candidates'][0]['tonic'],
                                   rows[0]['candidates'][0]['mode']), (0, 'Major'))
 
+    def test_edge_silence_cannot_complete_a_short_chord(self):
+        # An octave-doubled C major chord is too short on its own. Stereo
+        # zeros before or after it cannot supply the missing tonal evidence.
+        length = h.RATE // 5
+        time = np.arange(length) / h.RATE
+        chord = .03 * sum(np.sin(2 * np.pi * 440 * 2**((note - 69) / 12) * time)
+                          for note in (48, 52, 55, 60))
+        fade = np.linspace(0, 1, 240)
+        chord[:240] *= fade
+        chord[-240:] *= fade[::-1]
+        clip = np.column_stack((chord, .7 * chord)).astype('<f4')
+        self.assertEqual(records(clip)[1][0]['reason'], 'short')
+        for offset in (0, (h.WINDOW - length) // 2, h.WINDOW - length):
+            with self.subTest(offset=offset):
+                pcm = np.full((h.WINDOW, 2), -0., dtype='<f4')
+                pcm[offset:offset + length] = clip
+                _, (row,), _ = records(pcm)
+                self.assertEqual((row['first_frame'], row['end_frame']), (0, h.WINDOW))
+                self.assertEqual((row['status'], row['reason']), ('Unknown', 'short-active-span'))
+                self.assertEqual(row['candidates'], [])
+
+    def test_active_span_includes_both_channels_and_internal_rests(self):
+        # Exactly one FFT from first to last sample. Neither channel alone
+        # spans the interval, and the middle is digitally silent.
+        pcm = np.zeros((h.WINDOW, 2), dtype='<f4')
+        pcm[100, 0] = 1e-12
+        pcm[100 + h.FFT - 1, 1] = -1e-12
+        self.assertNotEqual(records(pcm)[1][0]['reason'], 'short-active-span')
+        pcm[100, 0] = 0.
+        pcm[101, 0] = 1e-12
+        self.assertEqual(records(pcm)[1][0]['reason'], 'short-active-span')
+
     def test_one_silent_frame_does_not_double_weight_the_final_chord(self):
         length = h.FFT + h.HOP
         time = np.arange(length // 2) / h.RATE
