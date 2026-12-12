@@ -658,7 +658,7 @@ def filter_repeated_pulse_downbeats(stereo, beats, downbeats, gaps, *, signal_bo
     return [time for time in downbeats if time not in rejected]
 
 
-def short_steady_period(beat_frames):
+def short_steady_period(beat_frames, *, allow_jitter=False):
     # The rounded endpoints of a valid constant clock differ from their
     # underlying separation by at most one model tick. Intersect the period
     # ranges from every pair, with a fixed bound on short-track work.
@@ -667,6 +667,16 @@ def short_steady_period(beat_frames):
     tick = RATE // FPS
     if any((frame - beat_frames[0]) % tick for frame in beat_frames[1:]):
         return None
+    if allow_jitter:
+        # A fractional period rounds to at most two adjacent tick counts.
+        # Require two complete eight-interval groups before allowing each
+        # detected beat up to a tick of phase error instead of half a tick.
+        if len(beat_frames) < 17:
+            return None
+        gaps = [right - left for left, right in pairwise(beat_frames)]
+        if max(gaps) - min(gaps) != tick:
+            return None
+        tick *= 2
     low, high = RATE * 15 // 100, RATE * 3
     for index, start in enumerate(beat_frames[:-1]):
         for count, end in enumerate(beat_frames[index + 1:], 1):
@@ -772,6 +782,8 @@ def summarize_beats(seconds, frames, gap_starts=(), *, silent_cores=()):
     steady = steady_tempo_period(summary_periods, statistics.median(measured), len(measured))
     if steady is None and len(measured) == len(periods) and summary_periods == periods:
         steady = short_steady_period(beat_frames)
+        if steady is None:
+            steady = short_steady_period(beat_frames, allow_jitter=True)
     summary = 60 * RATE / steady if steady is not None else statistics.median(60 * RATE / period for period in measured)
     return round(summary, 1), len(beat_frames)
 
