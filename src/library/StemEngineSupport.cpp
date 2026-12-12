@@ -90,19 +90,27 @@ VocalActivityMap classifyVocalActivity(const std::array<std::vector<double>, 4>&
     const auto db = [](double power) { return 10. * std::log10(std::max(power, 1e-12)); };
     VocalActivityMap map;
     map.windows.reserve(vocals.size());
+    const auto evidence = [&](std::size_t window) {
+        const auto vocalDb = db(vocals[window]);
+        const auto instrumental = drums[window] + bass[window] + other[window];
+        // Require both thresholds in the same interval. Otherwise quiet
+        // gaps and instrumental bleed can jointly promote a brief burst.
+        return std::min(vocalDb - db(instrumental) + 18., vocalDb + 55.);
+    };
     for (std::size_t i = 0; i < vocals.size(); ++i) {
-        const std::array neighbors{i == 0 ? i : i - 1, i, std::min(i + 1, vocals.size() - 1)};
-        std::array<double, 3> margins;
-        for (std::size_t j = 0; j < neighbors.size(); ++j) {
-            const auto window = neighbors[j];
-            const auto vocalDb = db(vocals[window]);
-            const auto instrumental = drums[window] + bass[window] + other[window];
-            // Require both thresholds in the same interval. Otherwise quiet
-            // gaps and instrumental bleed can jointly promote a brief burst.
-            margins[j] = std::min(vocalDb - db(instrumental) + 18., vocalDb + 55.);
-        }
+        const auto current = evidence(i);
+        std::array margins{evidence(i == 0 ? i : i - 1), current, evidence(std::min(i + 1, vocals.size() - 1))};
         std::ranges::sort(margins);
-        const auto margin = margins[1];
+        // An active median around an uncertain center requires both neighbors
+        // to be active. Keep that earlier onset only after three supported windows.
+        if (margins[1] > 2. && current >= -2. && current <= 2. &&
+            !map.windows.empty() && map.windows.back() == VocalActivity::Unknown &&
+            i + 3 < vocals.size() && evidence(i + 2) > 2. && evidence(i + 3) > 2.)
+            map.windows.back() = VocalActivity::Active;
+        // Smoothing may bridge a dropout inside a vocal, but the first
+        // active window is a cue target and needs its own vocal evidence.
+        const bool continuing = !map.windows.empty() && map.windows.back() == VocalActivity::Active;
+        const auto margin = margins[1] > 2. && !continuing ? current : margins[1];
         auto state = VocalActivity::Unknown;
         if (margin < -2.) state = VocalActivity::Inactive;
         if (margin > 2.) state = VocalActivity::Active;
