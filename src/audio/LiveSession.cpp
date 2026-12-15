@@ -1236,8 +1236,9 @@ public:
         std::array<std::array<bool, RenderCore::HotCues::count>, RenderCore::deckCount> pads;
         for (std::size_t deck = 0; deck < pads.size(); ++deck)
             pads[deck] = renderer_.hotCues(deck).set;
-        // Compact the snapshot only. Transport edits need a fresh block.
-        // Keep mix and point edits queued until the next fresh render.
+        // Compact the snapshot only. Jumps and playback changes need a
+        // fresh block. Mix, tempo and point edits leave the current cursor
+        // in place and can wait until the next render.
         for (const auto& command : queued) {
             if (hasObsoleteSourceBinding(command)) {
                 retiredReleases += acknowledgeRetiredScratchRelease(command);
@@ -1261,6 +1262,10 @@ public:
                 }
                 deferBatch = true;
                 break;
+            case Type::LoopIn:
+            case Type::TempoPercent:
+            case Type::MasterTempo:
+            case Type::TempoReset:
             case Type::StemGain:
             case Type::DeckGain:
             case Type::MasterGain:
