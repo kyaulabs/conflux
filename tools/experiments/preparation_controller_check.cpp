@@ -1197,9 +1197,13 @@ void runScratchController(const std::filesystem::path& output, const QString& a,
             {"applied", qint64(state.applied)}, {"submitted", qint64(controller.submittedCommands())},
             {"scratch", QJsonObject::fromVariantMap(controller.decks()[0].toMap()["scratch"].toMap())}});
     };
+    const auto scratchBusy = [&](int deck) {
+        return controller.decks()[deck].toMap()["scratch"].toMap()["busy"].toBool();
+    };
     auto begin = [&] {
         const auto token = controller.beginScratch(0);
         require(!token.isEmpty(), "Prepared scratch Begin is admitted through the actual controller");
+        require(scratchBusy(0) && !scratchBusy(1), "Only the held deck blocks mode changes before the audio acknowledgement");
         const auto nativeToken = token.toULongLong(nullptr, 16);
         wait([&] { const auto state = healthy(); return state.scratch[0].active && !state.scratch[0].pending &&
                           state.scratch[0].scratchToken == nativeToken; }, "Scratch Begin did not receive its matching native acknowledgement");
@@ -1229,8 +1233,10 @@ void runScratchController(const std::filesystem::path& output, const QString& a,
                 "Paused scratch consumes bounded requested motion without changing play state");
         note("paused-moved");
         require(controller.endScratch(0, pausedToken), "Paused scratch End is admitted once");
+        require(scratchBusy(0), "The held deck stays busy until the audio owner acknowledges release");
         wait([&] { return !healthy().scratch[0].active; }, "Paused scratch End was not acknowledged");
         const auto pausedEnd = healthy();
+        require(!scratchBusy(0), "The deck accepts mode changes after the scratch release is acknowledged");
         require(!pausedEnd.playing[0] && pausedEnd.sourceFrame[0] == std::uint64_t(std::floor(pausedEnd.scratch[0].position)) &&
                 !controller.endScratch(0, pausedToken) && !controller.moveScratch(0, pausedToken, 1920),
                 "End restores the paused linear cursor at actual scratch position and revokes the old token");
