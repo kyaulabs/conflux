@@ -138,6 +138,7 @@ class NativeRuntime:
                 self._cleanup.callback(self.process.stderr.close)
             self._cleanup.callback(self.process.stdout.close)
             self._cleanup.callback(self.process.stdin.close)
+            self._cleanup.callback(self._flush_diagnostics)
             self._cleanup.callback(self._close_process)
             self.selector = selectors.DefaultSelector()
             self._cleanup.callback(self.selector.close)
@@ -145,6 +146,9 @@ class NativeRuntime:
             if max_stderr_bytes is not None:
                 self.selector.register(self.process.stderr, selectors.EVENT_READ)
             self.buffer = bytearray()
+            # Run before closing the selector. The earlier cleanup callbacks
+            # still own termination and reaping if this step fails.
+            self._cleanup.callback(self._quit_idle)
         except BaseException:
             # Cleanup failures must not replace the original startup error.
             with suppress(Exception):
@@ -157,6 +161,10 @@ class NativeRuntime:
         for name in ("input.f32", "output.f32", "runtime.stderr"):
             (self.root / name).unlink(missing_ok=True)
         self.root.rmdir()
+
+    def _retain_stderr(self, data):
+        self._stderr_tail.extend(data)
+        del self._stderr_tail[:-self.max_stderr_bytes]
 
     def _flush_diagnostics(self):
         if self.max_stderr_bytes is not None and not self.stderr.closed:
@@ -183,8 +191,7 @@ class NativeRuntime:
                 data = os.read(key.fileobj.fileno(), 4096)
                 if key.fileobj is self.process.stderr:
                     if data:
-                        self._stderr_tail.extend(data)
-                        del self._stderr_tail[:-self.max_stderr_bytes]
+                        self._retain_stderr(data)
                     else:
                         self.selector.unregister(key.fileobj)
                 elif not data:
@@ -302,18 +309,32 @@ class NativeRuntime:
         except ProcessLookupError:
             pass
 
+    def _quit_idle(self):
+        # Only a validated handshake or reply leaves an idle worker.
+        if not self._idle or self.process.poll() is not None:
+            return
+        self._idle = False
+        quit_request = b'{"command":"quit"}\n'
+        with suppress(OSError, subprocess.TimeoutExpired):
+            if self.process.stdin.write(quit_request) != len(quit_request):
+                return
+            # A final log or reply can fill a pipe before the child exits.
+            # Drain both within the same deadline, retaining only bounded stderr.
+            deadline = time.monotonic() + 0.5
+            while self.selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                for key, _ in self.selector.select(remaining):
+                    data = os.read(key.fd, 4096)
+                    if not data:
+                        self.selector.unregister(key.fileobj)
+                    elif key.fileobj is self.process.stderr:
+                        self._retain_stderr(data)
+            self.process.wait(timeout=max(0, deadline - time.monotonic()))
+
     def _close_process(self):
         if self.process.poll() is None:
-            if self._idle:
-                # Only a validated handshake or reply leaves an idle worker.
-                # Give native teardown a bounded chance to complete.
-                self._idle = False
-                quit_request = b'{"command":"quit"}\n'
-                with suppress(OSError, subprocess.TimeoutExpired):
-                    if self.process.stdin.write(quit_request) == len(quit_request):
-                        self.process.wait(timeout=0.5)
-                        self._process_reaped = True
-                        return
             self.abort()
         self.process.wait(timeout=2)
         self._process_reaped = True
@@ -330,10 +351,7 @@ class NativeRuntime:
             self._closed = True
             return
         try:
-            try:
-                self._flush_diagnostics()
-            finally:
-                self._cleanup.close()
+            self._cleanup.close()
         except BaseException:
             self._close_failed = True
             raise

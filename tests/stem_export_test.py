@@ -514,6 +514,42 @@ class NativeBoundedDiagnosticsTest(unittest.TestCase):
         with self.assertRaises(ChildProcessError):
             os.waitpid(pid, os.WNOHANG)
 
+    def test_idle_quit_drains_both_pipes_and_retains_bounded_diagnostics(self):
+        runtime = self.runtime(
+            "import json, sys\n"
+            "print(" + repr(json.dumps(ready("cpu"))) + ", flush=True)\n"
+            "assert json.loads(sys.stdin.readline()) == {'command': 'quit'}\n"
+            "sys.stderr.buffer.write(b'x' * 1048576 + b'last line')\n"
+            "sys.stderr.flush()\n"
+            "sys.stdout.buffer.write(b' ' * 1048576)\n"
+            "sys.stdout.flush()\n"
+        )
+        runtime.start()
+        runtime.close()
+        self.assertEqual(runtime.shutdown_result, {"exit_code": 0, "kill_requested": False})
+        self.assertEqual(runtime._stderr_tail, b'x' * (4096 - len(b'last line')) + b'last line')
+        self.assertFalse(runtime.root.exists())
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(runtime.process.pid, os.WNOHANG)
+
+    def test_noisy_quit_cannot_extend_the_shutdown_deadline(self):
+        runtime = self.runtime(
+            "import json, os, sys, time\n"
+            "print(" + repr(json.dumps(ready("cpu"))) + ", flush=True)\n"
+            "assert json.loads(sys.stdin.readline()) == {'command': 'quit'}\n"
+            "deadline = time.monotonic() + 5\n"
+            "while time.monotonic() < deadline:\n"
+            "    os.write(2, b'x' * 4096)\n"
+            "    time.sleep(.002)\n"
+        )
+        runtime.start()
+        began = time.monotonic()
+        runtime.close()
+        self.assertLess(time.monotonic() - began, 2.5)
+        self.assertEqual(runtime.shutdown_result, {"signal": signal.SIGKILL, "kill_requested": True})
+        self.assertEqual(runtime._stderr_tail, b'x' * 4096)
+        self.assertFalse(runtime.root.exists())
+
     def test_unresponsive_idle_quit_is_terminated_and_reaped(self):
         marker = self.root / "quit"
         runtime = self.runtime(
