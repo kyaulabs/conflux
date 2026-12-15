@@ -31,6 +31,10 @@ private = install / "lib/conflux"
 for target in ("conflux", "conflux-audio-probe"):
     dependencies = subprocess.check_output(["ldd", install / "bin" / target], text=True)
     for name in ("libsamplerate.so.0", "librubberband.so.3"):
+        # The probe decodes and resamples audio but never uses Master Tempo.
+        # --as-needed can omit Rubber Band. Verify its path whenever present.
+        if target == "conflux-audio-probe" and name == "librubberband.so.3" and name not in dependencies:
+            continue
         paths = re.findall(rf"(?m)^\s*{re.escape(name)}\s+=> (.+?)\s+\(0x[0-9a-f]+\)$", dependencies)
         if len(paths) != 1 or Path(paths[0]).resolve() != (private / name).resolve(strict=True):
             raise SystemExit(f"{target} did not load its packaged {name}")
