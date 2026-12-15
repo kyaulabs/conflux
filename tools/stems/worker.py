@@ -805,6 +805,9 @@ class StemWorker:
             self._generation += 1
             # A completed target can still serve a return seek within this source.
             if action != "seek":
+                # A seek can reuse a matching in-flight window. A new load
+                # or explicit cancel invalidates the entire source generation.
+                self._cancel_pending_locked()
                 self._source_generation = self._generation
                 if self._finalized_hops is not None:
                     self._finalized_hops.clear()
@@ -897,6 +900,13 @@ class StemWorker:
                     return None
                 self._condition.wait(remaining)
 
+    def _cancel_pending_locked(self):
+        pending = self._pending_inference
+        cancel = getattr(self._native, "cancel_inference", None)
+        if cancel is not None and pending is not None and not pending.future.done():
+            with suppress(OSError):
+                cancel(pending.event["request_id"])
+
     def close(self, timeout=2):
         if timeout < 0:
             raise ValueError("close timeout must be nonnegative")
@@ -904,13 +914,7 @@ class StemWorker:
             self._closed = True
             self._command = None
             self._chunks.clear()
-            pending = self._pending_inference
-            cancel = getattr(self._native, "cancel_inference", None)
-            if cancel is not None and pending is not None and not pending.future.done():
-                # This request can no longer publish. Give the native worker
-                # time to cancel and exit before the existing forced stop.
-                with suppress(OSError):
-                    cancel(pending.event["request_id"])
+            self._cancel_pending_locked()
             self._condition.notify_all()
         self._thread.join(timeout)
         if self._thread.is_alive():

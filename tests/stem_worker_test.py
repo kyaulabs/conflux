@@ -95,6 +95,25 @@ class FakeRuntime:
             self.condition.notify_all()
 
 
+class CancellableRuntime(FakeRuntime):
+    def __init__(self):
+        super().__init__()
+        self.cancelled = threading.Event()
+        self.acknowledge = threading.Event()
+        self.cancelled_ids = []
+
+    def cancel_inference(self, request_id):
+        self.cancelled_ids.append(request_id)
+        self.cancelled.set()
+
+    def infer(self, samples, request_id):
+        if request_id == 1:
+            if not self.acknowledge.wait(4) or not self.cancelled.is_set():
+                raise RuntimeError("test did not acknowledge obsolete request cancellation")
+            raise _InferenceCancelled
+        return super().infer(samples, request_id)
+
+
 class RecordingRuntime(FakeRuntime):
     def __init__(self):
         super().__init__()
@@ -2181,25 +2200,41 @@ class WorkerTest(unittest.TestCase):
         self.assertTrue(fake.closed)
         self.assertFalse(fake.aborted)
 
+    def test_cancel_and_replacement_interrupt_obsolete_work_before_reusing_runtime(self):
+        original = self.root / "original.f32"
+        replacement = self.root / "replacement.f32"
+        self.audio.astype("<f4").tofile(original)
+        self.audio[::-1].astype("<f4").tofile(replacement)
+        for action, target in (("cancel", original), ("replace", replacement)):
+            with self.subTest(action=action):
+                worker, fake = self.worker(CancellableRuntime(), max_ready=1)
+                old = worker.load_f32(original)
+                pending = self.event(worker, "started", old)
+                try:
+                    if action == "cancel":
+                        worker.cancel()
+                    else:
+                        latest = worker.load_f32(replacement)
+                    self.assertTrue(fake.cancelled.wait(1), "obsolete inference still holds the worker")
+                    if action == "cancel":
+                        latest = worker.seek(0)
+                finally:
+                    fake.acknowledge.set()
+
+                discarded = self.event(worker, "discarded", old)
+                self.assertEqual(fake.cancelled_ids, [pending["request_id"]])
+                self.assertEqual(discarded["request_id"], pending["request_id"])
+                actual = self.event(worker, "chunk", latest)
+                worker.close()
+                self.assertEqual(fake.starts, 1)
+                self.assertFalse(fake.aborted)
+                reference, _ = self.worker(max_ready=1)
+                expected = self.event(reference, "chunk", reference.load_f32(target))
+                reference.close()
+                self.assertEqual(actual["source_id"], expected["source_id"])
+                np.testing.assert_array_equal(actual["samples"], expected["samples"])
+
     def test_cold_seek_retires_only_the_obsolete_request(self):
-        class CancellableRuntime(FakeRuntime):
-            def __init__(self):
-                super().__init__()
-                self.cancelled = threading.Event()
-                self.acknowledge = threading.Event()
-                self.cancelled_ids = []
-
-            def cancel_inference(self, request_id):
-                self.cancelled_ids.append(request_id)
-                self.cancelled.set()
-
-            def infer(self, samples, request_id):
-                if request_id == 1:
-                    if not self.acknowledge.wait(4) or not self.cancelled.is_set():
-                        raise RuntimeError("test did not acknowledge obsolete request cancellation")
-                    raise _InferenceCancelled
-                return super().infer(samples, request_id)
-
         raw = self.root / "distant-seek.f32"
         audio = self.audio.astype("<f4")
         with raw.open("wb") as stream:
