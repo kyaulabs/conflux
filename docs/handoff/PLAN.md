@@ -494,13 +494,16 @@ Finish each small, working slice and its relevant checks before expanding it.
 The first usable release includes the confirmed scope; early prototypes are
 milestones toward it, not a reason to quietly discard difficult requirements.
 
-On 21 October 2026, the user set the first development release at `0.1.0`, after
-completing M2 and M3 and accepting a real two-deck mixing trial.
-Follow the [release process](../../.github/RELEASING.md): signed conventional
-commits, git-cliff/SemVer versioning, reviewed `release/X.Y.Z` merges into `main`,
-then a bot-created back-merge PR into `develop`. The initial release requires
-recorded evidence for both milestones, including M2's unchanged live-stem
-latency gate. It does not complete M6's full first-usable scope.
+The first GitHub prerelease, `0.1.0`, covers the accepted manual two-deck
+workflow. This supersedes the earlier requirement to finish M2 and M3 before
+publication. Mark unfinished features experimental and carry all remaining
+M2 and M3 checks forward into later `0.x` work. Use numeric versions for
+prereleases and reserve `1.0.0` for the first stable release. M6 retains
+its full scope.
+
+Follow the [release process](../../.github/RELEASING.md) with signed conventional
+commits, git-cliff/SemVer versioning, reviewed `release/X.Y.Z` merges into `main`
+and a bot-created back-merge PR into `develop`.
 
 On 21 October 2026, the user authorized M3 manual mixing controls in parallel
 with M2: crossfader, tempo/key-lock and loops. M2 remains open. Its Best-quality
@@ -514,11 +517,25 @@ and short diagnostics remain retained. The combined manual mixing trial and
 A–H hot cues have user acceptance; the later combined prepared-loop/tempo
 listening check was also accepted with "loops work good". Actual native-worker
 forced cleanup passed at the consumed-input boundary on both hosts; active
-GPU-fence/full-player shutdown remains unqualified. Musical-analysis/fallback
-qualification, remaining cancellation coverage and live-stem tempo remain open
-before `0.1.0`. Complete and verify
-each new control before enabling it; the fixed-mix hour does not exercise every
-M3 control or close either milestone.
+GPU waits and full-player shutdown have since been observed in the
+[full-player check](../benchmarks/full-player-shutdown-2026-11-04.md): the
+laptop closed in 324 ms and Apollo in 506 ms, within three seconds. Their waits
+completed during cancellation; this does not prove GPU command preemption.
+The [resident queue-boundary regression](../benchmarks/resident-queue-boundary-2026-10-30.md)
+reproduced a 19-frame short read despite sufficient queued PCM and verified a
+bounded reader correction on both hosts. Its relationship to the earlier
+realtime underrun remains unproven.
+The [selected-tempo hour](../benchmarks/selected-tempo-hour-2026-11-05.md)
+completed on Apollo at 1.008-second p99 but failed continuity with 14 ms of
+steady starvation. Both laptop admissions ended before playback.
+The [queue diagnostic and output-packing fix](../benchmarks/tempo-output-packing-2026-11-05.md)
+reproduced empty prepared-tempo reads on the laptop at 7.133-second p99.
+The [current fixed-tempo hour](../benchmarks/current-fixed-tempo-hour-2026-11-07.md)
+qualified the primary laptop's fixed mix at 2.744-second p99, below the strict
+4.095-second target, with zero steady starvation and callback misses. Apollo's
+1.048-second p99 accompanied 21.3 ms of steady starvation in private audio.
+Automatic musical analysis, integrated fallback and the remaining M2/M3
+acceptance checks are open. Complete and verify each new control before enabling it.
 
 | Milestone | Work | Evidence required before moving on |
 | --- | --- | --- |

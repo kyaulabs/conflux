@@ -12,6 +12,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLockFile>
+#include <QProcessEnvironment>
 #include <QRandomGenerator>
 #include <algorithm>
 #include <array>
@@ -146,8 +147,13 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using Converter = audio::StemRateConverter;
 using Buffer = audio::LiveStemBuffer;
-constexpr std::uint64_t frameBytes = 8, hop = 257985;
+constexpr std::uint64_t frameBytes = 8, hop = 257985, windowFrames = 343980;
 constexpr std::uint64_t slotBytes = 8255520, spoolBytes = 13759200, metadataBytes = 16384;
+// Keep this whole-job charge in sync with worker.py's aligned anonymous file.
+constexpr std::uint64_t replayAlignment = 4096, replaySlots = 24, ramReplayHops = 16;
+constexpr std::uint64_t replayWindowBytes = windowFrames * 4 * frameBytes;
+constexpr std::uint64_t replayStride = (replayWindowBytes + replayAlignment - 1) / replayAlignment * replayAlignment;
+constexpr std::uint64_t replayDiskBytes = replaySlots * replayStride + replayAlignment;
 constexpr std::uint64_t wireMaximum = StemServiceJsonl::maxWireInteger;
 const QJsonArray roles{"drums", "bass", "other", "vocals"};
 [[noreturn]] void invalid(const char* message) { throw std::invalid_argument(message); }
@@ -341,7 +347,7 @@ public:
     std::unique_ptr<Descriptor> root, directory, ownerLock, input;
     std::string name;
     QByteArray inputDigest;
-    std::uint64_t charge = 0, inputFrames = 0, serviceBytes = 0;
+    std::uint64_t charge = 0, inputFrames = 0, serviceBytes = 0, replayBytes = 0;
     bool admitted = false, cleaned = false, groupsGone = true;
     std::mutex mutex;
     std::condition_variable condition;
@@ -362,6 +368,13 @@ public:
             latest_ = initial_;
             const auto path = QDir(job_->rootPath).filePath(QString::fromStdString(job_->name));
             const auto input = QDir(path).filePath("input.f32"), directory = QDir(path).filePath("service");
+            // Older services ignore this capability request. Older players
+            // never request the additional field in their strict close schema.
+            auto environment = QProcessEnvironment::systemEnvironment();
+            environment.insert("CONFLUX_STEM_NATIVE_SHUTDOWN", "1");
+            if (job_->replayBytes) environment.insert("CONFLUX_STEM_REPLAY", "1");
+            else environment.remove("CONFLUX_STEM_REPLAY");
+            process_.setProcessEnvironment(environment);
             process_.start(job_->files[0].invocation, {"-B", job_->service.path,
                 "--input", input, "--directory", directory, "--runtime", job_->files[3].path, "--model", job_->files[4].path,
                 "--backend", job_->engine.backend, "--threads", QString::number(job_->engine.threads),
@@ -418,11 +431,12 @@ public:
                     }
                     break;
                 }
+                bool convertedBatch = false;
                 if (closed_) {
                     require(incoming_.isEmpty(), "Stem service emitted data after closed");
                 } else if (ready_) {
                     schedule();
-                    if (!closing_ && !diagnosticDrain_) convert();
+                    if (!closing_ && !diagnosticDrain_) convertedBatch = convert();
                 }
                 const auto now = Clock::now();
                 if (!closing_ && pending_.id && now >= replyDeadline_)
@@ -435,7 +449,9 @@ public:
                 if (closing_ && now >= closeDeadline_) break;
                 // QProcess belongs only to this thread. A bounded wait services
                 // pipes; it never suspends render or the producer's recovery clock.
-                process_.waitForReadyRead(1);
+                // Poll without blocking after a full productive batch. A
+                // stall, full ring, or EOF retains the normal 1 ms wait.
+                process_.waitForReadyRead(convertedBatch ? 0 : 1);
             }
         } catch (const std::exception& error) {
             failDiagnosticDrain();
@@ -536,6 +552,7 @@ private:
     {
         observeDiscard();
         packetReadyNs_ = firstFullNs_ = 0; fullObserved_ = false;
+        replayOpening_ = {};
         converter_.reset(); pendingFrames_ = inputFrames_ = inputOffset_ = 0; inputSlot_ = -1;
         finished_ = false;
         for (auto& lease : leases_) if (lease.occupied && !lease.ackSent && lease.validated) {
@@ -567,7 +584,16 @@ private:
         // Outstanding leases remain immutable and are ACKed with their old key.
         if (!diagnosticDrain_ && latest_.epoch != initial_.epoch && latest_.epoch != acceptedEpoch_) {
             require(generation_ < wireMaximum, "Stem service generation exhausted");
-            converter_ = std::make_unique<Converter>(plan_, latest_.firstFrame);
+            // Only a rewind from a completed output can reuse the whole
+            // opening. Keep the render request at zero and start Best conversion
+            // at the first uncached frame, with the usual seek preroll.
+            constexpr auto reserve = audio::PreparedPlayback::liveReserveFrames;
+            // A seek directly to EOF also seeds publishedEnd_ at the end,
+            // but has no input and never published a final packet.
+            if (latest_.firstFrame == 0 && plan_.outputFrames() > reserve &&
+                rawFirst_ < plan_.inputFrames() && publishedEnd_ == plan_.outputFrames())
+                replayOpening_ = port_.cachedOpening();
+            converter_ = std::make_unique<Converter>(plan_, replayOpening_.empty() ? latest_.firstFrame : reserve);
             const auto anchor = converter_->inputStartFrame();
             const auto queuedNs = send(loaded_ ? "seek" : "load", {{"frame", double(anchor)}});
             pending_.frame = anchor; pending_.epoch = latest_.epoch; pending_.target = latest_.firstFrame;
@@ -614,17 +640,21 @@ private:
         keys(value, {"v", "event", "generation", "describe", "source", "model", "runtime", "limits", "reservation_bytes"});
         require(!ready_ && integer(value.value("generation")) == 0, "Repeated or invalid stem ready");
         auto description = object(value.value("describe"));
-        require(description.size() == 11 && digest(description.value("service_sha256")) ==
+        require(digest(description.value("service_sha256")) ==
             job_->service.identity.value("sha256").toString().toLatin1(), "Stem service source identity differs");
-        description.remove("service_sha256"); validateDescription(description, job_->files);
+        description.remove("service_sha256");
+        validateDescription(description, job_->engine, job_->files);
         const QJsonObject expectedSource{{"format", "f32le"}, {"sample_rate", 44100}, {"channels", 2},
             {"frames", double(job_->inputFrames)}, {"bytes", double(job_->inputFrames * 8)}, {"sha256", QString::fromLatin1(job_->inputDigest)}};
         const QJsonObject expectedLimits{{"max_input_bytes", double(job_->inputFrames * 8)}, {"max_job_bytes", double(job_->serviceBytes)},
             {"max_seconds", job_->engine.maxSeconds}, {"request_timeout", job_->engine.requestTimeout},
             {"max_diagnostic_bytes", double(job_->engine.maxDiagnosticBytes)}};
+        const auto reserved = integer(value.value("reservation_bytes"));
+        // A service without replay storage can use the base portion of the retained charge.
         require(object(value.value("source")) == expectedSource && object(value.value("model")) == job_->files[4].identity &&
             object(value.value("runtime")) == job_->files[3].identity && object(value.value("limits")) == expectedLimits &&
-            integer(value.value("reservation_bytes")) == job_->serviceBytes, "Stem service launch geometry or identity differs");
+            (reserved == job_->serviceBytes || reserved == job_->serviceBytes - job_->replayBytes),
+            "Stem service launch geometry or identity differs");
         serviceDirectory_ = std::make_unique<Descriptor>(openat(job_->directory->get(), "service", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         if (serviceDirectory_->get() < 0) ioError("Cannot open live service directory");
         job_->preparedDescription = std::move(description);
@@ -650,7 +680,8 @@ private:
             require(generation_ < wireMaximum && returnedGeneration == generation_ + 1 &&
                 integer(value.value("frame")) == pending_.frame, "Stem accepted generation or anchor differs");
             generation_ = returnedGeneration; loaded_ = active_ = true; sourceSeen_ = rawComplete_ = false;
-            rawNext_ = pending_.frame; acceptedEpoch_ = pending_.epoch; convertedInput_ = pending_.frame;
+            rawFirst_ = rawNext_ = convertedInput_ = pending_.frame; acceptedEpoch_ = pending_.epoch;
+            publishedEnd_ = pending_.target;
             auto record = observation(Kind::CommandAccepted);
             record.commandId = pending_.id; record.inputFirst44100 = pending_.frame;
             record.outputFirst48000 = pending_.target;
@@ -688,7 +719,7 @@ private:
     void chunk(const QJsonObject& value)
     {
         keys(value, {"v", "event", "slot", "sequence", "generation", "source_id", "model_id", "file", "source_frames", "source_format", "sample_rate", "channels", "stems", "frame_start", "window_start_frame", "frames", "final", "bytes", "sha256", "request_id", "worker_ready_at", "published_at"},
-            {"request_ms", "source_read_ms", "overlap_ms", "hop_service_ms", "native_timings"});
+            {"request_ms", "source_read_ms", "overlap_ms", "hop_service_ms", "native_timings", "inference_reused", "preroll_request_id"});
         current(value);
         require(sourceSeen_ && !rawComplete_ && digest(value.value("model_id")) == modelDigest() &&
             integer(value.value("source_frames")) == job_->inputFrames && text(value.value("source_format")) == "f32le" &&
@@ -714,7 +745,32 @@ private:
              "native_graph_upload_ms", "native_graph_compute_ms", "native_graph_readback_ms",
              "native_postprocess_ms", "native_graph_rebuild_ms"})
             if (nativeTimings.contains(key)) (void)finite(nativeTimings.value(key));
+        const bool inferenceReused = value.contains("inference_reused");
+        require(!inferenceReused || (boolean(value.value("inference_reused")) &&
+            !value.contains("native_timings") && !value.contains("request_ms") && !value.contains("source_read_ms") &&
+            value.contains("overlap_ms") && value.contains("hop_service_ms")), "Invalid cached stem timing");
+        const auto requestId = integer(value.value("request_id"));
+        std::uint64_t prerollRequestId = 0;
+        if (value.contains("preroll_request_id")) {
+            prerollRequestId = integer(value.value("preroll_request_id"));
+            require(inferenceReused && rawNext_ == rawFirst_ && rawNext_ >= hop &&
+                rawNext_ % hop < windowFrames - hop && prerollRequestId > 0 && prerollRequestId != requestId,
+                "Invalid cached stem preroll request");
+        }
         const auto expected = digest(value.value("sha256"));
+        if (!closing_ && acceptedEpoch_ == latest_.epoch && convertedInput_ < rawNext_) {
+            // An arriving lease need not interrupt conversion of the raw data
+            // already verified for this recovery reserve. Never feed this new
+            // lease to the converter until its whole payload passes validation.
+            const auto target = latest_.firstFrame;
+            const auto reserveEnd = target + std::min(audio::PreparedPlayback::liveReserveFrames,
+                                                       plan_.outputFrames() - target);
+            while (publishedEnd_ < reserveEnd && convert(reserveEnd)) {}
+            // The loop can stop at the just-published boundary before its
+            // next recovery poll. Let the verified reserve play while this
+            // successor still goes through its own whole-file validation.
+            if (publishedEnd_ >= reserveEnd) (void)port_.serviceRecovery();
+        }
         const auto receiptNs = stamp();
         auto& lease = leases_[slot];
         lease.occupied = true; lease.generation = generation_; lease.sequence = ++lastSequence_;
@@ -726,11 +782,12 @@ private:
         if (lease.validated) {
             auto record = observation(Kind::ChunkValidated);
             record.observedNs = receiptNs; record.validatedNs = stamp();
-            record.requestId = integer(value.value("request_id")); record.leaseSequence = lease.sequence;
+            record.requestId = requestId; record.prerollRequestId = prerollRequestId; record.leaseSequence = lease.sequence;
             record.inputFirst44100 = lease.first; record.inputFrames44100 = lease.frames;
             record.final = boolean(value.value("final"));
             record.workerReadySeconds = value.value("worker_ready_at").toDouble();
             record.servicePublishedSeconds = value.value("published_at").toDouble();
+            record.inferenceReused = inferenceReused;
             record.hopServicePresent = value.contains("hop_service_ms");
             if (record.hopServicePresent) record.hopServiceMs = value.value("hop_service_ms").toDouble();
             const auto phase = [](const QJsonObject& timings, const char* key) -> std::optional<double> {
@@ -768,27 +825,45 @@ private:
         require(ready_, "Stem event preceded ready");
         if (kind == "accepted") { accepted(value); return; }
         if (kind == "runtime") {
-            keys(value, {"v", "event", "worker_generation", "model_id", "ready"});
+            keys(value, {"v", "event", "worker_generation", "model_id", "ready"}, {"replaces_generation"});
             const auto tag = integer(value.value("worker_generation"));
-            require(!runtimeSeen_ && tag > 0 && tag <= generation_ && digest(value.value("model_id")) == modelDigest(),
+            require(tag > runtimeGeneration_ && tag <= generation_ && digest(value.value("model_id")) == modelDigest(),
                     "Unknown or repeated runtime startup tag");
-            validateRuntimeReady(object(value.value("ready")), job_->engine); runtimeSeen_ = true;
+            auto ready = object(value.value("ready"));
+            validateRuntimeReady(ready, job_->engine, job_->preparedDescription);
+            if (runtimeGeneration_) {
+                const auto retired = integer(value.value("replaces_generation"));
+                // Validated PCM from this seek stays usable across an older
+                // request's failure. A replacement cannot follow full coverage.
+                require(runtimeGeneration_ <= retired && retired < tag &&
+                        (!sourceSeen_ || rawNext_ < job_->inputFrames) && ready == runtimeReady_,
+                        "Invalid replacement of a superseded stem runtime");
+            } else {
+                require(!value.contains("replaces_generation"), "Initial runtime cannot replace a stem generation");
+            }
+            runtimeReady_ = std::move(ready);
+            runtimeGeneration_ = tag;
             auto record = observation(Kind::RuntimeReady);
             record.workerGeneration = tag;
             if (tag != generation_) record.providerEpoch = 0; // Older known startup context, no guessed epoch.
             observe(record);
         } else if (kind == "source") {
             keys(value, {"v", "event", "generation", "source_id", "source_frames", "source_format", "mean", "std"});
-            current(value); require(runtimeSeen_ && !sourceSeen_ && integer(value.value("source_frames")) == job_->inputFrames &&
+            current(value); require(runtimeGeneration_ && !sourceSeen_ && integer(value.value("source_frames")) == job_->inputFrames &&
                 text(value.value("source_format")) == "f32le", "Invalid stem source context");
             (void)finite(value.value("mean"), true); require(finite(value.value("std")) > 0, "Invalid source normalization");
             sourceSeen_ = true; // Worker PCM is already restored; never apply these a second time.
         } else if (kind == "started") {
             keys(value, {"v", "event", "generation", "source_id", "model_id", "request_id", "window_start_frame", "preroll", "timestamp"});
             current(value); const auto window = integer(value.value("window_start_frame"));
-            require(sourceSeen_ && digest(value.value("model_id")) == modelDigest() && integer(value.value("request_id")) > 0 &&
+            const auto request = integer(value.value("request_id"));
+            require(sourceSeen_ && digest(value.value("model_id")) == modelDigest() && request > 0 &&
                 window < job_->inputFrames && window % hop == 0, "Invalid started telemetry context");
-            (void)boolean(value.value("preroll")); (void)finite(value.value("timestamp"));
+            auto record = observation(Kind::WorkerRequestStarted);
+            record.requestId = request; record.inputFirst44100 = window;
+            record.workerPreroll = boolean(value.value("preroll"));
+            record.workerStartedSeconds = finite(value.value("timestamp"));
+            observe(record);
         } else if (kind == "chunk") chunk(value);
         else if (kind == "complete") {
             keys(value, {"v", "event", "generation", "source_id", "frame_start", "telemetry_dropped", "completed_at"});
@@ -801,7 +876,8 @@ private:
             record.serviceTelemetryDroppedPresent = true; record.serviceTelemetryDropped = dropped;
             observe(record);
         } else if (kind == "closed") {
-            keys(value, {"v", "event", "generation", "reason", "worker_closed", "outstanding_slots", "telemetry_dropped", "closed_at"});
+            keys(value, {"v", "event", "generation", "reason", "worker_closed", "outstanding_slots", "telemetry_dropped", "closed_at"},
+                {"native_shutdown"});
             const auto reason = text(value.value("reason"));
             require(closing_ && integer(value.value("generation")) == generation_ && boolean(value.value("worker_closed")) &&
                 (reason == "close" || reason == "eof" || reason == "signal") &&
@@ -811,10 +887,24 @@ private:
                 std::ranges::none_of(leases_, [](const auto& lease) { return lease.occupied; })),
                 "Diagnostic close retained raw leases or was cancelled");
             const auto dropped = integer(value.value("telemetry_dropped"));
-            (void)finite(value.value("closed_at")); closed_ = true;
+            (void)finite(value.value("closed_at"));
             auto record = observation(Kind::ServiceClosed);
             record.inputFirst44100 = rawNext_;
             record.serviceTelemetryDroppedPresent = true; record.serviceTelemetryDropped = dropped;
+            if (value.contains("native_shutdown")) {
+                const auto shutdown = object(value.value("native_shutdown"));
+                keys(shutdown, {"kill_requested"}, {"exit_code", "signal"});
+                require(shutdown.contains("exit_code") != shutdown.contains("signal"), "Ambiguous native shutdown status");
+                int status = 0;
+                if (shutdown.contains("signal")) {
+                    status = -int(integer(shutdown.value("signal"), 64));
+                    require(status < 0, "Invalid native shutdown signal");
+                } else {
+                    status = int(integer(shutdown.value("exit_code"), 255));
+                }
+                record.nativeShutdown = LiveStemObservations::NativeShutdown{status, boolean(shutdown.value("kill_requested"))};
+            }
+            closed_ = true;
             observe(record);
         } else invalid("Unknown stem service event");
     }
@@ -846,6 +936,7 @@ private:
         const auto endNs = stamp();
         switch (result) {
         case Buffer::PublishResult::Accepted: {
+            publishedEnd_ = end;
             auto record = observation(Kind::PacketAccepted);
             record.observedNs = endNs; record.outputFirst48000 = pendingFirst_;
             record.outputFrames48000 = pendingFrames_; record.final = packet.final;
@@ -902,23 +993,37 @@ private:
         require(unchanged(lease.before, statusOf(lease.fd->get())), "Live lease changed after validation");
         inputSlot_ = next; inputFrames_ = count; inputOffset_ = 0;
     }
-    void convert()
+    bool convert(std::uint64_t through = std::numeric_limits<std::uint64_t>::max())
     {
-        if (!converter_ || acceptedEpoch_ != latest_.epoch || !active_ || !sourceSeen_ || !refresh()) return;
+        if (!converter_ || acceptedEpoch_ != latest_.epoch || !active_ || !sourceSeen_ || !refresh()) return false;
         // A fixed number of bounded steps per pipe/control turn. Scratch and
         // pending output survive the next turn, including Full and raw gaps.
         for (unsigned work = 0; work < 8; ++work) {
-            if (!refresh() || !converter_) return;
+            if (publishedEnd_ >= through || !refresh() || !converter_) return false;
             if (pendingFrames_ == 4096 && pendingFirst_ + pendingFrames_ < plan_.outputFrames()) {
-                if (!publish()) return;
+                if (!publish() || publishedEnd_ >= through) return false;
             }
-            if (finished_) { (void)publish(); return; }
+            if (finished_) { (void)publish(); return false; }
+            if (!replayOpening_.empty() && publishedEnd_ < audio::PreparedPlayback::liveReserveFrames) {
+                // Use normal publication, epoch checks and backpressure. A
+                // rejected packet stays staged for the next producer turn.
+                static_assert(audio::PreparedPlayback::liveReserveFrames % Buffer::blockFrames == 0);
+                pendingFirst_ = publishedEnd_;
+                pendingFrames_ = Buffer::blockFrames;
+                for (std::size_t frame = 0; frame < pendingFrames_; ++frame) {
+                    const auto* src = replayOpening_.data() + (pendingFirst_ + frame) * Buffer::stemCount * 2;
+                    for (std::size_t role = 0; role < Buffer::stemCount; ++role)
+                        std::copy_n(src + role * 2, 2, output_[role].data() + frame * 2);
+                }
+                if (!publish()) return false;
+                continue;
+            }
             fillInput();
             const bool eof = rawComplete_ && convertedInput_ == plan_.inputFrames() && !inputFrames_;
             std::array<std::span<const float>, 4> input;
             std::array<std::span<float>, 4> output;
             const bool probe = pendingFrames_ == 4096;
-            if (probe && !eof) return; // Await raw complete after the final raw ACK.
+            if (probe && !eof) return false; // Await raw complete after the final raw ACK.
             require(!probe || pendingFirst_ + pendingFrames_ == plan_.outputFrames(), "Unexpected full converter staging");
             for (std::size_t role = 0; role < 4; ++role) {
                 input[role] = std::span<const float>(input_[role]).subspan(inputOffset_ * 2, (inputFrames_ - inputOffset_) * 2);
@@ -951,11 +1056,12 @@ private:
             finished_ = step.finished;
             if (pendingFrames_ == 4096 || finished_) {
                 if (pendingFirst_ + pendingFrames_ < plan_.outputFrames() || finished_) {
-                    if (!publish()) return;
+                    if (!publish()) return false;
                 }
             }
-            if (!step.inputFramesUsed && !step.outputFrames && !step.finished) return;
+            if (!step.inputFramesUsed && !step.outputFrames && !step.finished) return false;
         }
+        return true;
     }
     std::shared_ptr<LiveJob> job_;
     Converter::FramePlan plan_;
@@ -970,12 +1076,14 @@ private:
     Buffer::Request initial_{}, latest_{};
     Command pending_{};
     std::unique_ptr<Converter> converter_;
+    std::span<const float> replayOpening_;
     std::array<std::array<float, 4096 * 2>, 4> input_{}, output_{};
     std::size_t pendingFrames_ = 0, inputFrames_ = 0, inputOffset_ = 0;
     int inputSlot_ = -1;
     std::uint64_t pendingFirst_ = 0, convertedInput_ = 0, nextCommand_ = 0,
-        acceptedEpoch_ = 0, generation_ = 0, lastSequence_ = 0, rawNext_ = 0;
-    bool ready_ = false, loaded_ = false, active_ = false, runtimeSeen_ = false, sourceSeen_ = false,
+        acceptedEpoch_ = 0, generation_ = 0, runtimeGeneration_ = 0, lastSequence_ = 0, rawFirst_ = 0, rawNext_ = 0, publishedEnd_ = 0;
+    QJsonObject runtimeReady_;
+    bool ready_ = false, loaded_ = false, active_ = false, sourceSeen_ = false,
         rawComplete_ = false, finished_ = false, closing_ = false, closed_ = false;
     bool diagnosticDrain_ = false, diagnosticReady_ = false;
     std::uint64_t packetReadyNs_ = 0, firstFullNs_ = 0;
@@ -1013,7 +1121,7 @@ std::uint64_t liveReservationBytes(int directory, const PreparedTrackStore::Limi
 namespace conflux::library {
 PreparedLiveStemTrack PreparedTrackStore::prepareLiveStem(const QString& sourcePath,
     const StemEngine& engine, const QString& servicePath, std::uint64_t sourceToken, std::stop_token stop,
-    std::optional<LiveStemResidentHold> residentHold)
+    std::optional<LiveStemResidentHold> residentHold, const QString& expectedSource)
 {
     using namespace detail;
     auto observations = std::shared_ptr<LiveStemObservations>(new LiveStemObservations);
@@ -1030,7 +1138,7 @@ PreparedLiveStemTrack PreparedTrackStore::prepareLiveStem(const QString& sourceP
             range.outFrame - range.inFrame < audio::AudioResidentHoldRange::minimumFrames ||
             range.outFrame - range.inFrame > audio::AudioResidentHoldRange::maximumFrames)
             throw std::invalid_argument("Invalid explicitly selected live stem recovery range");
-        const auto bytes = (range.outFrame - range.inFrame) * audio::AudioResidentHoldRange::bytesPerFrame;
+        const auto bytes = audio::AudioResidentHoldRange::retainedBytes(range.outFrame - range.inFrame);
         if (bytes > limits_.maxPreparedBytes || range.admittedBytes < bytes)
             throw std::length_error("Live stem recovery range exceeds admitted PCM bytes");
         return bytes;
@@ -1045,6 +1153,7 @@ PreparedLiveStemTrack PreparedTrackStore::prepareLiveStem(const QString& sourceP
     if (!unchanged(originalBefore, statusOf(original.get()))) throw std::runtime_error("Audio source changed during hashing");
     if (residentHold && residentHold->sourceSha256 != QString::fromLatin1(originalDigest))
         throw std::runtime_error("Recovery range source changed before live preparation");
+    requireExpectedSource(originalDigest, expectedSource);
     auto presentation = readTrackPresentation(original.get(), sourcePath, stop);
     auto files = pinEngine(engine, stop);
     auto service = pinStemFile(servicePath, true, stop);
@@ -1055,11 +1164,11 @@ PreparedLiveStemTrack PreparedTrackStore::prepareLiveStem(const QString& sourceP
     job->root = std::make_unique<Descriptor>(open(QFile::encodeName(rootPath).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (job->root->get() < 0) ioError("Cannot open prepared cache root");
     if (fchmod(job->root->get(), 0700) != 0) ioError("Cannot protect prepared cache root");
-    // All operands have existing <=2GiB/256MiB ceilings. Reserve both decoder
-    // copies during capture and the larger possible future fixed service job.
+    // The decoder writes the retained input directly. Reserve its bound, the
+    // future fixed service job, and both resident PCM allocations up front.
     const auto serviceOverhead = slotBytes * 2 + spoolBytes + engine.maxDiagnosticBytes;
-    const auto initialCharge = std::max(std::uint64_t(limits_.maxPreparedBytes) * 2,
-        std::uint64_t(limits_.maxPreparedBytes) + serviceOverhead) + metadataBytes + residentBytes;
+    const auto initialCharge = std::uint64_t(limits_.maxPreparedBytes) + serviceOverhead +
+        metadataBytes + residentBytes;
     {
         QLockFile lock(QDir(rootPath).filePath(".lock")); lockRoot(lock, stop);
         const auto usage = cacheUsage(job->root->get(), limits_, stop);
@@ -1092,22 +1201,26 @@ PreparedLiveStemTrack PreparedTrackStore::prepareLiveStem(const QString& sourceP
         job->publishRecord(initialCharge, stop);
         if (fsync(job->root->get()) != 0) ioError("Cannot synchronize live stem admission");
     }
-    const auto jobPath = QDir(rootPath).filePath(QString::fromStdString(job->name));
-    std::vector<float> overview;
+    QCryptographicHash decodedHash(QCryptographicHash::Sha256);
+    struct stat decodedStatus{};
     {
-        auto prepared = audio::prepareStemInput(original.get(), limits_.maxPreparedBytes, stop,
-            std::filesystem::path(QFile::encodeName(jobPath).constData()));
-        job->inputFrames = prepared.frames();
         Descriptor named(openat(job->directory->get(), "input.f32", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
         if (named.get() < 0) ioError("Cannot create named live stem input");
-        auto observed = scan(prepared.descriptor(), job->inputFrames * 8, stop, job->inputFrames, named.get(), true);
-        job->inputDigest = std::move(observed.sha256); overview = std::move(observed.peaks);
+        job->inputFrames = audio::writeStemInput(original.get(), named.get(), limits_.maxPreparedBytes, stop,
+            [&](std::span<const char> bytes) { decodedHash.addData(QByteArrayView(bytes.data(), qsizetype(bytes.size()))); });
         if (fsync(named.get()) != 0) ioError("Cannot synchronize live stem input");
-    } // Anonymous decoder duplicate closes before reducing the shared charge.
+        decodedStatus = statusOf(named.get());
+    }
     job->input = std::make_unique<Descriptor>(openCacheFile(job->directory->get(), "input.f32"));
     const auto inputBefore = statusOf(job->input->get());
-    if (inputBefore.st_size <= 0 || std::uint64_t(inputBefore.st_size) != job->inputFrames * 8)
-        throw std::runtime_error("Named live input geometry changed");
+    if (!unchanged(decodedStatus, inputBefore) || inputBefore.st_size <= 0 ||
+        std::uint64_t(inputBefore.st_size) != job->inputFrames * 8)
+        throw std::runtime_error("Named live stem input changed before verification");
+    auto observed = scan(job->input->get(), job->inputFrames * 8, stop, job->inputFrames, -1, true);
+    job->inputDigest = decodedHash.result().toHex();
+    if (observed.sha256 != job->inputDigest || !unchanged(inputBefore, statusOf(job->input->get())))
+        throw std::runtime_error("Named live stem input differs from decoded PCM");
+    auto overview = std::move(observed.peaks);
     setup.inputCapturedNs = LiveStemObservationWriter::stamp(*observations);
     Converter::FramePlan plan = [&] {
         try { return Converter::countFrames(job->inputFrames, limits_.maxPreparedBytes / 8, stop); }
@@ -1119,13 +1232,20 @@ PreparedLiveStemTrack PreparedTrackStore::prepareLiveStem(const QString& sourceP
     job->serviceBytes = job->inputFrames * 8 + serviceOverhead;
     {
         QLockFile lock(QDir(rootPath).filePath(".lock")); lockRoot(lock, stop);
-        // Same record atomically shrinks; no uncharged interval or second
-        // admission can spend this operation's decoder headroom prematurely.
-        // Resident raw PCM is C++ owned; do not change Python service geometry.
-        job->publishRecord(job->serviceBytes + metadataBytes + residentBytes, stop);
+        const auto baseCharge = job->serviceBytes + metadataBytes + residentBytes;
+        if (job->inputFrames > ramReplayHops * hop) {
+            const auto usage = cacheUsage(job->root->get(), limits_, stop);
+            require(usage >= job->charge && job->charge >= baseCharge, "Live reservation differs from its decoder charge");
+            if (replayDiskBytes <= limits_.maxCacheBytes - usage + (job->charge - baseCharge))
+                job->replayBytes = replayDiskBytes;
+        }
+        // The same record accounts for decoder, resident PCM and optional replay storage.
+        job->serviceBytes += job->replayBytes;
+        job->publishRecord(baseCharge + job->replayBytes, stop);
     }
-    verifySource(original.get(), originalBefore, originalDigest, stop);
-    verifySource(job->input->get(), inputBefore, job->inputDigest, stop);
+    verifySource(sourcePath, original.get(), originalBefore, originalDigest, stop);
+    if (!unchanged(inputBefore, statusOf(job->input->get())))
+        throw std::runtime_error("Named live stem input changed before service launch");
     verifyEngine(job->files, stop); verifyStemFile(job->service, stop);
     struct FactoryUse {
         std::shared_ptr<LiveJob> job;
@@ -1161,7 +1281,7 @@ PreparedLiveStemTrack PreparedTrackStore::prepareLiveStem(const QString& sourceP
             artifactKey = QString::fromLatin1(preparedArtifactKey(originalDigest,
                 stemPipeline(job->engine, job->files, job->preparedDescription)));
         }
-        verifySource(original.get(), originalBefore, originalDigest, stop);
+        verifySource(sourcePath, original.get(), originalBefore, originalDigest, stop);
         // Producer owns the retained input after ready; its FD remains stable
         // while installed. Final factory verification cannot reopen a source.
         verifySource(job->input->get(), inputBefore, job->inputDigest, stop);

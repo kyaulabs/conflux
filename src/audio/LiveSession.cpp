@@ -9,6 +9,8 @@
 #include <pipewire/pipewire.h>
 #include <pipewire/filter.h>
 #include <pipewire/extensions/metadata.h>
+#include <spa/param/route.h>
+#include <spa/pod/parser.h>
 
 #include <algorithm>
 #include <array>
@@ -22,15 +24,36 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <type_traits>
+#include <vector>
 
 namespace conflux::audio {
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr std::size_t scratchFrames = 1024;
+constexpr std::size_t publicationFrames = RenderCore::CueBlock::maxFrames;
+using OutputPointers = std::array<float*, 4>;
+
+bool callbackExpired(const spa_io_clock& current, const CallbackTiming::DriverClock& original) noexcept
+{
+    // A new graph cycle can reuse the driver's sample position.
+    static_assert(std::atomic_ref<const std::uint32_t>::is_always_lock_free);
+    static_assert(std::atomic_ref<const std::uint64_t>::is_always_lock_free);
+    const bool newPosition =
+        std::atomic_ref<const std::uint32_t>(current.id).load(std::memory_order_relaxed) != original.id ||
+        std::atomic_ref<const std::uint64_t>(current.position).load(std::memory_order_relaxed) != original.position;
+#ifdef SPA_IO_CLOCK_FLAG_XRUN_RECOVER
+    return newPosition || std::atomic_ref<const std::uint32_t>(current.cycle).load(std::memory_order_relaxed) != original.cycle;
+#else
+    return newPosition;
+#endif
+}
+
 constexpr std::array<const char*, 4> outputNames{"master_FL", "master_FR", "cue_FL", "cue_FR"};
 constexpr std::uint32_t invalidId = PW_ID_ANY;
 
@@ -67,6 +90,18 @@ CallbackTiming::ClockCapabilities clockCapabilities() noexcept
     return result;
 }
 
+bool sameGraphBlock(const CallbackTiming::DriverClock& expected,
+                    const CallbackTiming::DriverClock& observed) noexcept
+{
+    // PipeWire clears this per-node indication when its process callback
+    // returns. Preserve it in timing observations but ignore it for PCM identity.
+    const auto recoveryFlag = clockCapabilities().xrunRecoveryFlag;
+    return expected.id == observed.id && expected.cycle == observed.cycle &&
+        expected.position == observed.position && expected.duration == observed.duration &&
+        expected.rateNum == observed.rateNum && expected.rateDenom == observed.rateDenom &&
+        expected.nsec == observed.nsec && ((expected.flags ^ observed.flags) & ~recoveryFlag) == 0;
+}
+
 // Render owner writes fixed POD snapshots; GUI delay drops snapshots only.
 class StateQueue {
 public:
@@ -89,7 +124,7 @@ public:
 private:
     static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
     static_assert(std::is_trivially_copyable_v<LiveSession::State>);
-    std::array<LiveSession::State, 32> states_{};
+    std::array<LiveSession::State, LiveSession::stateQueueCapacity> states_{};
     std::atomic<std::uint32_t> written_{0}, read_{0};
 };
 } // namespace
@@ -116,7 +151,11 @@ public:
             if (stop.stop_requested()) throw std::runtime_error("Playback installation cancelled");
             if (!playbacks[deck]) continue;
             const auto timeout = playbacks[deck]->isLive() ? PreparedPlayback::liveWait : std::chrono::seconds(2);
-            if (!playbacks[deck]->primeForSession(initial.sourceFrame[deck], timeout, stop))
+            const auto position = initial.preparedResumePosition[deck];
+            const bool primed = position
+                ? playbacks[deck]->resumeForSession(*position, timeout, stop)
+                : playbacks[deck]->primeForSession(initial.sourceFrame[deck], timeout, stop);
+            if (!primed)
                 throw std::runtime_error("Cannot prime prepared PCM at the initial source position: " + playbacks[deck]->error());
         }
         return playbacks;
@@ -162,13 +201,14 @@ public:
             }
             if (!renderer_.sourceFrames(deck)) {
                 if (initial.sourceFrame[deck] || initial.cueFrame[deck] || initial.playing[deck] || initial.cueSelected[deck] ||
-                    initial.residentHoldRangeId[deck] || initial.hotCues[deck] != RenderCore::HotCues{})
+                    initial.preparedResumePosition[deck] || initial.residentHoldRangeId[deck] ||
+                    initial.hotCues[deck] != RenderCore::HotCues{})
                     throw std::invalid_argument("Unloaded deck cannot have transport or cue selection");
                 continue;
             }
             if (!renderer_.restoreHotCues(deck, initial.hotCues[deck]) ||
                 !renderer_.setCueFrame(deck, initial.cueFrame[deck]) ||
-                !renderer_.restorePrimedCursor(deck, initial.sourceFrame[deck]) ||
+                !renderer_.restorePrimedCursor(deck, initial.sourceFrame[deck], initial.preparedResumePosition[deck]) ||
                 !renderer_.setDeckGain(deck, initial.deckGain[deck]) ||
                 !renderer_.setPlaying(deck, initial.playing[deck]) ||
                 !renderer_.setCueSelected(deck, initial.cueSelected[deck]))
@@ -196,10 +236,53 @@ public:
         Impl* self = nullptr;
         std::uint32_t id = invalidId;
         std::uint64_t serial = 0;
-        std::string name, mediaClass;
+        std::string name, description, mediaClass;
+        std::uint32_t device = invalidId, profileDevice = invalidId;
         pw_node_state state = PW_NODE_STATE_CREATING;
         pw_node* proxy = nullptr;
         spa_hook hook{};
+    };
+    struct DeviceWatch {
+        struct Route {
+            std::vector<std::int32_t> devices;
+            std::uint32_t availability = SPA_PARAM_AVAILABILITY_unknown;
+        };
+        struct ActiveRoute {
+            std::int32_t index;
+            std::uint32_t availability;
+        };
+        struct Routes {
+            std::map<std::int32_t, Route> routes;
+            std::map<std::int32_t, ActiveRoute> active;
+
+            bool unavailable(std::int32_t profileDevice) const
+            {
+                if (const auto selected = active.find(profileDevice); selected != active.end()) {
+                    const auto& selection = selected->second;
+                    if (selection.availability == SPA_PARAM_AVAILABILITY_no) return true;
+                    if (selection.availability == SPA_PARAM_AVAILABILITY_yes) return false;
+                    if (const auto route = routes.find(selection.index); route != routes.end())
+                        return route->second.availability == SPA_PARAM_AVAILABILITY_no;
+                }
+                // Some profiles expose nodes for unplugged ports without selecting a
+                // route. Hide the node only if every reported route says unavailable.
+                bool known = false;
+                for (const auto& [index, route] : routes) {
+                    (void)index;
+                    if (std::ranges::find(route.devices, profileDevice) == route.devices.end()) continue;
+                    if (route.availability != SPA_PARAM_AVAILABILITY_no) return false;
+                    known = true;
+                }
+                return known;
+            }
+        };
+
+        Impl* self = nullptr;
+        pw_device* proxy = nullptr;
+        spa_hook hook{};
+        Routes current, pending;
+        int syncSequence = -1;
+        bool enumReadable = false, activeReadable = false, updated = false;
     };
     struct PortWatch {
         Impl* self = nullptr;
@@ -236,16 +319,58 @@ public:
             masterGate_.load(std::memory_order_acquire) && !bufferFault_.load(std::memory_order_relaxed) &&
             !graphFault_.load(std::memory_order_relaxed);
     }
+    static constexpr std::uint32_t cueActive = 1, cuePublished = 2, cueBufferFault = 4;
+    static constexpr std::uint32_t cueStateMask = cueActive | cuePublished | cueBufferFault;
+
+    bool cueActivationOpen(std::uint32_t activation) const noexcept
+    {
+        const auto current = cueReadiness_.load(std::memory_order_acquire);
+        return cueGate_.load(std::memory_order_acquire) &&
+            ((current ^ activation) & ~cueStateMask) == 0 &&
+            (current & (cueActive | cueBufferFault)) == cueActive;
+    }
+    void setCueGate(bool open) noexcept
+    {
+        cueGate_.store(open, std::memory_order_release);
+    }
+    void setCueActivity(bool active) noexcept
+    {
+        const auto current = cueReadiness_.load(std::memory_order_acquire);
+        if (active == bool(current & cueActive)) return;
+        // The control loop changes the generation. Audio may publish or fault
+        // only the activation it observed at callback entry.
+        const auto generation = (current & ~cueStateMask) + (cueStateMask + 1);
+        cueReadiness_.store(generation | (active ? cueActive : 0), std::memory_order_release);
+    }
+
+    void markCueBufferFault(std::uint32_t activation) noexcept
+    {
+        // A buffer returned by a superseded callback cannot fail the new route.
+        if (!(activation & cueActive)) return;
+        auto expected = activation;
+        cueReadiness_.compare_exchange_strong(expected, activation | cueBufferFault,
+            std::memory_order_release, std::memory_order_relaxed);
+    }
+
+    CueRouteStatus cueRouteStatus(bool masterReady) const noexcept
+    {
+        const auto status = cueStatus_.load(std::memory_order_acquire);
+        if (status == CueRouteStatus::Pending && masterReady &&
+            cueGate_.load(std::memory_order_acquire) &&
+            (cueReadiness_.load(std::memory_order_acquire) & cueStateMask) == (cueActive | cuePublished))
+            return CueRouteStatus::Ready;
+        return status;
+    }
     void setError(const char* message) noexcept
     {
         if (!error_[0]) std::snprintf(error_.data(), error_.size(), "%s", message ? message : "PipeWire filter failed");
         ready_.store(false, std::memory_order_release);
         masterGate_.store(false, std::memory_order_release);
-        cueGate_.store(false, std::memory_order_release);
+        setCueGate(false);
     }
     void failCue(CueRouteStatus status, const char* message)
     {
-        cueGate_.store(false, std::memory_order_release);
+        setCueGate(false);
         cueFailed_ = true;
         cueStatus_.store(status, std::memory_order_release);
         cueError_ = message;
@@ -263,13 +388,12 @@ public:
         // is rolled back on the control loop, with the cue gate already closed.
         for (std::size_t index = 2; index < owned_.size(); ++index) {
             auto& link = owned_[index];
-            if (!link.proxy) continue;
-            auto* proxy = link.proxy;
-            link.proxy = nullptr;
-            spa_hook_remove(&link.infoHook);
-            spa_hook_remove(&link.proxyHook);
-            pw_proxy_destroy(reinterpret_cast<pw_proxy*>(proxy));
-            link.seen = false;
+            if (link.proxy) {
+                spa_hook_remove(&link.infoHook);
+                spa_hook_remove(&link.proxyHook);
+                pw_proxy_destroy(reinterpret_cast<pw_proxy*>(link.proxy));
+            }
+            link = OwnedLink{.self = this, .index = index};
         }
     }
 
@@ -277,6 +401,9 @@ public:
     {
         if (const auto* value = property(properties, PW_KEY_OBJECT_SERIAL)) node.serial = number(value);
         updateString(node.name, properties, PW_KEY_NODE_NAME);
+        updateString(node.description, properties, PW_KEY_NODE_DESCRIPTION);
+        if (const auto* value = property(properties, PW_KEY_DEVICE_ID)) node.device = objectId(value);
+        if (const auto* value = property(properties, "card.profile.device")) node.profileDevice = objectId(value);
         updateString(node.mediaClass, properties, PW_KEY_MEDIA_CLASS);
     }
     static void updatePort(PortWatch& port, const spa_dict* properties)
@@ -299,6 +426,76 @@ public:
             updateNode(node, info->props);
             node.state = info->state;
             node.self->routingChanged();
+        });
+    }
+    void requestDeviceRoutes(DeviceWatch& device)
+    {
+        if (shuttingDown_) return;
+        device.pending = {};
+        // Exported devices can announce changes in info without sending the
+        // updated param payloads to subscribers. Request both tables explicitly
+        // and validate routes only after both responses have reached the client.
+        if ((device.enumReadable && pw_device_enum_params(device.proxy, 0, SPA_PARAM_EnumRoute,
+                0, UINT32_MAX, nullptr) < 0) ||
+            (device.activeReadable && pw_device_enum_params(device.proxy, 0, SPA_PARAM_Route,
+                0, UINT32_MAX, nullptr) < 0)) {
+            setError("Cannot enumerate audio device routes");
+            return;
+        }
+        device.syncSequence = pw_core_sync(core_, PW_ID_CORE, 0);
+        if (device.syncSequence < 0) setError("Cannot confirm audio device routes");
+    }
+
+    static void deviceInfo(void* data, const pw_device_info* info) noexcept
+    {
+        auto& device = *static_cast<DeviceWatch*>(data);
+        device.self->control([&] {
+            if (!(info->change_mask & PW_DEVICE_CHANGE_MASK_PARAMS)) return;
+            device.enumReadable = device.activeReadable = false;
+            for (std::uint32_t i = 0; i < info->n_params; ++i) {
+                const auto& param = info->params[i];
+                if (!(param.flags & SPA_PARAM_INFO_READ)) continue;
+                if (param.id == SPA_PARAM_EnumRoute) device.enumReadable = true;
+                if (param.id == SPA_PARAM_Route) device.activeReadable = true;
+            }
+            if (device.syncSequence >= 0) device.updated = true;
+            else if (device.enumReadable || device.activeReadable ||
+                     !device.current.routes.empty() || !device.current.active.empty())
+                device.self->requestDeviceRoutes(device);
+        });
+    }
+
+    static void deviceParam(void* data, int, std::uint32_t id, std::uint32_t, std::uint32_t,
+                            const spa_pod* param) noexcept
+    {
+        auto& device = *static_cast<DeviceWatch*>(data);
+        device.self->control([&] {
+            if (device.syncSequence < 0 || !param ||
+                (id != SPA_PARAM_EnumRoute && id != SPA_PARAM_Route)) return;
+            std::int32_t route = -1, profileDevice = -1;
+            std::uint32_t direction = SPA_DIRECTION_INPUT, availability = SPA_PARAM_AVAILABILITY_unknown;
+            const spa_pod* devices = nullptr;
+            if (spa_pod_parse_object(param, SPA_TYPE_OBJECT_ParamRoute, nullptr,
+                    SPA_PARAM_ROUTE_index, SPA_POD_Int(&route),
+                    SPA_PARAM_ROUTE_direction, SPA_POD_Id(&direction),
+                    SPA_PARAM_ROUTE_device, SPA_POD_OPT_Int(&profileDevice),
+                    SPA_PARAM_ROUTE_available, SPA_POD_OPT_Id(&availability),
+                    SPA_PARAM_ROUTE_devices, SPA_POD_OPT_Pod(&devices)) < 0 ||
+                direction != SPA_DIRECTION_OUTPUT || route < 0) return;
+            if (id == SPA_PARAM_Route) {
+                if (profileDevice >= 0) device.pending.active[profileDevice] = {route, availability};
+                return;
+            }
+            DeviceWatch::Route detail;
+            detail.availability = availability;
+            if (devices && spa_pod_is_array(devices) && devices->size >= sizeof(spa_pod_array_body) &&
+                SPA_POD_ARRAY_VALUE_TYPE(devices) == SPA_TYPE_Int &&
+                SPA_POD_ARRAY_VALUE_SIZE(devices) == sizeof(std::int32_t)) {
+                const auto* ids = static_cast<const std::int32_t*>(SPA_POD_ARRAY_VALUES(devices));
+                detail.devices.assign(ids, ids + SPA_POD_ARRAY_N_VALUES(devices));
+            }
+            if (profileDevice >= 0) detail.devices.push_back(profileDevice);
+            device.pending.routes[route] = std::move(detail);
         });
     }
     static void portInfo(void* data, const pw_port_info* info) noexcept
@@ -376,6 +573,15 @@ public:
                 auto* record = node.get();
                 self.nodes_.emplace(id, std::move(node));
                 pw_node_add_listener(record->proxy, &record->hook, &nodeEvents(), record);
+            } else if (std::strcmp(type, PW_TYPE_INTERFACE_Device) == 0) {
+                auto device = std::make_unique<DeviceWatch>();
+                device->self = &self;
+                device->proxy = static_cast<pw_device*>(pw_registry_bind(self.registry_, id, type,
+                    std::min(version, std::uint32_t(PW_VERSION_DEVICE)), 0));
+                if (!device->proxy) return;
+                auto* record = device.get();
+                self.devices_.emplace(id, std::move(device));
+                pw_device_add_listener(record->proxy, &record->hook, &deviceEvents(), record);
             } else if (std::strcmp(type, PW_TYPE_INTERFACE_Port) == 0) {
                 auto port = std::make_unique<PortWatch>();
                 port->self = &self; port->identity.globalId = id;
@@ -422,6 +628,9 @@ public:
             if (const auto found = self.nodes_.find(id); found != self.nodes_.end()) {
                 destroyWatch(*found->second); self.nodes_.erase(found);
             }
+            if (const auto found = self.devices_.find(id); found != self.devices_.end()) {
+                destroyWatch(*found->second); self.devices_.erase(found);
+            }
             if (const auto found = self.ports_.find(id); found != self.ports_.end()) {
                 destroyWatch(*found->second); self.ports_.erase(found);
             }
@@ -443,6 +652,18 @@ public:
         auto& self = *static_cast<Impl*>(data);
         self.control([&] {
             if (id != PW_ID_CORE) return;
+            for (const auto& [deviceId, device] : self.devices_) {
+                (void)deviceId;
+                if (device->syncSequence != sequence) continue;
+                device->syncSequence = -1;
+                if (std::exchange(device->updated, false)) {
+                    self.requestDeviceRoutes(*device);
+                } else {
+                    device->current = std::move(device->pending);
+                    self.routingChanged();
+                }
+                break;
+            }
             if (sequence == self.discoverySequence_) {
                 if (self.discoveryRound_++ == 0)
                     self.discoverySequence_ = pw_core_sync(self.core_, PW_ID_CORE, 0);
@@ -451,11 +672,25 @@ public:
             }
             if (sequence == self.linksSequence_) {
                 self.linksConfirmed_ = true;
+                if (!self.cueReconfiguring_) self.cueLinksConfirmed_ = true;
                 self.refreshRouting();
             }
             if (sequence == self.cueCleanupSequence_) {
                 self.cueCleanupSequence_ = -1;
                 self.destroyOwnedCueLinks();
+                if (self.cueReconfiguring_) {
+                    self.cueRetireSequence_ = pw_core_sync(self.core_, PW_ID_CORE, 0);
+                    if (self.cueRetireSequence_ < 0) self.setError("Cannot retire the old cue links");
+                }
+            }
+            if (sequence == self.cueRetireSequence_) {
+                self.cueRetireSequence_ = -1;
+                self.refreshRouting();
+            }
+            if (sequence == self.cueLinksSequence_) {
+                self.cueLinksSequence_ = -1;
+                self.cueLinksConfirmed_ = true;
+                self.refreshRouting();
             }
         });
     }
@@ -504,8 +739,29 @@ public:
         });
     }
 
+    // PipeWire adds and removes buffers on the control loop. Size the
+    // staging for each large negotiated plane before the callback uses it.
+    static void addOutputBuffer(void*, void*, pw_buffer* buffer) noexcept
+    {
+        if (!buffer->buffer || buffer->buffer->n_datas != 1) return;
+        const auto capacity = buffer->buffer->datas[0].maxsize / sizeof(float);
+        if (capacity <= publicationFrames) return;
+        try {
+            buffer->user_data = new std::vector<float>(capacity);
+        } catch (const std::bad_alloc&) {
+            // An unstageable output follows the existing buffer-fault path.
+        }
+    }
+
+    static void removeOutputBuffer(void*, void*, pw_buffer* buffer) noexcept
+    {
+        delete static_cast<std::vector<float>*>(buffer->user_data);
+        buffer->user_data = nullptr;
+    }
+
     // Event tables must outlive listener registration.
     static const pw_node_events& nodeEvents() { static const auto value = [] { pw_node_events v{}; v.version=PW_VERSION_NODE_EVENTS; v.info=nodeInfo; return v; }(); return value; }
+    static const pw_device_events& deviceEvents() { static const auto value = [] { pw_device_events v{}; v.version=PW_VERSION_DEVICE_EVENTS; v.info=deviceInfo; v.param=deviceParam; return v; }(); return value; }
     static const pw_port_events& portEvents() { static const auto value = [] { pw_port_events v{}; v.version=PW_VERSION_PORT_EVENTS; v.info=portInfo; return v; }(); return value; }
     static const pw_link_events& observedLinkEvents() { static const auto value = [] { pw_link_events v{}; v.version=PW_VERSION_LINK_EVENTS; v.info=observedLinkInfo; return v; }(); return value; }
     static const pw_link_events& ownedLinkEvents() { static const auto value = [] { pw_link_events v{}; v.version=PW_VERSION_LINK_EVENTS; v.info=ownedLinkInfo; return v; }(); return value; }
@@ -513,7 +769,19 @@ public:
     static const pw_metadata_events& metadataEvents() { static const auto value = [] { pw_metadata_events v{}; v.version=PW_VERSION_METADATA_EVENTS; v.property=metadataProperty; return v; }(); return value; }
     static const pw_registry_events& registryEvents() { static const auto value = [] { pw_registry_events v{}; v.version=PW_VERSION_REGISTRY_EVENTS; v.global=global; v.global_remove=globalRemove; return v; }(); return value; }
     static const pw_core_events& coreEvents() { static const auto value = [] { pw_core_events v{}; v.version=PW_VERSION_CORE_EVENTS; v.done=coreDone; v.error=coreError; return v; }(); return value; }
-    static const pw_filter_events& filterEvents() { static const auto value = [] { pw_filter_events v{}; v.version=PW_VERSION_FILTER_EVENTS; v.state_changed=filterState; v.process=process; return v; }(); return value; }
+    static const pw_filter_events& filterEvents()
+    {
+        static const auto value = [] {
+            pw_filter_events events{};
+            events.version = PW_VERSION_FILTER_EVENTS;
+            events.state_changed = filterState;
+            events.add_buffer = addOutputBuffer;
+            events.remove_buffer = removeOutputBuffer;
+            events.process = process;
+            return events;
+        }();
+        return value;
+    }
 
     RoutingSnapshot collectRouting() const
     {
@@ -526,6 +794,11 @@ public:
             if (node == nodes_.end()) continue;
             identity.nodeSerial = node->second->serial;
             identity.nodeName = node->second->name;
+            identity.nodeDescription = node->second->description;
+            if (node->second->profileDevice <= std::uint32_t(std::numeric_limits<std::int32_t>::max())) {
+                if (const auto device = devices_.find(node->second->device); device != devices_.end())
+                    identity.unavailable = device->second->current.unavailable(static_cast<std::int32_t>(node->second->profileDevice));
+            }
             identity.audioSink = node->second->mediaClass == "Audio/Sink" && node->second->state != PW_NODE_STATE_ERROR;
             identity.monitor |= watch->control;
             if (isPlaybackPort(identity)) snapshot.playbackPorts.push_back(std::move(identity));
@@ -537,9 +810,9 @@ public:
         auto snapshot = collectRouting();
         snapshot.defaultMaster = resolveAudioRouting(snapshot, {}).master;
         snapshot.master = routes_.master; snapshot.cue = routes_.cue;
-        snapshot.masterReady = ready(); snapshot.cueReady = cueGate_.load(std::memory_order_acquire) &&
-            cueBuffersReady_.load(std::memory_order_acquire) && ready();
-        snapshot.cueStatus = cueStatus_.load(std::memory_order_acquire);
+        snapshot.masterReady = ready();
+        snapshot.cueStatus = cueRouteStatus(snapshot.masterReady);
+        snapshot.cueReady = snapshot.cueStatus == CueRouteStatus::Ready;
         snapshot.masterError = error_[0] ? error_.data() : routes_.masterError;
         snapshot.cueError = cueError_;
         return snapshot;
@@ -553,6 +826,46 @@ public:
             return result;
         } catch (...) {
             if (loopStarted_) pw_thread_loop_unlock(loop_);
+            throw;
+        }
+    }
+    bool reconfigureCue(const RoutingConfig& routing)
+    {
+        if (!loopStarted_) return false;
+        pw_thread_loop_lock(loop_);
+        try {
+            const auto selected = resolveAudioRouting(collectRouting(), RoutingConfig{routing.master, {}});
+            const bool accepted = ready() && routes_.master && selected.master &&
+                samePortIdentity(routes_.master->left, selected.master->left) &&
+                samePortIdentity(routes_.master->right, selected.master->right);
+            const bool sameCue = (!routing.cue && !config_.cue) ||
+                (routing.cue && config_.cue &&
+                    samePortIdentity(routing.cue->left, config_.cue->left) &&
+                    samePortIdentity(routing.cue->right, config_.cue->right));
+            // A duplicate Apply must not restart link retirement or discard the
+            // acknowledgement for the same pair that is currently being linked.
+            const bool samePendingCue = sameCue && !cueFailed_ &&
+                (cueReconfiguring_ || cueLinksSequence_ >= 0);
+            if (accepted && !samePendingCue) {
+                config_ = routing;
+                setCueGate(false);
+                setCueActivity(false);
+                cueStatus_.store(CueRouteStatus::Pending, std::memory_order_release);
+                cueError_.clear();
+                routes_.cue.reset();
+                cueLinksConfirmed_ = cueFailed_ = false;
+                cueLinksSequence_ = -1;
+                cueReconfiguring_ = true;
+                cueResetRequest_.fetch_add(1, std::memory_order_release);
+                if (cueCleanupSequence_ < 0 && cueRetireSequence_ < 0) {
+                    cueCleanupSequence_ = pw_core_sync(core_, PW_ID_CORE, 0);
+                    if (cueCleanupSequence_ < 0) setError("Cannot start cue link cleanup");
+                }
+            }
+            pw_thread_loop_unlock(loop_);
+            return accepted;
+        } catch (...) {
+            pw_thread_loop_unlock(loop_);
             throw;
         }
     }
@@ -591,11 +904,18 @@ public:
         pw_link_add_listener(link.proxy, &link.infoHook, &ownedLinkEvents(), &link);
         return true;
     }
+    bool routingDiscoveryReady() const
+    {
+        return discoveryReady_ && std::ranges::none_of(devices_, [](const auto& entry) {
+            return entry.second->syncSequence >= 0;
+        });
+    }
+
     void routingChanged()
     {
         if (shuttingDown_ || !filter_) return;
         if (discoveryOnly_) return;
-        if (!routesCreated_ && discoveryReady_ && findOutputPorts()) {
+        if (!routesCreated_ && routingDiscoveryReady() && findOutputPorts()) {
             routes_ = resolveAudioRouting(collectRouting(), config_);
             cueStatus_.store(routes_.cueStatus, std::memory_order_release);
             cueError_ = routes_.cueError;
@@ -609,29 +929,71 @@ public:
         }
         refreshRouting();
     }
+    static void cueResetComplete(void* data, std::uint64_t) noexcept
+    {
+        auto& self = *static_cast<Impl*>(data);
+        self.control([&] {
+            if (self.cueReconfiguring_) self.refreshRouting();
+        });
+    }
+
+    void installPendingCue()
+    {
+        if (!cueReconfiguring_ || cueCleanupSequence_ >= 0 || cueRetireSequence_ >= 0 ||
+            cueResetApplied_.load(std::memory_order_acquire) != cueResetRequest_.load(std::memory_order_relaxed))
+            return;
+        // The prior links are gone and the audio thread has discarded any cue
+        // PCM retained for that route. Master publication never stopped.
+        cueReconfiguring_ = false;
+        setCueGate(false);
+        auto selected = resolveAudioRouting(collectRouting(), RoutingConfig{routes_.master, config_.cue});
+        cueStatus_.store(selected.cueStatus, std::memory_order_release);
+        cueError_ = std::move(selected.cueError);
+        routes_.cue = std::move(selected.cue);
+        if (!routes_.cue) return;
+        if (!createLink(2) || !createLink(3)) {
+            failCue(CueRouteStatus::LinkError, "Cannot create both owned cue links; cue remains muted");
+            return;
+        }
+        cueLinksSequence_ = pw_core_sync(core_, PW_ID_CORE, 0);
+        if (cueLinksSequence_ < 0)
+            failCue(CueRouteStatus::LinkError, "Cannot confirm the owned cue links");
+    }
     void refreshRouting()
     {
         if (shuttingDown_ || !routesCreated_ || !routes_.master || error_[0]) return;
+        installPendingCue();
         const auto check = resolveAudioRouting(collectRouting(), RoutingConfig{routes_.master, routes_.cue});
         if (!check.master) { setError("Master playback endpoint disappeared or changed; select it again"); return; }
-        if (routes_.cue && !check.cue && !cueFailed_)
-            failCue(CueRouteStatus::MissingEndpoint, "Cue playback endpoint disappeared or changed; select it again");
+        if (routes_.cue && !check.cue) {
+            constexpr auto missingCue = "Cue playback endpoint disappeared or changed; select it again";
+            if (!cueFailed_) {
+                failCue(CueRouteStatus::MissingEndpoint, missingCue);
+            } else if (check.cueStatus == CueRouteStatus::MissingEndpoint &&
+                       cueStatus_.load(std::memory_order_relaxed) != CueRouteStatus::MissingEndpoint) {
+                // Link removal can arrive before the sink disappears from the registry.
+                // Update the diagnosis without restarting cue link cleanup.
+                cueError_ = missingCue;
+                cueStatus_.store(CueRouteStatus::MissingEndpoint, std::memory_order_release);
+            }
+        }
         for (std::size_t index = 0; index < owned_.size(); ++index) {
             const auto& link = owned_[index];
-            if (!link.proxy) continue;
+            if (!link.proxy || (index >= 2 && !routes_.cue)) continue;
             if (link.state < PW_LINK_STATE_INIT ||
                 (link.seen && (link.output != outputs_[index] || link.input != destination(index)))) {
                 if (index < 2) { setError("Owned master link failed or changed; select the output again"); return; }
                 if (!cueFailed_) failCue(CueRouteStatus::LinkError, "Owned cue link failed or changed; select it again");
             }
         }
-        if (linksConfirmed_ && routes_.cue && !cueFailed_)
+        if (cueLinksConfirmed_ && routes_.cue && !cueFailed_)
             for (const auto& [id, link] : links_)
                 for (std::size_t index = 2; index < 4; ++index)
                     if (link->output == outputs_[index] &&
                         (id != owned_[index].globalId || link->input != destination(index)))
                         failCue(CueRouteStatus::UnexpectedLink, "Unexpected outgoing cue link; cue muted until explicitly reselected");
-        if (routes_.cue && cueBufferFault_.load(std::memory_order_relaxed) && !cueFailed_)
+        const bool cueBufferFailed = cueReadiness_.load(std::memory_order_acquire) & cueBufferFault;
+        if (routes_.cue && cueBufferFailed && !cueFailed_)
             failCue(CueRouteStatus::LinkError, "Cue output buffer became unavailable; cue remains muted");
         auto healthy = [&](std::size_t index) {
             const auto& link = owned_[index];
@@ -652,11 +1014,41 @@ public:
         }
         const bool master = linksConfirmed_ && healthy(0) && healthy(1);
         masterGate_.store(master, std::memory_order_release);
-        const bool cue = master && routes_.cue && !cueFailed_ && healthy(2) && healthy(3);
-        cueGate_.store(cue, std::memory_order_release);
-        if (cue) cueStatus_.store(cueBuffersReady_.load(std::memory_order_acquire) ?
-            CueRouteStatus::Ready : CueRouteStatus::Pending, std::memory_order_release);
+        const bool cue = master && cueLinksConfirmed_ && routes_.cue && !cueFailed_ && healthy(2) && healthy(3);
+        // A paused link is still valid and can resume without reconfiguring
+        // the filter. Keep its render gate open but withhold ready status.
+        setCueActivity(cue && owned_[2].state == PW_LINK_STATE_ACTIVE &&
+            owned_[3].state == PW_LINK_STATE_ACTIVE);
+        setCueGate(cue);
         ready_.store(master && activated_ && filterState_ == PW_FILTER_STATE_STREAMING, std::memory_order_release);
+    }
+
+    bool hasObsoleteSourceBinding(const RenderCore::Command& command) const noexcept
+    {
+        using Type = RenderCore::Command::Type;
+        switch (command.type) {
+        case Type::SeekNextCue:
+        case Type::ScratchBegin:
+        case Type::ScratchMove:
+        case Type::ScratchEnd:
+        case Type::ResidentHoldArm:
+        case Type::ResidentHoldEnter:
+        case Type::ResidentHoldExit:
+        case Type::ResidentHoldCancel:
+        case Type::HotCue:
+        case Type::HotCueClear:
+            return command.deck >= sourceGeneration_.size() ||
+                command.sourceGeneration != sourceGeneration_[command.deck];
+        default:
+            return false;
+        }
+    }
+
+    bool acknowledgeRetiredScratchRelease(const RenderCore::Command& command) const noexcept
+    {
+        // A paired release of an already retired source is a safe no-op.
+        return command.deck < sourceGeneration_.size() &&
+            command.type == RenderCore::Command::Type::ScratchEnd && command.scratchToken != 0;
     }
 
     void consumeCommands() noexcept
@@ -664,22 +1056,8 @@ public:
         for (std::size_t count = 0; count < TransportQueue::capacity; ++count) {
             RenderCore::Command command;
             if (!commands_.tryPop(command)) break;
-            const bool scratch = command.type == RenderCore::Command::Type::ScratchBegin ||
-                command.type == RenderCore::Command::Type::ScratchMove ||
-                command.type == RenderCore::Command::Type::ScratchEnd;
-            const bool hold = command.type == RenderCore::Command::Type::ResidentHoldArm ||
-                command.type == RenderCore::Command::Type::ResidentHoldEnter ||
-                command.type == RenderCore::Command::Type::ResidentHoldExit ||
-                command.type == RenderCore::Command::Type::ResidentHoldCancel;
-            const bool validDeck = command.deck < sourceGeneration_.size();
-            const bool hotCue = command.type == RenderCore::Command::Type::HotCue ||
-                command.type == RenderCore::Command::Type::HotCueClear;
-            const bool sourceBound = scratch || hold || hotCue;
-            const bool stale = sourceBound && validDeck && command.sourceGeneration != sourceGeneration_[command.deck];
-            // A paired release of an already retired source is a safe no-op;
-            // it must never stop a new source's gesture. Stale new motion fails.
-            const bool applied = sourceBound && !validDeck ? false : stale ?
-                command.type == RenderCore::Command::Type::ScratchEnd && command.scratchToken != 0 : renderer_.apply(command);
+            const bool applied = hasObsoleteSourceBinding(command) ?
+                acknowledgeRetiredScratchRelease(command) : renderer_.apply(command);
             applied ? ++applied_ : ++rejected_;
             lastCommandId_ = command.id;
         }
@@ -701,20 +1079,20 @@ public:
     }
     bool requestSourceContinuation(std::size_t deck, std::unique_ptr<PreparedPlayback>& candidate,
                                    std::uint64_t expectedSourceGeneration,
-                                   std::uint64_t expectedTransportRevision, std::uint64_t frame,
+                                   std::uint64_t expectedTransportRevision, double position,
                                    std::uint64_t generation, std::uint64_t residentHoldRangeId) noexcept
     {
         if (!ready() || !candidate || candidate->isLive() || candidate->errorCode() ||
             replacementPlayback_ || handoff_.busy() || deck >= RenderCore::deckCount ||
             generation <= lastRequestedGeneration_ || generation <= expectedSourceGeneration ||
-            frame >= candidate->frames() ||
+            !std::isfinite(position) || position < 0 || position >= double(candidate->frames()) ||
             expectedTransportRevision == std::numeric_limits<std::uint64_t>::max())
             return false;
         const auto source = candidate->sourceRef();
         if (!source.setStemGain || !source.stemGain || !candidate->configureStemRamps(240) ||
-            !candidate->primedForContinuation(frame)) return false;
+            !candidate->primedForContinuation(position)) return false;
         if (!handoff_.request({deck, source, candidate.get(), generation, SourceHandoff::Kind::Continuation,
-                              expectedSourceGeneration, expectedTransportRevision, frame, residentHoldRangeId}))
+                              expectedSourceGeneration, expectedTransportRevision, position, residentHoldRangeId}))
             return false;
         replacementDeck_ = deck;
         replacementKind_ = SourceHandoff::Kind::Continuation;
@@ -738,6 +1116,7 @@ public:
         if (!ready()) return false;
         const bool global = command.type == RenderCore::Command::Type::MasterGain ||
                             command.type == RenderCore::Command::Type::Crossfader ||
+                            command.type == RenderCore::Command::Type::CrossfaderStep ||
                             command.type == RenderCore::Command::Type::CueGain;
         if (!global && handoff_.busy() && command.deck == replacementDeck_ &&
             replacementKind_ == SourceHandoff::Kind::Replacement) return false;
@@ -784,10 +1163,10 @@ public:
         const auto& timing = timing_.counters();
         state.maxExecutionNs = timing.maxExecutionNs; state.deadlineMisses = timing.deadlineMisses;
         state.streamFramesMin = streamFramesMax_ ? streamFramesMin_ : 0; state.streamFramesMax = streamFramesMax_;
-        state.cueReady = cueGate_.load(std::memory_order_acquire) &&
-            cueBuffersReady_.load(std::memory_order_acquire) && ready();
-        state.cueRouteStatus = cueStatus_.load(std::memory_order_acquire);
-        state.graphRate = graphRate_.load(std::memory_order_relaxed); state.ready = ready();
+        state.ready = ready();
+        state.cueRouteStatus = cueRouteStatus(state.ready);
+        state.cueReady = state.cueRouteStatus == CueRouteStatus::Ready;
+        state.graphRate = graphRate_.load(std::memory_order_relaxed);
         return state;
     }
     void accumulateMeters(const RenderCore::Meters& block) noexcept
@@ -813,11 +1192,133 @@ public:
         finish(meters_.master); finish(meters_.cue);
     }
 
+    struct RetainedOutput {
+        std::array<std::array<float, publicationFrames>, 4> samples{};
+        RenderCore::CueBlock cueBlock;
+        CallbackTiming::DriverClock clock;
+        std::uint64_t fadingReplacementGeneration = 0;
+        bool valid = false, includesCue = false, cueRemixable = false;
+
+        bool matches(const CallbackTiming::DriverClock& now) const noexcept
+        {
+            const auto capabilities = clockCapabilities();
+            if (clock.id != now.id || clock.rateNum != now.rateNum ||
+                clock.rateDenom != now.rateDenom || !now.duration ||
+                clock.duration != now.duration || (now.flags & capabilities.discontinuityFlag) ||
+                now.position <= clock.position)
+                return false;
+
+            // PipeWire advances its cycle counter with the graph. A genuine
+            // resync must not turn an old buffer into the first block of a
+            // different clock sequence.
+            const auto distance = now.position - clock.position;
+            const auto cycles = static_cast<std::uint32_t>(now.cycle - clock.cycle);
+            return distance % now.duration == 0 &&
+                (!capabilities.cycle || distance / now.duration == cycles);
+        }
+    };
+
+    bool restoreOutput(const CallbackTiming::DriverClock& clock, std::uint32_t frames,
+                       const OutputPointers& outputs, bool cue, std::uint64_t replacementGeneration) noexcept
+    {
+        if (!std::exchange(retained_.valid, false) ||
+            retained_.fadingReplacementGeneration != replacementGeneration || !retained_.matches(clock))
+            return false;
+
+        std::array<RenderCore::Command, TransportQueue::capacity> pending;
+        const auto queued = std::span(pending).first(commands_.pending(pending));
+        const auto finalId = queued.empty() ? 0 : queued.back().id;
+        std::size_t cueCount = 0, retiredReleases = 0;
+        bool deferMix = false;
+        // Compact the snapshot only. Obsolete commands do not affect the
+        // saved samples. Transport edits need a fresh block. Keep mix
+        // changes queued for the first render following the saved block.
+        for (const auto& command : queued) {
+            if (hasObsoleteSourceBinding(command)) {
+                retiredReleases += acknowledgeRetiredScratchRelease(command);
+                continue;
+            }
+            using Type = RenderCore::Command::Type;
+            switch (command.type) {
+            case Type::CueOn:
+            case Type::CueOff:
+            case Type::CueToggle:
+            case Type::CueGain:
+                pending[cueCount++] = command;
+                break;
+            case Type::DeckGain:
+            case Type::MasterGain:
+            case Type::Crossfader:
+            case Type::CrossfaderStep:
+            case Type::EqGain:
+                deferMix = true;
+                break;
+            default:
+                return false;
+            }
+        }
+        const bool sendCue = cue && retained_.includesCue;
+        const bool remixCue = sendCue && retained_.cueRemixable && !deferMix && cueCount != 0;
+        const auto fullCue = std::span(cueScratch_).first(frames * 2U);
+        if (remixCue && !renderer_.remixCue(retained_.cueBlock, queued.first(cueCount), fullCue))
+            return false;
+
+        // A source handoff can split the render into two owners. Its final
+        // cue samples are valid, but their taps cannot be remixed against one
+        // owner. Apply queued cue adjustments with the next fresh render.
+        for (std::size_t channel = 0; channel < 2; ++channel)
+            std::copy_n(retained_.samples[channel].data(), frames, outputs[channel]);
+        if (sendCue) {
+            if (remixCue) {
+                for (std::size_t frame = 0; frame < frames; ++frame) {
+                    outputs[2][frame] = fullCue[frame * 2];
+                    outputs[3][frame] = fullCue[frame * 2 + 1];
+                }
+            } else {
+                for (std::size_t channel = 2; channel < outputs.size(); ++channel)
+                    std::copy_n(retained_.samples[channel].data(), frames, outputs[channel]);
+            }
+        }
+        if (remixCue) {
+            commands_.consumePending(static_cast<std::uint32_t>(queued.size()));
+            applied_ += cueCount + retiredReleases;
+            rejected_ += queued.size() - cueCount - retiredReleases;
+            lastCommandId_ = finalId;
+            meters_.cue = renderer_.meters().cue;
+        }
+        return true;
+    }
+
     static void process(void* data, spa_io_position* position) noexcept
     {
         auto& self = *static_cast<Impl*>(data);
         const auto began = Clock::now();
-        self.tap_.beginBlock();
+        const auto cueStateAtEntry = self.cueReadiness_.load(std::memory_order_acquire);
+        const auto cueReset = self.cueResetRequest_.load(std::memory_order_acquire);
+        const bool resettingCue = cueReset != self.cueResetApplied_.load(std::memory_order_relaxed);
+        // Acknowledge only after this callback returns its buffers. Until then
+        // the control loop cannot open another cue route on these ports.
+        struct CueResetReceipt {
+            Impl& self;
+            std::uint32_t requested;
+            bool pending;
+            ~CueResetReceipt()
+            {
+                if (!pending) return;
+                self.cueResetApplied_.store(requested, std::memory_order_release);
+                // Without a wake-up, both link barriers can finish before this
+                // callback and leave a cue-only rebuild waiting for unrelated I/O.
+                pw_loop_signal_event(pw_thread_loop_get_loop(self.loop_), self.cueResetEvent_);
+            }
+        } cueResetReceipt{self, cueReset, resettingCue};
+        const auto cueGeneration = cueStateAtEntry & ~cueStateMask;
+        const bool activationChanged = cueGeneration != self.cueOutputGeneration_;
+        self.cueOutputGeneration_ = cueGeneration;
+        if (resettingCue || activationChanged) {
+            self.cueMissedBlock_ = false;
+            if (self.lastPublication_) self.lastPublication_->hasCueSamples = false;
+            self.retained_.includesCue = self.retained_.cueRemixable = false;
+        }
         SourceHandoff::Request replacement;
         const bool replacementPending = self.handoff_.readPending(replacement);
         bool replacementCompleted = false, replacementInstalled = false;
@@ -825,53 +1326,146 @@ public:
         ++self.callbacks_;
         CallbackTiming::DriverClock clock;
         if (position) {
-            clock.id = position->clock.id; clock.position = position->clock.position;
+            clock.id = std::atomic_ref<const std::uint32_t>(position->clock.id).load(std::memory_order_relaxed);
+            clock.position = std::atomic_ref<const std::uint64_t>(position->clock.position).load(std::memory_order_relaxed);
+            clock.nsec = std::atomic_ref<const std::uint64_t>(position->clock.nsec).load(std::memory_order_relaxed);
             clock.duration = position->clock.duration; clock.rateNum = position->clock.rate.num;
             clock.rateDenom = position->clock.rate.denom; clock.flags = position->clock.flags;
 #ifdef SPA_IO_CLOCK_FLAG_XRUN_RECOVER
-            clock.cycle = position->clock.cycle;
+            clock.cycle = std::atomic_ref<const std::uint32_t>(position->clock.cycle).load(std::memory_order_relaxed);
 #endif
         }
         const bool durationValid = position && clock.duration && clock.duration <= std::numeric_limits<std::uint32_t>::max();
         const auto frames = durationValid ? static_cast<std::uint32_t>(clock.duration) : 0;
         const bool rateValid = position && clock.rateNum &&
             std::uint64_t(clock.rateDenom) == std::uint64_t(clock.rateNum) * RenderCore::sampleRate;
+        const bool canReplay = rateValid && frames && frames <= publicationFrames;
+        // The graph may briefly call its former followers on their own clocks
+        // during a driver handoff. Until the new graph clock arrives, return
+        // empty buffers without consuming source or duplicating the recording.
+        const bool unclockedHandoff = durationValid && !clock.nsec && !clock.position &&
+            self.playbackInitialized_.load(std::memory_order_acquire);
+        if (durationValid && callbackExpired(position->clock, clock)) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began).count();
+            self.timing_.observe(static_cast<std::uint64_t>(elapsed), 0, &clock);
+            return;
+        }
+        // A second invocation for an already published graph cycle owns the
+        // same output. Keep its staged PCM and leave transport at its next frame.
+        const bool repeated = canReplay && clock.nsec && self.lastPublication_ &&
+            sameGraphBlock(self.lastPublication_->clock, clock);
+        // A clockless handoff returns empty buffers. Keep both the stamp
+        // and its staged samples intact in case the old cycle is retried.
+        const bool freshPublication = !repeated && !unclockedHandoff;
+        if (freshPublication) self.lastPublication_.reset();
+
+        self.tap_.beginBlock();
         if (position && clock.rateNum)
             self.graphRate_.store(clock.rateDenom / clock.rateNum, std::memory_order_relaxed);
         if (!rateValid && position) self.graphFault_.store(true, std::memory_order_relaxed);
         if (rateValid) self.graphValid_.store(true, std::memory_order_release);
         std::array<pw_buffer*, 4> buffers{};
-        std::array<float*, 4> outputs{};
+        OutputPointers outputs{}, mapped{};
         std::array<bool, 4> valid{};
+        // An inactive cue link can have buffers before it can consume them.
+        // Leave both ports alone until this activation has a live stereo route.
+        const bool acquireCue = !resettingCue && self.cueActivationOpen(cueStateAtEntry);
         for (std::size_t index = 0; index < 4; ++index) {
+            if (index >= 2 && !acquireCue) continue;
             auto* buffer = buffers[index] = pw_filter_dequeue_buffer(self.portData_[index]);
             if (!buffer || !buffer->buffer || buffer->buffer->n_datas != 1) continue;
             auto& plane = buffer->buffer->datas[0];
-            if (plane.chunk) { plane.chunk->offset=0; plane.chunk->stride=sizeof(float); plane.chunk->size=0; }
-            buffer->size = 0;
             if (frames && plane.data && plane.chunk && frames <= plane.maxsize / sizeof(float) &&
                 reinterpret_cast<std::uintptr_t>(plane.data) % alignof(float) == 0) {
-                outputs[index] = static_cast<float*>(plane.data); valid[index] = true;
-                std::fill_n(outputs[index], frames, 0.F);
+                if (frames <= publicationFrames) {
+                    outputs[index] = self.publishScratch_[index].data();
+                } else {
+                    auto* staged = static_cast<std::vector<float>*>(buffer->user_data);
+                    if (!staged || frames > staged->size()) continue;
+                    outputs[index] = staged->data();
+                }
+                mapped[index] = static_cast<float*>(plane.data);
+                valid[index] = true;
+                if (freshPublication) std::fill_n(outputs[index], frames, 0.F);
             }
         }
-        const bool masterValid = valid[0] && valid[1];
+        // Missing buffers in a superseded callback cannot establish a route fault.
+        // Return every buffer acquired here without consuming transport or retained PCM.
+        const bool expiredDuringAcquire = durationValid &&
+            (unclockedHandoff || callbackExpired(position->clock, clock));
+        const bool masterValid = !expiredDuringAcquire && valid[0] && valid[1];
+        const bool cueValid = !expiredDuringAcquire && valid[2] && valid[3];
         if (masterValid) self.masterBuffersReady_.store(true, std::memory_order_release);
-        bool cue = self.cueGate_.load(std::memory_order_acquire);
-        if (cue && self.ready() && rateValid && masterValid && (!valid[2] || !valid[3])) {
-            // Initial link allocation can precede the first usable cue pair.
-            // Only a pair that was actually usable can subsequently be lost.
-            if (self.cueBuffersReady_.load(std::memory_order_acquire)) {
-                self.cueGate_.store(false, std::memory_order_release);
-                self.cueBufferFault_.store(true, std::memory_order_relaxed);
+        bool cue = acquireCue && self.cueActivationOpen(cueStateAtEntry);
+        // A ready graph can temporarily lose its buffers while PipeWire
+        // renegotiates the quantum. One missing block uses the allowance
+        // until the required buffers are seen again.
+        const bool readyForQuantum = !expiredDuringAcquire && durationValid && rateValid && self.ready();
+        // Count missing buffers by graph block. A callback can retry a block
+        // that was already published or one that is still missing its pair.
+        const bool sameMasterMiss = canReplay && clock.nsec && self.masterMissedBlock_ &&
+            sameGraphBlock(*self.masterMissedBlock_, clock);
+        // A short master buffer can recur until this resize block renders.
+        // A different block cannot borrow its resize allowance.
+        const bool changingQuantum = readyForQuantum && (!self.masterMissedBlock_ || sameMasterMiss) &&
+            self.lastUsableQuantum_ && self.lastUsableQuantum_ != frames;
+        const bool retryMaster = readyForQuantum && !masterValid &&
+            (!self.masterMissedBlock_ || repeated || sameMasterMiss) &&
+            self.playbackInitialized_.load(std::memory_order_acquire) &&
+            (!buffers[0] || valid[0]) && (!buffers[1] || valid[1]);
+        const bool duplicateMasterMiss = retryMaster && (repeated || sameMasterMiss);
+        if (readyForQuantum && !repeated) {
+            if (masterValid) {
+                self.masterMissedBlock_.reset();
+                self.lastUsableQuantum_ = !cue || cueValid ? frames : 0;
+            } else {
+                self.masterMissedBlock_ = clock;
             }
+        }
+        if (cue && self.ready() && rateValid && masterValid && !cueValid) {
+            // A paused link may become active before its first usable pair.
+            // Once this activation has published stereo, allow one missing
+            // block. A returned invalid buffer still faults at a steady quantum.
+            const bool onlyMissing = (!buffers[2] || valid[2]) && (!buffers[3] || valid[3]);
+            const bool missedPreviousBlock = !repeated && self.cueMissedBlock_;
+            // A retry of the same resizing block may see the same short
+            // mapping until its first complete stereo pair is published.
+            const bool retryingResize = repeated && self.cueMissedBlock_ &&
+                self.lastPublication_->changingQuantum;
+            if (!changingQuantum && !retryingResize && (!onlyMissing ||
+                (missedPreviousBlock && (cueStateAtEntry & cuePublished)))) {
+                self.markCueBufferFault(cueStateAtEntry);
+            }
+            // A repeated callback can only replay this block's existing audio.
+            if (!repeated) self.cueMissedBlock_ = true;
             cue = false;
         }
-        if (cue && valid[2] && valid[3]) self.cueBuffersReady_.store(true, std::memory_order_release);
+        // A recoverable cue miss may be followed by a complete retry of
+        // this stamp. Stage its full stereo PCM even without mapped ports.
+        bool stageCue = canReplay && acquireCue && self.cueActivationOpen(cueStateAtEntry);
+        if (stageCue && !cueValid) {
+            for (std::size_t channel = 2; channel < outputs.size(); ++channel)
+                outputs[channel] = self.publishScratch_[channel].data();
+        }
         std::uint64_t rendered = 0;
-        if (!durationValid || (self.ready() && !masterValid)) {
-            ++self.invalidBuffers_; self.bufferFault_.store(true, std::memory_order_relaxed);
-        } else if (self.ready() && rateValid && masterValid) {
+        bool capturedCue = false;
+        // A continuation preserves the output timeline while it waits for
+        // resident OUT. Publish already rendered audio before advancing it.
+        const bool replacing = replacementPending && replacement.kind == SourceHandoff::Kind::Replacement;
+        const auto replacementGeneration = replacing ? replacement.generation : 0;
+        bool retainRenderedOutput = true;
+        const bool resumed = !repeated && canReplay && self.ready() && masterValid &&
+            self.restoreOutput(clock, frames, outputs, cue || stageCue, replacementGeneration);
+        // A single master miss did not advance the renderer. Keep its previous
+        // unpublished block only while the graph is still in the same sequence.
+        const bool awaitingMaster = retryMaster && self.retained_.valid &&
+            self.retained_.fadingReplacementGeneration == replacementGeneration && self.retained_.matches(clock);
+        if (!repeated && !expiredDuringAcquire && !resumed && !awaitingMaster) self.retained_.valid = false;
+        if (!durationValid || (!expiredDuringAcquire && self.ready() && !masterValid &&
+                               !changingQuantum && !duplicateMasterMiss)) {
+            ++self.invalidBuffers_;
+            if (!retryMaster) self.bufferFault_.store(true, std::memory_order_relaxed);
+        } else if (!repeated && !resumed && self.ready() && rateValid && masterValid) {
             self.consumeCommands(); self.meters_ = {};
             const auto tryContinuation = [&]() noexcept {
                 if (!replacementPending || replacementCompleted || replacement.kind != SourceHandoff::Kind::Continuation)
@@ -881,8 +1475,8 @@ public:
                 const auto* previous = self.activePlaybacks_[replacement.deck];
                 const auto status = previous && replacement.playback &&
                     self.sourceGeneration_[replacement.deck] == replacement.expectedSourceGeneration &&
-                    !replacement.playback->errorCode() && replacement.playback->primedForContinuation(replacement.frame) ?
-                    self.renderer_.continuationStatus(replacement.deck, replacement.source, replacement.frame,
+                    !replacement.playback->errorCode() && replacement.playback->primedForContinuation(replacement.position) ?
+                    self.renderer_.continuationStatus(replacement.deck, replacement.source, replacement.position,
                         replacement.expectedTransportRevision, replacement.residentHoldRangeId) :
                     RenderCore::ContinuationStatus::Invalid;
                 if (status == RenderCore::ContinuationStatus::WaitingForHoldOut) return;
@@ -893,7 +1487,7 @@ public:
                         self.renderer_.starvedFrames(replacement.deck), self.renderer_.readFailed(replacement.deck) ||
                         previous->errorCode()};
                     replacementInstalled = self.renderer_.continueSource(replacement.deck, replacement.source,
-                        replacement.frame, replacement.expectedTransportRevision, replacement.residentHoldRangeId);
+                        replacement.position, replacement.expectedTransportRevision, replacement.residentHoldRangeId);
                     if (replacementInstalled) {
                         self.activePlaybacks_[replacement.deck] = replacement.playback;
                         self.sourceGeneration_[replacement.deck] = replacement.generation;
@@ -916,6 +1510,7 @@ public:
                             (self.activePlaybacks_[replacement.deck] && self.activePlaybacks_[replacement.deck]->errorCode())};
                         replacementInstalled = self.renderer_.replaceSource(replacement.deck, replacement.source);
                         replacementCompleted = true;
+                        retainRenderedOutput = replacementInstalled;
                     }
                     if (replacementInstalled) {
                         self.activePlaybacks_[replacement.deck] = replacement.playback;
@@ -928,34 +1523,47 @@ public:
                 auto count = std::min<std::uint32_t>(scratchFrames, frames - offset);
                 const bool heldPrefix = replacementPending && !replacementCompleted && replacement.residentHoldRangeId;
                 const auto beforeHold = heldPrefix ? self.renderer_.residentHoldState(replacement.deck) : AudioResidentHoldState{};
+                const bool processedHold = heldPrefix && self.renderer_.tempoState(replacement.deck).active;
                 if (heldPrefix) {
-                    if (beforeHold.audibleFrame >= beforeHold.outFrame) {
+                    count = std::uint32_t(self.renderer_.continuationPrefixFrames(replacement.deck, count));
+                    if (!count) {
                         replacementCompleted = true;
                         continue;
                     }
-                    count = std::uint32_t(std::min<std::uint64_t>(count, beforeHold.outFrame-beforeHold.audibleFrame));
                 }
                 auto master = std::span(self.masterScratch_).first(count * 2U);
                 auto cuePcm = std::span(self.cueScratch_).first(count * 2U);
-                if (!self.renderer_.renderBuses(master, cuePcm)) {
+                // Never append cue state across an in-block source handoff.
+                const bool wholeCue = count == frames || (!replacementPending && (!offset || capturedCue));
+                capturedCue = stageCue && self.cueActivationOpen(cueStateAtEntry) && retainRenderedOutput && wholeCue &&
+                    (self.renderer_.sourceFrames(0) || self.renderer_.sourceFrames(1));
+                const bool produced = capturedCue ?
+                    self.renderer_.captureBuses(master, cuePcm, self.retained_.cueBlock, offset) :
+                    self.renderer_.renderBuses(master, cuePcm);
+                if (!produced) {
                     ++self.invalidBuffers_; self.bufferFault_.store(true, std::memory_order_relaxed); break;
                 }
                 if (heldPrefix) {
                     const auto afterHold = self.renderer_.residentHoldState(replacement.deck);
                     // A malformed/failed resident prefix cannot leave a borrowed
                     // candidate waiting forever. No wrap was allowed in this span.
-                    if (!afterHold.active || afterHold.rangeId != beforeHold.rangeId ||
-                        afterHold.linearFrame != replacement.frame ||
-                        afterHold.audibleFrame != beforeHold.audibleFrame+count)
+                    const bool validAdvance = processedHold
+                        ? afterHold.audibleFrame >= beforeHold.audibleFrame && afterHold.audibleFrame <= beforeHold.outFrame &&
+                            afterHold.audibleFrame-beforeHold.audibleFrame <= std::uint64_t(std::ceil(1.06*count))+1
+                        : afterHold.audibleFrame == beforeHold.audibleFrame+count;
+                    if (!afterHold.active || !afterHold.ready || afterHold.rangeId != beforeHold.rangeId ||
+                        afterHold.linearFrame != std::uint64_t(replacement.position) || !validAdvance)
                         replacementCompleted = true;
                 }
                 self.accumulateMeters(self.renderer_.meters());
                 self.tap_.push(master);
-                cue = cue && self.cueGate_.load(std::memory_order_acquire);
+                const bool cueOpen = self.cueActivationOpen(cueStateAtEntry);
+                cue = cue && cueOpen;
+                stageCue = stageCue && cueOpen;
                 for (std::size_t frame = 0; frame < count; ++frame) {
                     outputs[0][offset + frame] = master[frame * 2];
                     outputs[1][offset + frame] = master[frame * 2 + 1];
-                    if (cue) {
+                    if (cue || stageCue) {
                         outputs[2][offset + frame] = cuePcm[frame * 2];
                         outputs[3][offset + frame] = cuePcm[frame * 2 + 1];
                     }
@@ -969,19 +1577,117 @@ public:
         }
         // A control-loop link notification may close the cue gate while this
         // block is rendered. Recheck before handing either cue buffer back.
-        if (!self.cueGate_.load(std::memory_order_acquire))
-            for (std::size_t index = 2; index < 4; ++index)
-                if (valid[index]) std::fill_n(outputs[index], frames, 0.F);
+        const bool cueOpen = acquireCue && self.cueActivationOpen(cueStateAtEntry);
+        cue = cue && cueOpen;
+        if (repeated && !cueOpen) self.lastPublication_->hasCueSamples = false;
+        const bool copyCue = cue && (!repeated || self.lastPublication_->hasCueSamples) &&
+            (!resumed || self.retained_.includesCue);
+
+        bool expired = expiredDuringAcquire || (durationValid && callbackExpired(position->clock, clock));
+        if (!expired) {
+            for (std::size_t index = 0; index < outputs.size(); ++index) {
+                if (!valid[index]) continue;
+                // A retry can mute cue without changing the saved publication.
+                if (index >= 2 && !copyCue) std::fill_n(mapped[index], frames, 0.F);
+                else std::copy_n(outputs[index], frames, mapped[index]);
+            }
+            // The graph can advance during those copies. Only publish extents
+            // once the mapped samples are ready and the clock is still current.
+            expired = durationValid && callbackExpired(position->clock, clock);
+        }
+        const bool renderedPlayback = repeated || resumed || rendered != 0;
+        std::array<spa_chunk*, 4> queuedChunks{};
         for (std::size_t index = 0; index < 4; ++index) {
             if (!buffers[index]) continue;
-            if (valid[index]) {
-                auto& plane = buffers[index]->buffer->datas[0];
-                plane.chunk->size = frames * sizeof(float); buffers[index]->size = frames;
+            auto* buffer = buffers[index];
+            auto* chunk = buffer->buffer && buffer->buffer->n_datas == 1 ?
+                buffer->buffer->datas[0].chunk : nullptr;
+            buffer->size = 0;
+            if (chunk) {
+                chunk->offset = 0;
+                chunk->stride = sizeof(float);
+                chunk->flags = SPA_CHUNK_FLAG_NONE;
+                chunk->size = 0;
             }
             if (pw_filter_queue_buffer(self.portData_[index], buffers[index]) < 0) {
                 if (index < 2) { ++self.invalidBuffers_; self.bufferFault_.store(true, std::memory_order_relaxed); }
-                else { self.cueGate_.store(false, std::memory_order_release); self.cueBufferFault_.store(true, std::memory_order_relaxed); }
+                else self.markCueBufferFault(cueStateAtEntry);
+            } else if (valid[index]) {
+                queuedChunks[index] = chunk;
             }
+        }
+        // With RT_PROCESS, PipeWire transfers queued IDs to port IO only
+        // after this callback returns. Keep the extents empty while queueing
+        // so a cycle change during a return cannot split the stereo block.
+        expired = expired || (durationValid && callbackExpired(position->clock, clock));
+        bool publishedSamples = false;
+        if (!expired && (!renderedPlayback || (masterValid && self.ready()))) {
+            // Publish neither channel when its stereo partner is missing.
+            const bool publishMaster = queuedChunks[0] && queuedChunks[1];
+            // A missing master pair leaves the renderer idle. Do not publish
+            // the pre-cleared cue buffers as a block of prefader audio.
+            const bool publishCue = publishMaster && queuedChunks[2] && queuedChunks[3] &&
+                (copyCue || !renderedPlayback) && cueOpen && self.cueActivationOpen(cueStateAtEntry);
+            for (std::size_t index = 0; index < queuedChunks.size(); ++index) {
+                if (index < 2 ? publishMaster : publishCue) {
+                    queuedChunks[index]->size = frames * sizeof(float);
+                    buffers[index]->size = frames;
+                    publishedSamples = true;
+                }
+            }
+            if (durationValid && callbackExpired(position->clock, clock)) {
+                expired = true;
+                for (std::size_t index = 0; index < queuedChunks.size(); ++index) {
+                    if (queuedChunks[index]) {
+                        queuedChunks[index]->size = 0;
+                        buffers[index]->size = 0;
+                    }
+                }
+                publishedSamples = false;
+            }
+        }
+        // Rearm the one-block allowance only after publishing a complete
+        // stereo cue. Mapped ports alone can mask alternating master/cue
+        // misses or a render that expired before publication.
+        const bool confirmCue = !(cueStateAtEntry & cuePublished) || self.cueMissedBlock_;
+        if (copyCue && !expired && (repeated || (confirmCue && (rendered == frames || resumed))) &&
+            std::ranges::all_of(queuedChunks, [](const auto* chunk) { return chunk && chunk->size; })) {
+            self.cueMissedBlock_ = false;
+            if (repeated) self.lastUsableQuantum_ = frames;
+            if ((cueStateAtEntry & cueActive) && !(cueStateAtEntry & cuePublished)) {
+                auto expected = cueStateAtEntry;
+                self.cueReadiness_.compare_exchange_strong(expected, cueStateAtEntry | cuePublished,
+                    std::memory_order_release, std::memory_order_relaxed);
+            }
+        }
+        if (!repeated && !expired && canReplay && clock.nsec && (resumed || rendered == frames) &&
+            publishedSamples && queuedChunks[0] && queuedChunks[0]->size && queuedChunks[1] && queuedChunks[1]->size) {
+            const bool hasCueSamples = stageCue && self.cueActivationOpen(cueStateAtEntry) &&
+                (!resumed || self.retained_.includesCue);
+            self.lastPublication_ = PublishedOutput{clock, hasCueSamples, changingQuantum};
+        }
+        // Replay is safe only if no channel received a nonempty chunk from
+        // this block before the clock changed.
+        if (expired && !publishedSamples && canReplay && self.ready() && masterValid &&
+            retainRenderedOutput && (resumed || rendered == frames)) {
+            // The recorder and source clocks already own this render. Reuse
+            // its samples at the next valid callback without advancing them.
+            self.retained_.clock = clock;
+            // Finish publishing the fade before installing this replacement.
+            self.retained_.fadingReplacementGeneration = replacementCompleted ? 0 : replacementGeneration;
+            self.retained_.includesCue = stageCue && self.cueActivationOpen(cueStateAtEntry) &&
+                (!resumed || self.retained_.includesCue);
+            self.retained_.cueRemixable = self.retained_.includesCue &&
+                (resumed ? self.retained_.cueRemixable : capturedCue);
+            for (std::size_t channel = 0; channel < 2; ++channel)
+                std::copy_n(outputs[channel], frames, self.retained_.samples[channel].data());
+            // Cue can be rendered even when PipeWire is temporarily missing a
+            // cue buffer. Keep that PCM with its matching master block.
+            if (self.retained_.includesCue) {
+                for (std::size_t channel = 2; channel < outputs.size(); ++channel)
+                    std::copy_n(outputs[channel], frames, self.retained_.samples[channel].data());
+            }
+            self.retained_.valid = true;
         }
         // The deadline covers initial playback only. A later graph-state
         // transition must not turn an established session into a startup timeout.
@@ -993,6 +1699,14 @@ public:
             (void)self.handoff_.complete(replacementInstalled, retiredState, self.renderer_.frameClock());
         const auto elapsed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-began).count());
         self.timing_.observe(elapsed, rendered, position ? &clock : nullptr);
+        // PipeWire consumes these extents after the callback returns. A link
+        // can pause and reactivate while this block is being published.
+        if (queuedChunks[2] && queuedChunks[2]->size && !self.cueActivationOpen(cueStateAtEntry)) {
+            for (std::size_t index = 2; index < queuedChunks.size(); ++index) {
+                queuedChunks[index]->size = 0;
+                buffers[index]->size = 0;
+            }
+        }
     }
 
     bool start(std::string& error, const RoutingConfig& config, bool discoveryOnly = false)
@@ -1010,14 +1724,21 @@ public:
         config_=config; discoveryOnly_=discoveryOnly; error_.fill(0); routes_={}; cueError_.clear(); defaultSinkName_.clear();
         shuttingDown_=activated_=routesCreated_=linksConfirmed_=discoveryReady_=cueFailed_=false;
         discoveryRound_=0; discoverySequence_=linksSequence_=cueCleanupSequence_=-1; filterState_=PW_FILTER_STATE_UNCONNECTED;
+        cueLinksConfirmed_=cueReconfiguring_=false;
+        cueRetireSequence_=cueLinksSequence_=-1;
+        cueResetRequest_.store(0); cueResetApplied_.store(0);
         ready_.store(false); masterGate_.store(false); cueGate_.store(false); graphValid_.store(false);
-        masterBuffersReady_.store(false); cueBuffersReady_.store(false);
+        masterBuffersReady_.store(false); cueReadiness_.store(0);
+        masterMissedBlock_.reset();
+        cueMissedBlock_ = false;
         playbackInitialized_.store(false);
-        bufferFault_.store(false); graphFault_.store(false); cueBufferFault_.store(false); graphRate_.store(0);
+        bufferFault_.store(false); graphFault_.store(false); graphRate_.store(0);
         cueStatus_.store(config.cue ? CueRouteStatus::Pending : CueRouteStatus::Disabled);
         started_=Clock::now();
         loop_=pw_thread_loop_new("conflux-audio", nullptr);
         if (!loop_) setError("Cannot create PipeWire thread loop");
+        else if (!(cueResetEvent_ = pw_loop_add_event(pw_thread_loop_get_loop(loop_), cueResetComplete, this)))
+            setError("Cannot register cue reset notification");
         else {
             filter_=pw_filter_new_simple(pw_thread_loop_get_loop(loop_), "CONFLUX manual audio",
                 pw_properties_new(PW_KEY_MEDIA_TYPE,"Audio", PW_KEY_MEDIA_CATEGORY,"Filter", PW_KEY_MEDIA_ROLE,"DSP",
@@ -1064,7 +1785,7 @@ public:
             if (bufferFault_.load(std::memory_order_relaxed)) setError("PipeWire master output buffer validation or queueing failed");
             if (loopStarted_) {
                 refreshRouting();
-                const bool pending = discoveryOnly_ ? !discoveryReady_ :
+                const bool pending = discoveryOnly_ ? !routingDiscoveryReady() :
                     !playbackInitialized_.load(std::memory_order_acquire);
                 if (pending && !error_[0] && Clock::now()-started_>=std::chrono::seconds(5))
                     setError(discoveryOnly_ ? "PipeWire routing discovery did not complete within five seconds" :
@@ -1089,9 +1810,7 @@ public:
     void quiesce() noexcept
     {
         if (loopStarted_) pw_thread_loop_lock(loop_);
-        shuttingDown_=true; ready_.store(false); masterGate_.store(false); cueGate_.store(false);
-        if (cueStatus_.load(std::memory_order_relaxed) == CueRouteStatus::Ready)
-            cueStatus_.store(CueRouteStatus::Pending, std::memory_order_release);
+        shuttingDown_=true; ready_.store(false); masterGate_.store(false); setCueGate(false);
         if (filter_) pw_filter_set_active(filter_,false);
         for (auto& link:owned_) {
             if (link.proxy) { spa_hook_remove(&link.infoHook); spa_hook_remove(&link.proxyHook); pw_proxy_destroy(reinterpret_cast<pw_proxy*>(link.proxy)); }
@@ -1102,13 +1821,19 @@ public:
             for (auto& [id,record]:links_) { (void)id; destroyWatch(*record); } links_.clear();
             for (auto& [id,record]:ports_) { (void)id; destroyWatch(*record); } ports_.clear();
             for (auto& [id,record]:nodes_) { (void)id; destroyWatch(*record); } nodes_.clear();
+            for (auto& [id,record]:devices_) { (void)id; destroyWatch(*record); } devices_.clear();
             if (metadata_) { spa_hook_remove(&metadataHook_); pw_proxy_destroy(reinterpret_cast<pw_proxy*>(metadata_)); metadata_=nullptr; }
             metadataId_=invalidId; pw_proxy_destroy(reinterpret_cast<pw_proxy*>(registry_)); registry_=nullptr;
         }
         if (core_) { spa_hook_remove(&coreHook_); core_=nullptr; }
         if (filter_) { pw_filter_disconnect(filter_); pw_filter_destroy(filter_); filter_=nullptr; }
+        if (cueResetEvent_) {
+            pw_loop_destroy_source(pw_thread_loop_get_loop(loop_), cueResetEvent_);
+            cueResetEvent_ = nullptr;
+        }
         if (loopStarted_) { pw_thread_loop_unlock(loop_); pw_thread_loop_stop(loop_); loopStarted_=false; }
         if (loop_) { pw_thread_loop_destroy(loop_); loop_=nullptr; }
+        retained_.valid = false;
         tap_.quiesce();
         handoff_.quiesce();
         consumeCommands();
@@ -1161,13 +1886,28 @@ public:
     RecorderTap tap_;
     CallbackTiming timing_{clockCapabilities()};
     RenderCore::Meters meters_{};
-    std::array<float,scratchFrames*2> masterScratch_{},cueScratch_{};
+    std::array<float, scratchFrames * 2> masterScratch_{};
+    std::array<float, publicationFrames * 2> cueScratch_{};
+    RetainedOutput retained_;
+    std::uint32_t lastUsableQuantum_ = 0; // Real-time callback owned.
+    std::optional<CallbackTiming::DriverClock> masterMissedBlock_; // Real-time callback owned.
+    bool cueMissedBlock_ = false; // Real-time callback owned.
+    std::uint32_t cueOutputGeneration_ = 0; // Real-time callback owned.
+    // Keep the previous mapped payload intact until the new PCM is ready.
+    std::array<std::array<float, publicationFrames>, 4> publishScratch_{};
+    struct PublishedOutput {
+        CallbackTiming::DriverClock clock;
+        bool hasCueSamples, changingQuantum;
+    };
+    std::optional<PublishedOutput> lastPublication_;
     bool readersStopped_=false, detached_=false, startFailed_=false;
     TransportQueue commands_; StateQueue states_;
     pw_thread_loop* loop_=nullptr; pw_filter* filter_=nullptr; pw_core* core_=nullptr; pw_registry* registry_=nullptr;
     pw_metadata* metadata_=nullptr; std::uint32_t metadataId_=invalidId;
+    spa_source* cueResetEvent_ = nullptr;
     spa_hook coreHook_{},registryHook_{},metadataHook_{};
     std::map<std::uint32_t,std::unique_ptr<NodeWatch>> nodes_;
+    std::map<std::uint32_t,std::unique_ptr<DeviceWatch>> devices_;
     std::map<std::uint32_t,std::unique_ptr<PortWatch>> ports_;
     std::map<std::uint32_t,std::unique_ptr<LinkWatch>> links_;
     std::array<OwnedLink,4> owned_{}; std::array<void*,4> portData_{};
@@ -1177,14 +1917,18 @@ public:
     std::array<char,256> error_{};
     bool loopStarted_=false,shuttingDown_=false,activated_=false,routesCreated_=false,linksConfirmed_=false,discoveryReady_=false,cueFailed_=false,discoveryOnly_=false;
     int discoveryRound_=0,discoverySequence_=-1,linksSequence_=-1,cueCleanupSequence_=-1;
+    bool cueReconfiguring_=false,cueLinksConfirmed_=false;
+    int cueRetireSequence_=-1,cueLinksSequence_=-1;
     pw_filter_state filterState_=PW_FILTER_STATE_UNCONNECTED;
     static_assert(std::atomic<bool>::is_always_lock_free);
     static_assert(std::atomic<CueRouteStatus>::is_always_lock_free);
-    std::atomic<bool> ready_{false},masterGate_{false},cueGate_{false},graphValid_{false},bufferFault_{false},graphFault_{false},cueBufferFault_{false};
-    std::atomic<bool> masterBuffersReady_{false},cueBuffersReady_{false};
+    std::atomic<bool> ready_{false},masterGate_{false},graphValid_{false},bufferFault_{false},graphFault_{false};
+    std::atomic<bool> cueGate_{false};
+    std::atomic<bool> masterBuffersReady_{false};
     std::atomic<bool> playbackInitialized_{false};
     std::atomic<CueRouteStatus> cueStatus_{CueRouteStatus::Disabled};
-    std::atomic<std::uint32_t> graphRate_{0};
+    static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+    std::atomic<std::uint32_t> graphRate_{0},cueResetRequest_{0},cueResetApplied_{0},cueReadiness_{0};
     Clock::time_point started_{};
     std::uint64_t applied_=0,rejected_=0,lastCommandId_=0,callbacks_=0,invalidBuffers_=0,snapshotDrops_=0;
     std::uint64_t streamFramesMin_=std::numeric_limits<std::uint64_t>::max(),streamFramesMax_=0;
@@ -1199,15 +1943,16 @@ LiveSession::~LiveSession()=default;
 bool LiveSession::start(std::string& error) { return impl_->start(error,{}); }
 bool LiveSession::start(std::string& error,const RoutingConfig& routing) { return impl_->start(error,routing); }
 bool LiveSession::startDiscovery(std::string& error) { return impl_->start(error,{},true); }
+bool LiveSession::reconfigureCue(const RoutingConfig& routing) { return impl_->reconfigureCue(routing); }
 bool LiveSession::ready()const noexcept { return impl_->ready(); }
 std::string LiveSession::error() { return impl_->currentError(); }
 bool LiveSession::submit(const RenderCore::Command& command)noexcept { return impl_->submit(command); }
 bool LiveSession::requestSourceReplacement(std::size_t deck,std::unique_ptr<PreparedPlayback>& candidate,std::uint64_t generation)noexcept
 { return impl_->requestSourceReplacement(deck,candidate,generation); }
 bool LiveSession::requestSourceContinuation(std::size_t deck,std::unique_ptr<PreparedPlayback>& candidate,
-    std::uint64_t expectedSourceGeneration,std::uint64_t expectedTransportRevision,std::uint64_t frame,
+    std::uint64_t expectedSourceGeneration,std::uint64_t expectedTransportRevision,double position,
     std::uint64_t generation,std::uint64_t residentHoldRangeId)noexcept
-{ return impl_->requestSourceContinuation(deck,candidate,expectedSourceGeneration,expectedTransportRevision,frame,generation,residentHoldRangeId); }
+{ return impl_->requestSourceContinuation(deck,candidate,expectedSourceGeneration,expectedTransportRevision,position,generation,residentHoldRangeId); }
 bool LiveSession::sourceReplacementPending()const noexcept { return impl_->handoff_.busy(); }
 std::optional<LiveSession::SourceReplacementResult> LiveSession::takeSourceReplacementResult()noexcept
 { return impl_->takeSourceReplacementResult(); }

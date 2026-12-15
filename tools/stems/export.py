@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import runpy
 import shutil
 import stat
 import sys
@@ -87,7 +88,7 @@ def _signature(info):
 
 
 class _PinnedFile:
-    def __init__(self, path, maximum, stack, cancel, deadline):
+    def __init__(self, path, maximum, stack, cancel, deadline, *, prepare_f32=False):
         self.path = Path(path).absolute()
         fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
         stack.callback(os.close, fd)
@@ -97,10 +98,27 @@ class _PinnedFile:
             raise ValueError("export input/assets must be bounded nonempty regular files")
         self.signature = _signature(info)
         self.size = info.st_size
-        self.digest = self.hash(cancel, deadline)
+        self.prepared_source = None
+        if prepare_f32:
+            if self.size % (CHANNELS * 4):
+                raise ValueError("F32LE source has an incomplete stereo frame")
+            if not self.matches_signature():
+                raise RuntimeError("export input or tool changed")
+            with os.fdopen(self.fd, "rb", closefd=False) as stream:
+                self.prepared_source = worker_module._inspect_source(
+                    self.path, self.signature, "f32le", lambda: _check(cancel, deadline), raw_stream=stream)
+            if not self.matches_signature():
+                raise RuntimeError("export input or tool changed")
+            self.digest = self.prepared_source.identity
+        else:
+            self.digest = self.hash(cancel, deadline)
+
+    def matches_signature(self):
+        return (_signature(self.path.lstat()) == self.signature
+                and _signature(os.fstat(self.fd)) == self.signature)
 
     def hash(self, cancel, deadline):
-        if _signature(self.path.lstat()) != self.signature or _signature(os.fstat(self.fd)) != self.signature:
+        if not self.matches_signature():
             raise RuntimeError("export input or tool changed")
         digest = hashlib.sha256()
         os.lseek(self.fd, 0, os.SEEK_SET)
@@ -112,7 +130,7 @@ class _PinnedFile:
                 raise RuntimeError("export input or tool was truncated")
             digest.update(block)
             remaining -= len(block)
-        if _signature(self.path.lstat()) != self.signature or _signature(os.fstat(self.fd)) != self.signature:
+        if not self.matches_signature():
             raise RuntimeError("export input or tool changed")
         return digest.hexdigest()
 
@@ -121,8 +139,8 @@ class _PinnedFile:
             raise RuntimeError("export input or tool contents changed")
 
 
-def describe():
-    """Bounded identity probe: no model, native runtime or supervisor is started."""
+def describe(runtime=None, backend="vulkan"):
+    """Bounded identity probe without a model, inference or child processes."""
     result = {"schema": 1, "numpy_version": np.__version__,
               "input": {"format": "f32le", "sample_rate": RATE, "channels": CHANNELS},
               "window_frames": WINDOW, "hop_frames": HOP, "overlap_frames": OVERLAP,
@@ -133,6 +151,11 @@ def describe():
         for key, path in (("helper_sha256", Path(__file__)),
                           ("worker_sha256", Path(worker_module.__file__))):
             result[key] = _PinnedFile(path, 1024 * 1024, stack, None, deadline).digest
+        bundled = worker_module.bundled_openvino_runtime(runtime, backend)
+        if bundled is not None:
+            pinned = _PinnedFile(bundled, 1024 * 1024, stack, None, deadline)
+            result["runtime_revision"] = runpy.run_path(str(pinned.path))["describe_revision"]()
+            pinned.verify(None, deadline)
     return result
 
 
@@ -148,7 +171,7 @@ def _integer(value):
     return type(value) is int
 
 
-def _ready(event, model_id, backend, threads):
+def _ready(event, model_id, backend, threads, expected_revision=None):
     runtime = event.get("runtime", {})
     expected = {"sample_rate": RATE, "channels": CHANNELS, "segment_frames": WINDOW,
                 "stems": list(STEMS), "backend": backend, "threads": threads}
@@ -161,6 +184,7 @@ def _ready(event, model_id, backend, threads):
     revision = runtime.get("revision")
     if (not isinstance(revision, str) or len(revision) != 40
             or any(character not in "0123456789abcdef" for character in revision)
+            or (expected_revision is not None and revision != expected_revision)
             or runtime.get("weight_storage") not in ("native", "f32")
             or runtime.get("fence_wait_mode") not in ("blocking", "upstream-hybrid")):
         raise RuntimeError("export runtime precision/revision contract mismatch")
@@ -201,15 +225,13 @@ def export_f32(source_f32, destination, runtime, model, *, backend="vulkan", thr
             raise ValueError("unsafe export ownership lock")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # Keep this fixed empty leaf: stale-job cleanup acquires the same flock.
-        source = _PinnedFile(source_f32, limits.max_input_bytes, stack, cancel, deadline)
-        if source.size % (CHANNELS * 4):
-            raise ValueError("F32LE source has an incomplete stereo frame")
+        source = _PinnedFile(source_f32, limits.max_input_bytes, stack, cancel, deadline, prepare_f32=True)
         reserved = reservation_bytes(source.size, limits.max_diagnostic_bytes)
         if source.size * len(STEMS) > limits.max_output_bytes or reserved > limits.max_job_bytes:
             raise ValueError("export exceeds whole-job byte reservation")
         model_pin = _PinnedFile(model, MAX_ASSET_BYTES, stack, cancel, deadline)
         runtime_pin = _PinnedFile(runtime, MAX_ASSET_BYTES, stack, cancel, deadline)
-        description = describe()
+        description = describe(runtime_pin.path, backend)
         _check(cancel, deadline)
         try:
             if os.path.lexists(destination):
@@ -226,7 +248,8 @@ def export_f32(source_f32, destination, runtime, model, *, backend="vulkan", thr
             factory = _worker_factory or StemWorker
             worker = factory(runtime_pin.path, model_pin.path, backend=backend, threads=threads,
                              max_ready=2, request_timeout=limits.request_timeout,
-                             _backend_factory=native_factory)
+                             _backend_factory=native_factory, _model_pin=model_pin,
+                             _prepared_source=source.prepared_source)
             generation = worker.load_f32(source.path)
             frames = source.size // (CHANNELS * 4)
             offset = 0
@@ -244,7 +267,8 @@ def export_f32(source_f32, destination, runtime, model, *, backend="vulkan", thr
                 if kind == "runtime_ready":
                     if runtime_ready is not None:
                         raise RuntimeError("export runtime restarted")
-                    runtime_ready = _ready(event, model_pin.digest, backend, threads)
+                    runtime_ready = _ready(event, model_pin.digest, backend, threads,
+                                           description.get("runtime_revision"))
                 elif kind == "source_ready":
                     if source_ready is not None or runtime_ready is None:
                         raise RuntimeError("export source readiness ordering mismatch")
@@ -296,7 +320,7 @@ def export_f32(source_f32, destination, runtime, model, *, backend="vulkan", thr
                 raise RuntimeError("native cleanup unproven; retain caller input and private stage")
             for pinned in (source, model_pin, runtime_pin):
                 pinned.verify(cancel, deadline)
-            if describe() != description:
+            if describe(runtime_pin.path, backend) != description:
                 raise RuntimeError("export helper/worker identity changed")
             manifest = {"schema": 1, "describe": description,
                         "source": {"format": "f32le", "sample_rate": RATE, "channels": CHANNELS,
@@ -378,15 +402,17 @@ def main(argv=None):
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(ExportLimits(), name))
     args = parser.parse_args(argv)
     supplied = (args.input, args.destination, args.runtime, args.model)
-    if args.describe and any(value is not None for value in supplied):
-        parser.error("--describe cannot be combined with export paths")
+    if args.describe and (any(value is not None for value in (args.input, args.destination, args.model))
+                          or (args.runtime is not None and
+                              worker_module.bundled_openvino_runtime(args.runtime, args.backend) is None)):
+        parser.error("--describe accepts only the bundled CPU runtime path")
     if not args.describe and any(value is None for value in supplied):
         parser.error("--input, --destination, --runtime and --model are required")
     cancel = threading.Event()
     old_handlers = {}
     try:
         if args.describe:
-            wire = (json.dumps(describe(), sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+            wire = (json.dumps(describe(args.runtime, args.backend), sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
             if len(wire) > 4096:
                 raise RuntimeError("description exceeds byte limit")
             sys.stdout.buffer.write(wire)

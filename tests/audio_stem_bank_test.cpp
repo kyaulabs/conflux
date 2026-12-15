@@ -12,6 +12,7 @@
 #include <limits>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -362,6 +363,23 @@ void queuedStemTargetsAndValidation()
     require(!ordinary.isStemBank() && !ordinary.isStemBank(1) && !ordinary.apply(unsupported) &&
                 !ordinary.setStemGain(1, 0, 0.F) && ordinary.stemGain(0, 0) == 0.F && ordinary.frameClock() == 0,
             "Normal or unloaded source accepted stem-only control");
+
+    RenderCore::Command step;
+    step.type = RenderCore::Command::Type::StemGain;
+    step.stem = 1;
+    step.relativeGain = true;
+    for (const auto& [delta, expected] : std::array{
+            std::pair{.125F, .875F}, std::pair{.25F, 1.F}, std::pair{-.125F, .875F}, std::pair{-.125F, .75F}}) {
+        step.gain = delta;
+        require(core.apply(step) && first.gain(1) == expected && core.stemGain(0, 1) == expected,
+                "Queued stem steps did not compose against the bank's current target");
+    }
+    step.gain = -1.25F;
+    require(!core.apply(step) && first.gain(1) == .75F && first.gain(0) == 1.F &&
+            core.stemGain(1, 1) == 1.F && core.frameClock() == clock && core.sourceFrame() == cursor,
+            "Invalid relative stem step changed gain, the peer deck, or clocks");
+    step.gain = -.25F;
+    require(!ordinary.apply(step), "A relative stem command was accepted on an ordinary stereo source");
 
     conflux::audio::TransportQueue queue;
     std::array<std::array<float, 4>, 2> targets{{{1.F, .75F, 1.F, 1.F}, {1.F, 1.F, 1.F, 1.F}}};

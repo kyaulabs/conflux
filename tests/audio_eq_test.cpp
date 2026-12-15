@@ -13,6 +13,7 @@
 #include <numbers>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -159,6 +160,20 @@ void commandsAreAtomicAndPartitionsPreserveRamps()
     command.eqGainDb = 1.F; command.band = 3;
     require(!split.apply(command) && !split.setEqGainDb(2, 0, 1.F) && split.eqGainDb(1, 1) == -12.F,
             "Invalid EQ band/deck changed accepted state");
+    RenderCore stepped(a, b);
+    Command step; step.type = Command::Type::EqGain; step.deck = 1; step.band = 1; step.relativeGain = true;
+    for (const auto& [delta, expectedDb] : std::array{
+            std::pair{-.25F, -13.F}, std::pair{.125F, -6.5F}, std::pair{.25F, 1.5F},
+            std::pair{-1.F, -26.F}, std::pair{1.F, 6.F}, std::pair{.25F, 6.F}, std::pair{-.5F, 0.F}}) {
+        step.gain = delta;
+        require(stepped.apply(step) && stepped.eqGainDb(1, 1) == expectedDb,
+                "Queued EQ steps did not follow cut, boost and rail positions");
+    }
+    step.gain = -1.25F;
+    require(!stepped.apply(step) && stepped.eqGainDb(1, 1) == 0.F &&
+            stepped.eqGainDb(1, 0) == 0.F && stepped.eqGainDb(0, 1) == 0.F && !stepped.frameClock(),
+            "Invalid relative EQ step changed another control or advanced the clock");
+
     const auto expected = render(whole, 2048);
     Buses actual;
     for (const std::size_t frames : {1U, 7U, 64U, 257U, 1024U, 695U}) {

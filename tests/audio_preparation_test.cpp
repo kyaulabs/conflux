@@ -422,6 +422,23 @@ bool stemInputExactAndOwnership(const std::filesystem::path& directory)
     }
     passed &= require(closed(finalFD) && fcntl(input.value, F_GETFD) >= 0,
                       "Stem input destruction leaked its FD or closed the borrowed original");
+    const auto directPath = directory / "stem-input-direct.f32";
+    { std::ofstream create(directPath, std::ios::binary); }
+    InputFD direct(directPath, O_RDWR | O_CLOEXEC);
+    std::vector<char> encoded;
+    const auto written = conflux::audio::writeStemInput(input.value, direct.value, values.size() * sizeof(float), {},
+        [&](std::span<const char> bytes) { encoded.insert(encoded.end(), bytes.begin(), bytes.end()); });
+    std::array<char, values.size() * sizeof(float)> raw{};
+    passed &= require(written == values.size() / 2 &&
+        pread(direct.value, raw.data(), raw.size(), 0) == ssize_t(raw.size()) &&
+        std::ranges::equal(raw, encoded), "Direct stem capture observer differs from the written bytes");
+    std::array<float, values.size()> directSamples{};
+    readLittleEndian(direct.value, directSamples);
+    passed &= require(std::ranges::equal(values, directSamples, [](float a, float b) {
+        return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+    }), "Direct stem input differs from anonymous decoded audio");
+    passed &= rejects([&] { (void)conflux::audio::writeStemInput(input.value, direct.value, raw.size()); },
+        "Direct writer accepted an already written destination", "empty writable regular file");
     const auto mono = directory / "stem-mono-44100.wav";
     floatWave(mono, 1, 44100, 3);
     setSample(mono, 0, 1.75F); setSample(mono, 1, -.125F); setSample(mono, 2, .000003814697265625F);

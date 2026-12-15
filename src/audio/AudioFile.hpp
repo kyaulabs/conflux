@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <vector>
@@ -64,8 +66,11 @@ private:
 };
 
 struct SignalLevels {
+    static constexpr std::uint64_t loudnessBlockFrames = 19'200;
+    static constexpr double loudnessFloorLufs = -70.;
     double rms = 0;
     double samplePeak = 0;
+    std::optional<double> integratedLufs{};
     bool operator==(const SignalLevels&) const = default;
 };
 
@@ -120,6 +125,13 @@ private:
 PreparedStemInput prepareStemInput(int originalSourceDescriptor,
     std::size_t maximumBytes = PreparedStemInput::defaultMaxPreparedBytes, std::stop_token stop = {},
     const std::filesystem::path& spoolDirectory = {});
+
+// Decode the same separator input into an empty, writable regular file at
+// offset zero. The observer, when present, borrows each encoded block only
+// during the call. The caller owns the output, including partial data on error.
+std::uint64_t writeStemInput(int sourceDescriptor, int outputDescriptor,
+    std::size_t maximumBytes, std::stop_token stop = {},
+    const std::function<void(std::span<const char>)>& observe = {});
 
 // Borrow exact frames*8 raw F32LE stereo bytes at 44100 Hz; reject malformed or
 // nonfinite data and convert once to the existing 48000 Hz playback contract.

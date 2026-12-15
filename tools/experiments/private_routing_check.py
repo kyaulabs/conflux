@@ -32,11 +32,13 @@ def main():
     parser.add_argument("--functional-only", action="store_true",
                         help="run instrumented functional checks with bounded cold setup and no execution deadline qualification")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--device-route-only", action="store_true",
+                       help="run only the generated device route availability check")
     modes.add_argument("--live-failure-only", action="store_true",
                        help="run only the preparation binary's generated live stall/exit checks")
-    modes.add_argument("--continuation-case", choices=("takeover", "miss", "cancel", "stop", "foreground", "resident-hold", "resident-takeover", "resident-cancel"),
+    modes.add_argument("--continuation-case", choices=("takeover", "miss", "cancel", "stop", "foreground", "resident-hold", "resident-takeover", "resident-cancel", "resident-tempo-takeover"),
                        help="run one bounded generated same-deck continuation case")
-    modes.add_argument("--resident-takeover-case", choices=("interior", "boundary", "entry"),
+    modes.add_argument("--resident-takeover-case", choices=("interior", "boundary", "entry", "tempo-fast", "tempo-slow", "tempo-master-fast", "tempo-master-slow", "tempo-master-fast-auto"),
                        help="run one generated direct-session resident OUT takeover case")
     modes.add_argument("--ui-controls-soak", type=Path, help="preparation helper runs this exact soak's actual Qt sequence on the private daemon")
     parser.add_argument("--normal-redraw", action="store_true", help="use the explicit 50 ms diagnostic for --ui-controls-soak")
@@ -84,6 +86,7 @@ context.modules = [
     { name = libpipewire-module-protocol-native }
     { name = libpipewire-module-spa-node-factory }
     { name = libpipewire-module-client-node }
+    { name = libpipewire-module-client-device }
     { name = libpipewire-module-link-factory }
     { name = libpipewire-module-metadata }
     { name = libpipewire-module-access args = {
@@ -112,6 +115,7 @@ context.spa-libs = {
 context.modules = [
     { name = libpipewire-module-protocol-native }
     { name = libpipewire-module-client-node }
+    { name = libpipewire-module-client-device }
     { name = libpipewire-module-metadata }
 ]
 """, encoding="utf-8")
@@ -177,6 +181,8 @@ context.modules = [
                     command = [str(binary), str(runtime), str(recordings)]
                     if args.functional_only:
                         command.append("--functional-only")
+                    if args.device_route_only:
+                        command.append("--device-route-only")
                     if args.live_failure_only:
                         command.append("--live-failure-only")
                     if args.continuation_case:
