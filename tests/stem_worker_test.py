@@ -1713,6 +1713,48 @@ class WorkerTest(unittest.TestCase):
         self.assertIsNone(disk.fd)
         self.assertEqual(list(self.root.glob("*replay*")), [raw])
 
+    def test_interior_rewind_keeps_the_repeated_cue_and_archived_suffix(self):
+        from tools.stems.worker import _REPLAY_SLOTS
+
+        raw = self.root / "interior-disk-replay.f32"
+        count = 2 * _REPLAY_SLOTS + 1
+        np.resize(self.audio, (count * HOP - 13, CHANNELS)).astype("<f4").tofile(raw)
+        worker, backend = self.worker(max_ready=1, _finalized_replay=True, _replay_directory=self.root)
+        generation = worker.load_f32(raw)
+        reference = {}
+        for index in range(count):
+            chunk = self.event(worker, "chunk", generation)
+            trim = 17 if index == 1 else 0
+            reference[index] = hashlib.sha256(chunk["samples"][:, trim:].tobytes()).digest()
+        self.event(worker, "complete", generation)
+        disk = worker._finalized_hops.disk
+        if disk.fd is None:
+            self.skipTest("Test filesystem lacks anonymous direct I/O")
+
+        # The cue maps to the only disk copy of the first archived hop.
+        # Repeat half a rotation, then play through the original suffix.
+        calls = backend.calls
+        cue = HOP + 17
+        length = _REPLAY_SLOTS // 2
+        first = worker.seek(cue)
+        for _ in range(length):
+            self.event(worker, "chunk", first)
+        with worker._condition:
+            self.assertTrue(worker._condition.wait_for(lambda: len(worker._chunks) == 1, timeout=4))
+
+        replay = worker.seek(cue)
+        for index in range(1, count):
+            chunk = self.event(worker, "chunk", replay)
+            self.assertEqual(chunk["frame_start"], max(index * HOP, cue))
+            self.assertEqual(hashlib.sha256(chunk["samples"].tobytes()).digest(), reference[index])
+            if index <= length or index > _REPLAY_SLOTS:
+                self.assertTrue(chunk.get("inference_reused"), f"recomputed hop {index}")
+        self.event(worker, "complete", replay)
+        self.assertEqual(backend.calls - calls, _REPLAY_SLOTS)
+        self.assertLessEqual(len(disk.entries), _REPLAY_SLOTS)
+        with worker._condition:
+            self.assertLessEqual(worker._replay_cache_bytes_locked(), _CACHE_PCM_BYTES)
+
     def test_repeated_early_seek_reuses_its_own_disk_range(self):
         raw = self.root / "earlier-disk-replay.f32"
         frames = 75 * HOP
