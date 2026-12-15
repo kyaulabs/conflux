@@ -73,18 +73,25 @@ class ReleaseUnitTests(unittest.TestCase):
         for name in ("run", "git", "api"):
             mock.patch.object(release, name, side_effect=AssertionError("Unexpected external " + name)).start()
 
-    def test_stable_versions_and_global_highest_tag_guard(self):
+    def test_numeric_versions_and_global_highest_tag_guard(self):
         self.assertEqual(release.version("0.1.0"), (0, 1, 0))
         for value in (None, "v0.1.0", "01.0.0", "1.2.3-rc1", "1.2", "release/1.2.3"):
             with self.subTest(value=value), self.assertRaises(ValueError): release.version(value)
-        with mock.patch.object(release, "stable_tags", return_value=["0.1.0", "2.0.0"]), \
+        with mock.patch.object(release, "numeric_tags", return_value=["0.1.0", "2.0.0"]), \
              mock.patch.object(release, "recommend") as recommendation:
-            with self.assertRaisesRegex(ValueError, "higher stable"): release.floor("1.0.0", HEAD)
+            with self.assertRaisesRegex(ValueError, "higher numeric"): release.floor("1.0.0", HEAD)
             recommendation.assert_not_called()
-        with mock.patch.object(release, "stable_tags", return_value=["0.1.0"]), \
+        with mock.patch.object(release, "numeric_tags", return_value=["0.1.0"]), \
              mock.patch.object(release, "git", return_value=HEAD):
             with self.assertRaisesRegex(ValueError, "another commit"):
                 release.floor("0.1.0", BASE, existing_sha=MERGE)
+
+    def test_first_stable_version_is_one_zero_zero(self):
+        with mock.patch.object(release, "numeric_tags", return_value=["0.1.0"]), \
+             mock.patch.object(release, "recommend", return_value="0.2.0"):
+            self.assertEqual(release.floor("1.0.0", HEAD), "0.1.0")
+            with self.assertRaisesRegex(ValueError, "first stable"):
+                release.floor("1.1.0", HEAD)
 
     def test_resolve_exact_verified_merge_head_without_mutable_base_sha_assumption(self):
         def git(*args):
@@ -191,7 +198,7 @@ class ReleaseUnitTests(unittest.TestCase):
         with mock.patch.object(release, "notes", return_value="approved notes"), \
              mock.patch.object(release, "remote_tag", return_value=HEAD):
             with self.assertRaisesRegex(ValueError, "move"): release.publish(release_record())
-        bad = {"tag_name": "v0.1.0", "draft": False, "prerelease": False, "name": "CONFLUX v0.1.0", "body": "foreign notes"}
+        bad = {"tag_name": "v0.1.0", "draft": False, "prerelease": True, "name": "CONFLUX v0.1.0", "body": "foreign notes"}
         with mock.patch.object(release, "notes", return_value="approved notes"), \
              mock.patch.object(release, "remote_tag", return_value=MERGE), \
              mock.patch.object(release, "api", return_value=bad) as api:
@@ -199,7 +206,7 @@ class ReleaseUnitTests(unittest.TestCase):
             self.assertTrue(all(call.kwargs.get("method", "GET") == "GET" for call in api.call_args_list))
 
     def test_publish_is_idempotent_and_only_creates_tag_and_release(self):
-        published = {"tag_name": "v0.1.0", "draft": False, "prerelease": False,
+        published = {"tag_name": "v0.1.0", "draft": False, "prerelease": True,
                      "name": "CONFLUX v0.1.0", "body": "approved notes\r\n"}
         exists = {"tag": False, "release": False}
         def api(path, **kwargs):
@@ -210,6 +217,8 @@ class ReleaseUnitTests(unittest.TestCase):
             return published if exists["release"] else None
         def command(*args, **kwargs):
             self.assertEqual(args[:4], ("gh", "release", "create", "v0.1.0"))
+            self.assertIn("--prerelease", args)
+            self.assertIn("--latest=false", args)
             self.assertEqual(kwargs["env"]["GH_TOKEN"], "fixture-default")
             exists["release"] = True
             return ""
@@ -220,6 +229,22 @@ class ReleaseUnitTests(unittest.TestCase):
             release.publish(release_record()); release.publish(release_record())
             self.assertEqual(commands.call_count, 1)
             self.assertEqual(sum(c.args == ("git/refs",) for c in calls.call_args_list), 1)
+
+    def test_publication_and_retries_check_the_numeric_release_channel(self):
+        for target, preview in (("0.2.0", True), ("1.0.0", False)):
+            record = dict(release_record(), version=target)
+            published = {"tag_name": "v" + target, "name": "CONFLUX v" + target,
+                         "draft": False, "prerelease": preview, "body": "notes"}
+            with self.subTest(version=target), mock.patch.object(release, "notes", return_value="notes"), \
+                 mock.patch.object(release, "remote_tag", return_value=MERGE), \
+                 mock.patch.object(release, "api", side_effect=[None, published, dict(published, prerelease=not preview)]), \
+                 mock.patch.object(release, "run") as command:
+                release.publish(record)
+                self.assertEqual("--prerelease" in command.call_args.args, preview)
+                self.assertEqual("--latest=false" in command.call_args.args, preview)
+                with self.assertRaisesRegex(ValueError, "prerelease status"):
+                    release.verify_publication(record, token="GH_TOKEN", expected_body="notes")
+                command.assert_called_once()
 
     def test_failed_api_write_cannot_claim_publication(self):
         with mock.patch.object(release, "notes", return_value="approved notes"), \
@@ -263,7 +288,7 @@ class ReleaseUnitTests(unittest.TestCase):
             with self.subTest(job_rows=len(job_rows)), \
                  mock.patch.object(release, "api", side_effect=self.run_api(workflow, job_rows)) as api, \
                  mock.patch.object(release, "run", return_value='{"login":"kyaulabs-bot"}'), \
-                 mock.patch.object(release, "stable_publication") as publication:
+                 mock.patch.object(release, "verify_publication") as publication:
                 self.assertIsNone(release.backmerge(42))
                 self.assertEqual(api.call_count, 2)
                 self.assertTrue(all(call.kwargs.get("method", "GET") == "GET" for call in api.call_args_list))
@@ -292,7 +317,7 @@ class ReleaseUnitTests(unittest.TestCase):
               "base": {"ref": "develop", "repo": {"full_name": REPOSITORY}}}
         with mock.patch.object(release, "run", return_value='{"login":"kyaulabs-bot"}'), \
              mock.patch.object(release, "release_from_run", return_value=record), \
-             mock.patch.object(release, "stable_publication"), mock.patch.object(release, "git", return_value=MERGE) as git, \
+             mock.patch.object(release, "verify_publication"), mock.patch.object(release, "git", return_value=MERGE) as git, \
              mock.patch.object(release, "backmerge_body", return_value=("body " + marker, marker)), \
              mock.patch.object(release, "pages", return_value=[pr]):
             self.assertEqual(release.backmerge(42), 12)
@@ -303,7 +328,7 @@ class ReleaseUnitTests(unittest.TestCase):
             with self.subTest(change=change), \
                  mock.patch.object(release, "run", return_value=json.dumps({"login": "kyau" if change == "wrong_bot" else "kyaulabs-bot"})), \
                  mock.patch.object(release, "release_from_run", return_value=record), \
-                 mock.patch.object(release, "stable_publication"), \
+                 mock.patch.object(release, "verify_publication"), \
                  mock.patch.object(release, "git", return_value=HEAD if change == "moved_main" else MERGE), \
                  mock.patch.object(release, "backmerge_body", return_value=("body", marker)), \
                  mock.patch.object(release, "pages", return_value=[current, current] if change == "duplicate" else [current]):
@@ -320,7 +345,7 @@ class ReleaseUnitTests(unittest.TestCase):
             with self.subTest(main_advanced_after_check=moved), \
                  mock.patch.object(release, "run", return_value='{"login":"kyaulabs-bot"}'), \
                  mock.patch.object(release, "release_from_run", return_value=release_record()), \
-                 mock.patch.object(release, "stable_publication"), mock.patch.object(release, "git", return_value=MERGE), \
+                 mock.patch.object(release, "verify_publication"), mock.patch.object(release, "git", return_value=MERGE), \
                  mock.patch.object(release, "backmerge_body", return_value=("marker\n- [ ] Backmerge CI", "marker")), \
                  mock.patch.object(release, "pages", return_value=[]), \
                  mock.patch.object(release, "api", return_value=response) as api:
@@ -362,10 +387,10 @@ class ReleaseGitCliffTests(unittest.TestCase):
             "# Example: project(CONFLUX VERSION 0.0.0 LANGUAGES CXX)\n"
             "project(CONFLUX VERSION 0.0.0 LANGUAGES CXX)\n")
         (self.path / "CHANGELOG.md").write_text("# Changelog\n")
-        self.acceptance = "\n".join((release.MIXING_MARKER, release.M2_MARKER, release.M3_MARKER)) + \
-            "\nSynthetic fixture acceptance and milestone completion; not actual product acceptance.\n"
+        self.acceptance = "\n".join((release.MIXING_MARKER, release.PREVIEW_MARKER,
+                                     "Synthetic manual mixing trial and prerelease scope.\n"))
         (self.path / "docs/mixing.md").write_text(self.acceptance)
-        (self.path / ".github/RELEASE_TEMPLATE.md").write_text("{{VERSION}} {{PREVIOUS}}\n{{CHANGES}}\n{{COMPARE}}\n{{VERIFICATION}}\n")
+        shutil.copyfile(REPO / ".github/RELEASE.md", self.path / ".github/RELEASE.md")
         self.commit("feat: initial fixture")
         self.base = self.g("rev-parse", "HEAD")
         self.g("branch", "main"); self.g("remote", "add", "origin", str(self.path))
@@ -392,6 +417,10 @@ class ReleaseGitCliffTests(unittest.TestCase):
         merge = self.g("rev-parse", "HEAD")
         record = release_record(); record.update(sha=merge, head_sha=head)
         before_tag = release.notes(record)
+        self.assertIn("0.1.0 prerelease", before_tag)
+        self.assertIn("Experimental", before_tag)
+        self.assertIn("/v0.1.0/CHANGELOG.md", before_tag)
+        self.assertNotIn("{{", before_tag)
         self.g("tag", "v0.1.0")
         self.assertEqual(release.notes(record), before_tag)
         pr = pull_request(); pr["head"]["sha"] = head; pr["merge_commit_sha"] = merge; pr["base"]["sha"] = merge
@@ -465,18 +494,17 @@ class ReleaseGitCliffTests(unittest.TestCase):
         self.assertIn("Correct deck tempo reset", notes)
         self.assertNotIn("Scratch notes for the release", notes)
 
-    def test_initial_prepare_requires_mixing_both_milestones_and_real_prose(self):
-        markers = (release.MIXING_MARKER, release.M2_MARKER, release.M3_MARKER)
-        cases = [("mixing-only", release.MIXING_MARKER + "\nSynthetic acceptance.\n", "M2")]
-        for marker, label in zip(markers, ("mixing", "M2", "M3")):
-            cases.append(("missing-" + label, self.acceptance.replace(marker + "\n", ""),
-                          "Actual mixing acceptance" if marker == release.MIXING_MARKER else label))
-        for marker, label in ((release.M2_MARKER, "M2"), (release.M3_MARKER, "M3")):
+    def test_initial_prepare_requires_mixing_prerelease_scope_and_real_prose(self):
+        markers = (release.MIXING_MARKER, release.PREVIEW_MARKER)
+        cases = [("mixing-only", release.MIXING_MARKER + "\nSynthetic acceptance.\n", "prerelease scope")]
+        for marker, label in zip(markers, ("mixing", "prerelease scope")):
+            error = "Actual mixing acceptance" if marker == release.MIXING_MARKER else label
+            cases.append(("missing-" + label, self.acceptance.replace(marker + "\n", ""), error))
             for kind, replacement in (("inline", "Completion syntax: " + marker),
                                       ("quoted", "`" + marker + "`"), ("blockquote", "> " + marker)):
-                cases.append((kind + "-" + label, self.acceptance.replace(marker, replacement), label))
+                cases.append((kind + "-" + label, self.acceptance.replace(marker, replacement), error))
         for fence in ("```", "~~~"):
-            for marker, label in zip(markers, ("mixing", "M2", "M3")):
+            for marker, label in zip(markers, ("mixing", "prerelease scope")):
                 example = f"  {fence}markdown\n{marker}\n{fence}\n"
                 error = "Actual mixing acceptance" if label == "mixing" else label
                 cases.append((f"fenced-{label}", self.acceptance.replace(marker + "\n", example), error))
@@ -494,12 +522,22 @@ class ReleaseGitCliffTests(unittest.TestCase):
                 self.assertEqual(self.g("branch", "--show-current"), "develop")
                 self.assertEqual(self.g("rev-parse", "HEAD"), before)
                 self.assertFalse((self.path / ".github/release.json").exists())
-        # Later releases keep their existing mixing-only eligibility contract.
+        # Later 0.x previews still require a real mixing trial.
         (self.path / "docs/mixing.md").write_text(release.MIXING_MARKER + "\nSynthetic later acceptance.\n")
         self.commit("docs: synthetic later release evidence")
         head = self.g("rev-parse", "HEAD")
         self.assertEqual(release.evidence(head, "docs/mixing.md", "0.1.1"),
                          self.g("rev-parse", head + ":docs/mixing.md"))
+
+    def test_stable_evidence_still_requires_both_milestones(self):
+        path = "docs/mixing.md"
+        for marker, name in ((release.M2_MARKER, "M2"), (release.M3_MARKER, "M3")):
+            with self.assertRaisesRegex(ValueError, name):
+                release.evidence("HEAD", path, "1.0.0")
+            with (self.path / path).open("a") as record:
+                record.write(marker + "\n")
+            self.commit("docs: synthetic completion of " + name)
+        self.assertEqual(release.evidence("HEAD", path, "1.0.0"), self.g("rev-parse", "HEAD:" + path))
 
     def test_release_evidence_accepts_declarations_after_an_example(self):
         fence = "````"
@@ -510,14 +548,14 @@ class ReleaseGitCliffTests(unittest.TestCase):
         self.assertEqual(release.evidence(head, "docs/mixing.md", "0.1.0"),
                          self.g("rev-parse", head + ":docs/mixing.md"))
 
-    def test_initial_validation_rechecks_completion_and_exact_evidence_blob(self):
+    def test_initial_validation_rechecks_scope_and_exact_evidence_blob(self):
         release.prepare("0.1.0", "docs/mixing.md")
         self.commit("chore(release): synthetic complete initial release")
         head = self.g("rev-parse", "HEAD")
         self.assertEqual(release.validate_tree(head, "0.1.0")[1]["develop_sha"], self.base)
-        (self.path / "docs/mixing.md").write_text(self.acceptance.replace(release.M2_MARKER + "\n", ""))
-        self.commit("docs: synthetic missing M2 declaration")
-        with self.assertRaisesRegex(ValueError, "M2"):
+        (self.path / "docs/mixing.md").write_text(self.acceptance.replace(release.PREVIEW_MARKER + "\n", ""))
+        self.commit("docs: synthetic missing prerelease declaration")
+        with self.assertRaisesRegex(ValueError, "prerelease scope"):
             release.validate_tree(self.g("rev-parse", "HEAD"), "0.1.0")
         (self.path / "docs/mixing.md").write_text(self.acceptance + "Different evidence bytes.\n")
         self.commit("docs: synthetic changed completion record")
