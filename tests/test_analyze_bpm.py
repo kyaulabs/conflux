@@ -259,6 +259,24 @@ class AnalyzeBpmTest(unittest.TestCase):
         self.assertEqual(bpm.summarize_beats(beats[:24], frames), (122., 24))
         self.assertEqual(bpm.summarize_beats(beats[:7], frames), (120., 7))
 
+    def test_steady_tempo_keeps_rounded_beats_across_track_lengths(self):
+        # At 174 BPM an occasional extra tick in an eight-interval
+        # group is required to keep the clock in phase over the track.
+        for tempo in (138, 174, 175):
+            for count in (96, 97, 768):
+                with self.subTest(tempo=tempo, count=count):
+                    beats = [round(i * 60 * bpm.FPS / tempo) / bpm.FPS for i in range(count)]
+                    frames = round(beats[-1] * bpm.RATE) + 1
+                    self.assertEqual(bpm.summarize_beats(beats, frames), (tempo, count))
+
+    def test_long_clock_keeps_group_estimate_for_ambiguous_tempo_or_break(self):
+        # The rounded 97-beat sequence supports both 122.4 and 122.5.
+        beats = [round(i * 60 * bpm.FPS / 122.5) / bpm.FPS for i in range(97)]
+        self.assertEqual(bpm.summarize_beats(beats, 50 * bpm.RATE), (122.4, 97))
+        beats = [round(i * 60 * bpm.FPS / 174) / bpm.FPS for i in range(180)]
+        gap = round(beats[90] * bpm.RATE)
+        self.assertEqual(bpm.summarize_beats(beats, 63 * bpm.RATE, (gap,)), (173.9, 180))
+
     def test_short_tempo_survives_detector_jitter_on_a_steady_clock(self):
         # A 123 BPM drum machine produces two adjacent tick counts, but
         # these detector timestamps exceed the half-tick rounding error.
