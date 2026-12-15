@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Exercise the optional runtime's model and request contracts without its dependencies."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from hashlib import sha256
 from inspect import signature
@@ -323,6 +324,35 @@ class TransformTest(unittest.TestCase):
         for role, samples in repeated.items():
             np.testing.assert_array_equal(samples, original[role])
         self.assertEqual(tuple(normalization), original_normalization)
+
+    def test_parallel_reconstruction_preserves_stereo_stem_order(self):
+        np = self.np
+        freq = np.zeros(MODULE["FREQ_SHAPE"], dtype=np.float32)
+        time = np.zeros(MODULE["TIME_SHAPE"], dtype=np.float32)
+        norm = tuple(map(np.float32, (0, 0.5, 0, 0.75)))
+        for index in range(4):
+            freq[0, 4 * index, index + 1, 0] = 0.5 * (index + 1)
+            freq[0, 4 * index + 3, index + 1, -1] = -(index + 1)
+            time[0, 2 * index, 0] = index + 1
+            time[0, 2 * index + 1, -1] = -index - 0.5
+
+        serial = MODULE["AudioTransform"](np)
+        expected = serial.graph_output(freq, time, norm)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            parallel = MODULE["AudioTransform"](np, pool)
+            # A seek after one complete stem must retire both channels
+            # before the next request reuses the same buffers.
+            cancel = Mock(return_value=True)
+            self.assertIsNone(parallel.graph_output(freq, time, norm, cancel))
+            cancel.assert_called_once_with()
+            actual = parallel.graph_output(freq, time, norm)
+            np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+            self.assertEqual(len(set(actual[:, 0, 0])), 4)
+            self.assertEqual(len(set(actual[:, -1, 1])), 4)
+
+            freq.fill(0)
+            time.fill(0)
+            self.assertFalse(np.any(parallel.graph_output(freq, time, norm)))
 
 
 if __name__ == "__main__":
