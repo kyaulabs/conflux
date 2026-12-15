@@ -750,8 +750,8 @@ def short_steady_period(beat_frames, *, allow_jitter=False):
 MIN_EDGE_INTERVALS = 12
 
 
-def edge_quantized_period(beat_frames, periods, short):
-    """Fit a steady clock whose rounded intervals straddle a tempo limit."""
+def quantized_period(beat_frames, periods, short, *, require_unique_bpm=False):
+    """Fit a steady clock from two adjacent rounded interval lengths."""
     tick = RATE // FPS
     if len(periods) < MIN_EDGE_INTERVALS or short not in periods or short + tick not in periods:
         return None
@@ -780,6 +780,8 @@ def edge_quantized_period(beat_frames, periods, short):
         earliest_phase = min(range(len(offsets)), key=offsets.__getitem__)
         latest_phase = max(range(len(offsets)), key=offsets.__getitem__)
         if offsets[latest_phase] - offsets[earliest_phase] <= tick + 1e-6:
+            if require_unique_bpm and round(60 * RATE / low, 1) != round(60 * RATE / high, 1):
+                return None
             return candidate
         first, end = sorted((earliest_phase, latest_phase))
         span = beat_frames[end] - beat_frames[first]
@@ -818,7 +820,7 @@ def summarize_beats(seconds, frames, gap_starts=(), *, silent_cores=()):
         end = position + len(segment)
         if band is not None:
             start, stop = position, end
-            fitted = edge_quantized_period(beat_frames[start:stop + 1], segment, band)
+            fitted = quantized_period(beat_frames[start:stop + 1], segment, band)
             if fitted is None and band == fast_short and fast_short in segment:
                 # A steady 375 BPM passage shares the eight-tick gap with
                 # rounded faster clocks. Keep a sustained plateau at either
@@ -830,7 +832,7 @@ def summarize_beats(seconds, frames, gap_starts=(), *, silent_cores=()):
                 if trailing >= MIN_EDGE_INTERVALS:
                     stop -= trailing
                 if start != position or stop != end:
-                    fitted = edge_quantized_period(beat_frames[start:stop + 1], periods[start:stop], band)
+                    fitted = quantized_period(beat_frames[start:stop + 1], periods[start:stop], band)
             if fitted is not None:
                 summary_periods[start:stop] = [fitted if fastest <= fitted <= slowest else None] * (stop - start)
         position = end
@@ -838,7 +840,16 @@ def summarize_beats(seconds, frames, gap_starts=(), *, silent_cores=()):
     if not measured:
         return None, len(beat_frames)
     steady = steady_tempo_period(summary_periods, statistics.median(measured), len(measured))
-    if steady is None and len(measured) == len(periods) and summary_periods == periods:
+    if steady is not None and measured == periods:
+        # Trimming groups of eight can remove the occasional extra tick
+        # needed to stay in phase. Prefer the whole clock only when every
+        # compatible period gives the same displayed BPM.
+        short = min(measured)
+        if short % tick == 0 and all(period in (short, short + tick) for period in measured):
+            fitted = quantized_period(beat_frames, measured, short, require_unique_bpm=True)
+            if fitted is not None:
+                steady = fitted
+    elif measured == periods:
         steady = short_steady_period(beat_frames)
         if steady is None:
             steady = short_steady_period(beat_frames, allow_jitter=True)
