@@ -1229,10 +1229,15 @@ public:
         const auto queued = std::span(pending).first(commands_.pending(pending));
         const auto finalId = queued.empty() ? 0 : queued.back().id;
         std::size_t cueCount = 0, retiredReleases = 0;
-        bool deferMix = false;
-        // Compact the snapshot only. Obsolete commands do not affect the
-        // saved samples. Transport edits need a fresh block. Keep mix
-        // changes queued for the first render following the saved block.
+        bool deferBatch = false;
+        // A clear followed by a pad press captures a point, while a
+        // second press recalls it. Track occupancy in queue order without
+        // editing the renderer before the whole batch is classified.
+        std::array<std::array<bool, RenderCore::HotCues::count>, RenderCore::deckCount> pads;
+        for (std::size_t deck = 0; deck < pads.size(); ++deck)
+            pads[deck] = renderer_.hotCues(deck).set;
+        // Compact the snapshot only. Transport edits need a fresh block.
+        // Keep mix and point edits queued until the next fresh render.
         for (const auto& command : queued) {
             if (hasObsoleteSourceBinding(command)) {
                 retiredReleases += acknowledgeRetiredScratchRelease(command);
@@ -1246,19 +1251,30 @@ public:
             case Type::CueGain:
                 pending[cueCount++] = command;
                 break;
+            case Type::HotCue:
+            case Type::HotCueClear:
+                // Source binding above has already checked the deck.
+                if (command.hotCue < RenderCore::HotCues::count) {
+                    auto& occupied = pads[command.deck][command.hotCue];
+                    if (command.type == Type::HotCue && occupied) return false;
+                    occupied = command.type == Type::HotCue;
+                }
+                deferBatch = true;
+                break;
+            case Type::StemGain:
             case Type::DeckGain:
             case Type::MasterGain:
             case Type::Crossfader:
             case Type::CrossfaderStep:
             case Type::EqGain:
-                deferMix = true;
+                deferBatch = true;
                 break;
             default:
                 return false;
             }
         }
         const bool sendCue = cue && retained_.includesCue;
-        const bool remixCue = sendCue && retained_.cueRemixable && !deferMix && cueCount != 0;
+        const bool remixCue = sendCue && retained_.cueRemixable && !deferBatch && cueCount != 0;
         const auto fullCue = std::span(cueScratch_).first(frames * 2U);
         if (remixCue && !renderer_.remixCue(retained_.cueBlock, queued.first(cueCount), fullCue))
             return false;
