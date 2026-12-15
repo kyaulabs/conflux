@@ -404,7 +404,9 @@ class _Session:
         self.verify_signatures()
         slot = self.leases.index(None)
         name = "slot" + str(slot) + ".f32"
-        data = np.asarray(samples, dtype="<f4").tobytes(order="C")
+        # The worker hands off this chunk exclusively. Write and hash the
+        # same bytes without duplicating a full contiguous hop.
+        data = memoryview(np.ascontiguousarray(samples, dtype="<f4")).cast("B")
         path = self.directory / name
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as stream:
