@@ -464,7 +464,13 @@ class ServiceTest(unittest.TestCase):
         self.assertFalse((harness.directory / "native").exists())
 
     def test_exact_trimmed_seek_tail_and_role_major_headroom(self):
-        harness = Harness(self, HOP + 3).start()
+        # The trimmed first chunk is contiguous. The tail must use the same
+        # role-major wire order even when its storage order differs.
+        def column_major_tail(event):
+            if event["event"] == "chunk" and event["frame_start"] == HOP:
+                event["samples"] = np.asfortranarray(event["samples"])
+
+        harness = Harness(self, HOP + 3, configure=lambda worker: setattr(worker, "mutate", column_major_tail)).start()
         harness.event("ready")
         identifier = harness.send("load", frame=HOP - 2)
         accepted = harness.event("accepted", identifier=identifier)
