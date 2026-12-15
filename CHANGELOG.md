@@ -411,6 +411,7 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **ui:** Dispatch Library button presses on Qt 6.4 ([e14a6fb](https://github.com/kyaulabs/conflux/commit/e14a6fbd945630b5811230aa5358e5c377383e4d))
 - **stems:** Require vocal evidence at the start of a cue ([c386e6c](https://github.com/kyaulabs/conflux/commit/c386e6c7c304c8108066ad1c874db1081c40a516))
 - **stems:** Retain a supported onset before an uncertain interval ([490f088](https://github.com/kyaulabs/conflux/commit/490f0884a66469104d163997b7a51d172fb08f17))
+- **release:** Verify the DSP libraries used by the audio probe ([a9ab945](https://github.com/kyaulabs/conflux/commit/a9ab945c50e54c28d90cba07fb4e7b27d8f65588))
 
 ### Performance
 - **m0:** Profile and reduce stem delivery stalls ([008eedc](https://github.com/kyaulabs/conflux/commit/008eedc7fcf06f35479aed34b9b3bd415791dcc5))
