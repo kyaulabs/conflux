@@ -279,6 +279,19 @@ class TransformTest(unittest.TestCase):
             samples = np.fromfile(target, dtype="<f4").reshape(4, MODULE["FRAMES"], 2)
             self.assertFalse(np.any(samples))
 
+    def test_low_contrast_stereo_keeps_sample_variance_before_rounding(self):
+        np = self.np
+        transform = MODULE["AudioTransform"](np)
+        # The mean lies halfway between two F32 values. Rounding before
+        # computing the variance overstates the energy in a quiet difference.
+        signal = np.empty((MODULE["FRAMES"], 2), dtype=np.float32)
+        signal[:, 0] = .5
+        signal[:, 1] = np.nextafter(np.float32(.5), np.float32(1))
+        _, (_, _, mean, std) = transform.graph_inputs(signal)
+        half_step = float(np.spacing(np.float32(.5))) / 2
+        self.assertEqual(mean, np.float32(.5))
+        self.assertEqual(std, np.float32(half_step * (signal.size / (signal.size - 1)) ** .5))
+
     def test_transform_buffers_clear_between_requests(self):
         np = self.np
         transform = MODULE["AudioTransform"](np)
