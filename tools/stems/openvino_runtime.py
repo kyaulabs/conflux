@@ -112,7 +112,7 @@ class AudioTransform:
         np = self.np
         return np.float32(values.mean(dtype=np.float64)), np.float32(values.std(ddof=1, dtype=np.float64))
 
-    def graph_inputs(self, source):
+    def graph_inputs(self, source, cancelled=None):
         np = self.np
         if source.shape != (FRAMES, 2) or source.dtype != np.float32 or not np.isfinite(source).all():
             raise ValueError("expected one finite interleaved 7.8-second F32 stereo window")
@@ -125,10 +125,16 @@ class AudioTransform:
         self.reflected[:, end:] = planar[:, -2 : -right_pad - 2 : -1]
         np.multiply(self.input_windows, self.window, out=self.windowed)
         np.fft.rfft(self.windowed, axis=-1, norm="ortho", out=self.spectrum)
+        # A seek can arrive during the FFT. The next input replaces the
+        # scratch buffers, so no packing or normalization is needed then.
+        if cancelled is not None and cancelled():
+            return None
         bins = self.spectrum[..., :BINS].transpose(0, 2, 1)
         channels = self.frequency_input.reshape(2, 2, BINS, LANES)
         np.copyto(channels[:, 0], bins.real)
         np.copyto(channels[:, 1], bins.imag)
+        if cancelled is not None and cancelled():
+            return None
         freq_mean, freq_std = self.stats(self.frequency_input)
         time_mean, time_std = self.stats(self.time_input)
         np.subtract(self.frequency_input, freq_mean, out=self.frequency_input)
@@ -137,7 +143,7 @@ class AudioTransform:
         np.divide(self.time_input, time_std + self.epsilon, out=self.time_input)
         return {"x": self.frequency_input, "xt": self.time_input}, (freq_mean, freq_std, time_mean, time_std)
 
-    def graph_output(self, freq, time, norm):
+    def graph_output(self, freq, time, norm, cancelled=None):
         np = self.np
         if (freq.shape != (1, 16, BINS, LANES) or time.shape != (1, 8, FRAMES)
                 or freq.dtype != np.float32 or time.dtype != np.float32
@@ -181,6 +187,8 @@ class AudioTransform:
             np.add(time_pair, time_mean, out=time_pair)
             np.add(restored, time_pair, out=restored)
             output[index] = restored.T
+            if cancelled is not None and cancelled():
+                return None
         if not np.isfinite(output).all():
             raise ValueError("nonfinite restored PCM")
         return output
@@ -294,9 +302,11 @@ def cancellable_infer(inference, cancel_fd, request_id, inputs, outputs):
 
 
 def infer(transform, compiled, outputs, request, cancellable=None):
-    if cancellable is not None and cancellation_requested(cancellable[1], request["id"].to_bytes(8, "little")):
-        send(event="cancelled", id=request["id"])
-        return
+    def cancelled():
+        return cancellable is not None and cancellation_requested(cancellable[1], request["id"].to_bytes(8, "little"))
+
+    if cancelled():
+        return send(event="cancelled", id=request["id"])
     np = transform.np
     started = monotonic()
     with Path(request["input"]).open("rb") as stream:
@@ -307,7 +317,10 @@ def infer(transform, compiled, outputs, request, cancellable=None):
     clip = np.frombuffer(raw, dtype="<f4").reshape(FRAMES, 2)
     inference_cpu_started = process_time_ns()
     inference_started = monotonic()
-    inputs, norm = transform.graph_inputs(clip)
+    transformed = transform.graph_inputs(clip, cancelled)
+    if transformed is None:
+        return send(event="cancelled", id=request["id"])
+    inputs, norm = transformed
     prepared = monotonic()
     # Consume these views before the next request can overwrite them.
     if cancellable is None:
@@ -316,10 +329,11 @@ def infer(transform, compiled, outputs, request, cancellable=None):
         inference, cancel_fd = cancellable
         result = cancellable_infer(inference, cancel_fd, request["id"], inputs, outputs)
         if result is None:
-            send(event="cancelled", id=request["id"])
-            return
+            return send(event="cancelled", id=request["id"])
     computed = monotonic()
-    output = transform.graph_output(result[outputs[FREQ_SHAPE]], result[outputs[TIME_SHAPE]], norm)
+    output = transform.graph_output(result[outputs[FREQ_SHAPE]], result[outputs[TIME_SHAPE]], norm, cancelled)
+    if output is None:
+        return send(event="cancelled", id=request["id"])
     restored = monotonic()
     inference_cpu_ms = (process_time_ns() - inference_cpu_started) / 1_000_000
     with Path(request["output"]).open("xb") as stream:
