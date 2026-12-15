@@ -30,6 +30,9 @@ Item {
     onCanControlChanged: if (!canControl) hotCueDeleteMode = false
     readonly property var tempoState: deck.tempo || ({})
     readonly property var scratchState: deck.scratch || ({})
+    // A second touch can arrive before the next controller snapshot.
+    readonly property bool scratchBusy: Boolean(scratchState.busy) || jogInput.scratchToken.length > 0
+    readonly property string scratchHint: "Finish scratching before changing loops or tempo."
     readonly property bool liveStems: Boolean(deck.liveStems)
     readonly property var continuationState: deck.continuation || ({})
     readonly property var residentHold: deck.residentHold || ({})
@@ -74,11 +77,11 @@ Item {
         : hasLoop || loop.active ? "Clear the stored manual loop first."
         : deck.sourceReadError || scratchState.errorCode ? "The prepared scratch source has a read error."
         : "Vinyl scratch is unavailable for this prepared source."
-    readonly property bool canTempo: canControl && Boolean(tempoState.supported) && !deck.sourceReadError && !tempoState.errorCode
+    readonly property bool canTempo: canControl && !scratchBusy && Boolean(tempoState.supported) && !deck.sourceReadError && !tempoState.errorCode
                                     && !deck.cuePreview && !residentHold.active
-    readonly property bool canResetTempo: canControl && Boolean(tempoState.supported)
+    readonly property bool canResetTempo: canControl && !scratchBusy && Boolean(tempoState.supported)
                                          && Boolean(tempoState.active) && !deck.cuePreview && !residentHold.active
-    readonly property bool canLoop: canControl && Boolean(loop.supported) && !deck.sourceReadError
+    readonly property bool canLoop: canControl && !scratchBusy && Boolean(loop.supported) && !deck.sourceReadError
                                    && !deck.cuePreview && !tempoState.errorCode
     readonly property string deckName: deckIndex === 0 ? "Deck A" : "Deck B"
     readonly property color deckColor: deckIndex === 0 ? Brand.ConfluxTheme.deckA : Brand.ConfluxTheme.deckB
@@ -1050,9 +1053,10 @@ Item {
                 indicatorOn: pointSet
                 available: visible && surface.canControl && !surface.deck.sourceReadError
                     && (surface.hotCueDeleteMode ? pointSet : pointSet ||
-                        (!surface.loop.active && !surface.scratchState.active
+                        (!surface.loop.active && !surface.scratchBusy
                          && surface.deck.positionSeconds < surface.deck.durationSeconds))
-                actionDescription: surface.hotCueDeleteMode ? "Delete stored hot cue " + text + " without changing playback."
+                actionDescription: surface.scratchBusy && !available ? unavailableReason
+                    : surface.hotCueDeleteMode ? "Delete stored hot cue " + text + " without changing playback."
                     : pointSet ? "Play from hot cue " + text + " at " + Number(point.seconds).toFixed(3) + " seconds."
                     : "Set hot cue " + text + " at the current source sample. Cues stay with this loaded track until replacement."
                 unavailableReason: !surface.canControl ? "Load a track and wait for audio output."
@@ -1082,8 +1086,10 @@ Item {
             indicatorColor: Brand.ConfluxTheme.warning
             indicatorOn: Boolean(surface.loop.inSet)
             available: surface.canLoop && surface.deck.positionSeconds < surface.deck.durationSeconds
-            actionDescription: "Capture the loop start at the current audio position and prepare up to 64 seconds."
-            unavailableReason: "Manual loops require ready prepared audio and a position before the track ends."
+            actionDescription: surface.scratchBusy ? surface.scratchHint
+                               : "Capture the loop start at the current audio position and prepare up to 64 seconds."
+            unavailableReason: surface.scratchBusy ? surface.scratchHint
+                               : "Manual loops require ready prepared audio and a position before the track ends."
             onPressed: surface.controller.loopIn(surface.deckIndex)
         }
         DeckButton {
@@ -1096,8 +1102,10 @@ Item {
             available: surface.canLoop && surface.deck.playing && Boolean(surface.loop.ready)
                        && !surface.loop.outSet && surface.deck.positionSeconds >= surface.loop.minimumOutSeconds
                        && surface.deck.positionSeconds <= surface.loop.limitSeconds
-            actionDescription: "Capture the current audio position as the loop end and repeat from IN."
-            unavailableReason: "Set IN, wait for preparation, then press OUT during playback within the prepared range."
+            actionDescription: surface.scratchBusy ? surface.scratchHint
+                               : "Capture the current audio position as the loop end and repeat from IN."
+            unavailableReason: surface.scratchBusy ? surface.scratchHint
+                               : "Set IN, wait for preparation, then press OUT during playback within the prepared range."
             onPressed: surface.controller.loopOut(surface.deckIndex)
         }
         DeckButton {
@@ -1109,9 +1117,11 @@ Item {
             indicatorColor: Brand.ConfluxTheme.warning
             indicatorOn: Boolean(surface.loop.active)
             available: surface.canLoop && Boolean(surface.loop.ready) && Boolean(surface.loop.outSet)
-            actionDescription: surface.loop.active ? "Exit the loop and continue past OUT without jumping."
-                                                   : "Start the stored loop again from IN."
-            unavailableReason: "Set a prepared IN and OUT loop before using RELOOP or EXIT."
+            actionDescription: surface.scratchBusy ? surface.scratchHint
+                               : surface.loop.active ? "Exit the loop and continue past OUT without jumping."
+                               : "Start the stored loop again from IN."
+            unavailableReason: surface.scratchBusy ? surface.scratchHint
+                               : "Set a prepared IN and OUT loop before using RELOOP or EXIT."
             onPressed: surface.controller.loopToggle(surface.deckIndex)
         }
         DeckButton {
@@ -1127,12 +1137,12 @@ Item {
                                    + "." + Math.round(nextSeconds * 10) % 10 : text
             accessibleName: surface.deckName + " next estimated vocal cue"
             available: visible && surface.canControl && hasEntry && !surface.deck.sourceReadError
-                       && !surface.scratchState.active
+                       && !surface.scratchBusy
             actionDescription: available ? "Jump to the estimated vocal entry at " + nextSeconds.toFixed(2)
                                            + " seconds without changing play or pause." : unavailableReason
             unavailableReason: !surface.canControl ? "Wait for audio output."
                                : surface.deck.sourceReadError ? "The track could not be read."
-                               : surface.scratchState.active ? "Finish scratching before jumping to a vocal cue."
+                               : surface.scratchBusy ? "Finish scratching before jumping to a vocal cue."
                                : "No later vocal entry was detected."
             onPressed: surface.controller.jumpToNextVocalEntry(surface.deckIndex, surface.sourceId, surface.sourceGeneration)
         }
@@ -1145,7 +1155,8 @@ Item {
         y: surface.loopTop + 39
         width: surface.width - 2 * surface.edge - 75
         height: 15
-        text: surface.loop.errorCode ? "LOOP CACHE ERROR / RELOAD OR SET IN"
+        text: surface.scratchBusy ? "LOOP / FINISH SCRATCHING"
+              : surface.loop.errorCode ? "LOOP CACHE ERROR / RELOAD OR SET IN"
               : !surface.loop.supported ? "MANUAL LOOP / PREPARED AUDIO"
               : !surface.loop.inSet ? "MANUAL LOOP / SET IN"
               : !surface.loop.ready ? "LOOP / PREPARING IN"
@@ -1174,11 +1185,13 @@ Item {
         indicatorColor: Brand.ConfluxTheme.warning
         indicatorOn: Boolean(surface.tempoState.keyLock)
         available: surface.canTempo
-        actionDescription: "On: changing BPM keeps the original pitch. Off: faster playback raises pitch and slower playback lowers it."
+        actionDescription: surface.scratchBusy ? surface.scratchHint
+                           : "On: changing BPM keeps the original pitch. Off: faster playback raises pitch and slower playback lowers it."
         toolTipText: "MASTER TEMPO · " + (surface.tempoState.keyLock ? "ON: pitch stays the same as BPM changes."
                                                                       : "OFF: pitch rises or falls with BPM. Press to preserve pitch.")
-        unavailableReason: surface.residentHold.active ? "Leave recovery before changing Master Tempo."
-                                                      : "Master Tempo requires ready audio without a cue preview or read error."
+        unavailableReason: surface.scratchBusy ? surface.scratchHint
+                           : surface.residentHold.active ? "Leave recovery before changing Master Tempo."
+                           : "Master Tempo requires ready audio without a cue preview or read error."
         onPressed: surface.controller.toggleMasterTempo(surface.deckIndex)
     }
 
@@ -1571,7 +1584,8 @@ Item {
             enabled: surface.canTempo && surface.hasReferenceBpm
             opacity: enabled ? 1 : .48
             Accessible.name: surface.deckName + " tempo BPM"
-            Accessible.description: surface.residentHold.active ? tempoRail.recoveryHint
+            Accessible.description: surface.scratchBusy ? surface.scratchHint
+                                    : surface.residentHold.active ? tempoRail.recoveryHint
                                     : "BPM within six percent of the reference. Down increases speed; up decreases it. Arrows change 0.1 BPM, Shift changes 1 BPM. Master Tempo keeps musical pitch; Reset restores reference BPM."
             property bool restoringAcknowledgement: false
             property real acknowledgedValue: 0
@@ -1682,7 +1696,7 @@ Item {
             y: parent.height - 68
             text: surface.residentHold.active ? "RECOVERY"
                   : surface.tempoState.errorCode ? (surface.tempoState.active ? "ERROR / RESET" : "TEMPO ERROR")
-                  : surface.scratchState.active ? "SCRATCH"
+                  : surface.scratchBusy ? "SCRATCH"
                   : !surface.tempoState.supported ? "UNAVAILABLE"
                   : surface.tempoState.pending ? "PENDING"
                   : surface.tempoState.finished ? "FINISHED"
@@ -1704,17 +1718,20 @@ Item {
             buttonObjectName: "deck" + surface.deckIndex + "TempoReset"
             accessibleName: surface.deckName + " reset tempo"
             available: surface.canResetTempo
-            actionDescription: "Return to the reference BPM and retain the Master Tempo selection."
-            unavailableReason: surface.residentHold.active ? "Leave recovery before resetting tempo."
-                                                          : "Reset needs a loaded deck with an active tempo adjustment."
+            actionDescription: surface.scratchBusy ? surface.scratchHint
+                               : "Return to the reference BPM and retain the Master Tempo selection."
+            unavailableReason: surface.scratchBusy ? surface.scratchHint
+                               : surface.residentHold.active ? "Leave recovery before resetting tempo."
+                               : "Reset needs a loaded deck with an active tempo adjustment."
             onPressed: surface.controller.resetTempo(surface.deckIndex)
         }
         MouseArea { id: tempoHover; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
         ToolTip.visible: tempoHover.containsMouse
         ToolTip.delay: 450
-        ToolTip.text: surface.residentHold.active ? tempoRail.recoveryHint
-                     : surface.hasReferenceBpm ? "BPM ±6% · Down: faster · Up: slower · Arrows: 0.1 BPM · Shift: 1 BPM · Reset restores reference BPM."
-                                            : "Set the track's reference BPM in the display to use the BPM rail."
+        ToolTip.text: surface.scratchBusy ? surface.scratchHint
+                      : surface.residentHold.active ? tempoRail.recoveryHint
+                      : surface.hasReferenceBpm ? "BPM ±6% · Down: faster · Up: slower · Arrows: 0.1 BPM · Shift: 1 BPM · Reset restores reference BPM."
+                      : "Set the track's reference BPM in the display to use the BPM rail."
     }
 
     Popup {

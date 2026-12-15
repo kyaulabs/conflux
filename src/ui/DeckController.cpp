@@ -400,7 +400,7 @@ QVariantList DeckController::decks() const
                 {"generation", QVariant::fromValue<qulonglong>(state_.scratch[deck].generation)},
                 {"errorCode", state_.scratch[deck].errorCode},
                 {"supported", state_.scratch[deck].supported}, {"active", state_.scratch[deck].active},
-                {"pending", state_.scratch[deck].pending},
+                {"pending", state_.scratch[deck].pending}, {"busy", scratchBusy(deck)},
                 {"scratchToken", state_.scratch[deck].scratchToken ?
                     QString::number(state_.scratch[deck].scratchToken, 16).rightJustified(16, QChar(u'0')) : QString{}}}},
             {"loading", loading},

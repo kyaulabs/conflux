@@ -4224,6 +4224,79 @@ private slots:
         QCOMPARE(ui_->endpoint.decks(), before);
     }
 
+    void vinylHoldBlocksModeChangesOnlyOnItsDeck_data()
+    {
+        QTest::addColumn<int>("deck");
+        QTest::newRow("A") << 0;
+        QTest::newRow("B") << 1;
+    }
+
+    void vinylHoldBlocksModeChangesOnlyOnItsDeck()
+    {
+        QFETCH(int, deck);
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        auto tempo = UiEndpoint::tempoState(true);
+        tempo["active"] = true;
+        ui_->endpoint.snapshotTempo(deck, tempo);
+        ui_->endpoint.snapshotDeck(deck, {{"hotCues", QVariantList{QVariantMap{{"set", true}, {"seconds", 1.}}}}});
+        const auto item = [&](const char* suffix) {
+            return ui_->item((QString("deck%1").arg(deck) + suffix).toUtf8().constData());
+        };
+        auto* jog = item("Jog");
+        auto* masterTempo = item("MasterTempo");
+        auto* other = ui_->item(deck ? "deck0MasterTempo" : "deck1MasterTempo");
+        QVERIFY(jog && masterTempo && other && item("HotCue0"));
+        const QList<QQuickItem*> modes{masterTempo, item("Tempo"), item("TempoReset"), item("LoopIn"), item("HotCue1")};
+        for (auto* mode : modes) QVERIFY(mode && mode->isEnabled());
+        auto* accessible = QAccessible::queryAccessibleInterface(masterTempo);
+        QVERIFY(accessible && accessible->actionInterface());
+
+        const auto platter = jog->mapToScene(QPointF(jog->width() * .5, jog->height() * .15)).toPoint();
+        auto touch = QTest::touchEvent(ui_->window, touchDevice_.get(), false);
+        touchActive_ = true;
+        touch.press(0, platter, ui_->window).commit();
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        verifyCueCall(0, "scratchBegin", deck);
+        const auto tap = [&](QQuickItem* button) {
+            const auto point = ui_->center(button);
+            touch.stationary(0).press(1, point, ui_->window).commit();
+            touch.stationary(0).release(1, point, ui_->window).commit();
+        };
+        // The second finger can land before the first audio snapshot.
+        tap(masterTempo);
+        QCOMPARE(ui_->endpoint.calls.size(), 1);
+        for (auto* mode : modes) QVERIFY2(!mode->isEnabled(), qPrintable(mode->objectName()));
+        QVERIFY(item("HotCue0")->isEnabled()); // Recall is a transport command.
+        QVERIFY(accessible->text(QAccessible::Description).contains("Finish scratching"));
+        accessible->actionInterface()->doAction(QAccessibleActionInterface::toggleAction());
+        QCOMPARE(ui_->endpoint.calls.size(), 1);
+        tap(other);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 2);
+        verifyCueCall(1, "masterTempo", 1 - deck);
+
+        auto scratch = UiEndpoint::scratchState(true);
+        scratch["active"] = true;
+        scratch["busy"] = true;
+        ui_->endpoint.snapshotDeck(deck, {{"scratch", scratch}});
+        touch.release(0, platter, ui_->window).commit();
+        touchActive_ = false;
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 3);
+        verifyCueCall(2, "scratchEnd", deck);
+        for (auto* mode : modes) QVERIFY(!mode->isEnabled());
+        scratch["active"] = false; // A release may still be waiting in the controller.
+        ui_->endpoint.snapshotDeck(deck, {{"scratch", scratch}});
+        QVERIFY(!masterTempo->isEnabled());
+        ui_->endpoint.snapshotDeck(deck, {{"scratch", UiEndpoint::scratchState(true)}});
+        for (auto* mode : modes) QVERIFY(mode->isEnabled());
+        masterTempo->forceActiveFocus();
+        QTest::keyClick(ui_->window, Qt::Key_Space);
+        QCOMPARE(ui_->endpoint.calls.size(), 4);
+        verifyCueCall(3, "masterTempo", deck);
+        QVERIFY(ui_->warnings.isEmpty());
+    }
+
     void crossfaderTouchKeepsTheHeldPlatter()
     {
         ui_->window->resize(1180, 760);
@@ -4342,10 +4415,10 @@ private slots:
                                        {"sourceId", QString("verified-source")}});
         QTRY_VERIFY(cue->isEnabled());
         QVERIFY(accessible->text(QAccessible::Description).contains("1.80 seconds"));
-        ui_->endpoint.snapshotDeck(0, {{"scratch", QVariantMap{{"active", true}}}});
+        ui_->endpoint.snapshotDeck(0, {{"scratch", QVariantMap{{"active", true}, {"busy", true}}}});
         QTRY_VERIFY(!cue->isEnabled());
         QVERIFY(accessible->text(QAccessible::Description).contains("Finish scratching"));
-        ui_->endpoint.snapshotDeck(0, {{"scratch", QVariantMap{{"active", false}}}});
+        ui_->endpoint.snapshotDeck(0, {{"scratch", QVariantMap{{"active", false}, {"busy", false}}}});
         QTRY_VERIFY(cue->isEnabled());
         ui_->endpoint.setReady(false);
         QTRY_VERIFY(!cue->isEnabled());
