@@ -1408,7 +1408,10 @@ public:
         // A short master buffer can recur until this resize block renders.
         // A different block cannot borrow its resize allowance.
         const bool changingQuantum = readyForQuantum && (!self.masterMissedBlock_ || sameMasterMiss) &&
-            self.lastUsableQuantum_ && self.lastUsableQuantum_ != frames;
+            self.lastMasterQuantum_ && self.lastMasterQuantum_ != frames;
+        // A cue miss must not erase the master's last valid size. Only the
+        // cue pair needs a complete publication before another resize grace.
+        const bool cueResize = changingQuantum && !self.cueMissedBlock_;
         const bool retryMaster = readyForQuantum && !masterValid &&
             (!self.masterMissedBlock_ || repeated || sameMasterMiss) &&
             self.playbackInitialized_.load(std::memory_order_acquire) &&
@@ -1417,7 +1420,7 @@ public:
         if (readyForQuantum && !repeated) {
             if (masterValid) {
                 self.masterMissedBlock_.reset();
-                self.lastUsableQuantum_ = !cue || cueValid ? frames : 0;
+                self.lastMasterQuantum_ = frames;
             } else {
                 self.masterMissedBlock_ = clock;
             }
@@ -1431,8 +1434,8 @@ public:
             // A retry of the same resizing block may see the same short
             // mapping until its first complete stereo pair is published.
             const bool retryingResize = repeated && self.cueMissedBlock_ &&
-                self.lastPublication_->changingQuantum;
-            if (!changingQuantum && !retryingResize && (!onlyMissing ||
+                self.lastPublication_->cueResize;
+            if (!cueResize && !retryingResize && (!onlyMissing ||
                 (missedPreviousBlock && (cueStateAtEntry & cuePublished)))) {
                 self.markCueBufferFault(cueStateAtEntry);
             }
@@ -1653,7 +1656,6 @@ public:
         if (copyCue && !expired && (repeated || (confirmCue && (rendered == frames || resumed))) &&
             std::ranges::all_of(queuedChunks, [](const auto* chunk) { return chunk && chunk->size; })) {
             self.cueMissedBlock_ = false;
-            if (repeated) self.lastUsableQuantum_ = frames;
             if ((cueStateAtEntry & cueActive) && !(cueStateAtEntry & cuePublished)) {
                 auto expected = cueStateAtEntry;
                 self.cueReadiness_.compare_exchange_strong(expected, cueStateAtEntry | cuePublished,
@@ -1664,7 +1666,7 @@ public:
             publishedSamples && queuedChunks[0] && queuedChunks[0]->size && queuedChunks[1] && queuedChunks[1]->size) {
             const bool hasCueSamples = stageCue && self.cueActivationOpen(cueStateAtEntry) &&
                 (!resumed || self.retained_.includesCue);
-            self.lastPublication_ = PublishedOutput{clock, hasCueSamples, changingQuantum};
+            self.lastPublication_ = PublishedOutput{clock, hasCueSamples, cueResize};
         }
         // Replay is safe only if no channel received a nonempty chunk from
         // this block before the clock changed.
@@ -1889,7 +1891,7 @@ public:
     std::array<float, scratchFrames * 2> masterScratch_{};
     std::array<float, publicationFrames * 2> cueScratch_{};
     RetainedOutput retained_;
-    std::uint32_t lastUsableQuantum_ = 0; // Real-time callback owned.
+    std::uint32_t lastMasterQuantum_ = 0; // Real-time callback owned.
     std::optional<CallbackTiming::DriverClock> masterMissedBlock_; // Real-time callback owned.
     bool cueMissedBlock_ = false; // Real-time callback owned.
     std::uint32_t cueOutputGeneration_ = 0; // Real-time callback owned.
@@ -1897,7 +1899,7 @@ public:
     std::array<std::array<float, publicationFrames>, 4> publishScratch_{};
     struct PublishedOutput {
         CallbackTiming::DriverClock clock;
-        bool hasCueSamples, changingQuantum;
+        bool hasCueSamples, cueResize;
     };
     std::optional<PublishedOutput> lastPublication_;
     bool readersStopped_=false, detached_=false, startFailed_=false;
