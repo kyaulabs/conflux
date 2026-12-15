@@ -1176,8 +1176,7 @@ class StemWorker:
                 and reply.command.source_generation == command.source_generation
                 and reply.event["window_start_frame"] == start)
 
-    def _retire_obsolete_failure(self, pending, error):
-        previous = pending.command
+    def _retire_obsolete_failure(self, previous, error):
         self._emit("error", previous.generation, message=str(error), source_path=str(previous.path))
         # A verified model and executable can restart without losing
         # completed PCM. The service validates the replacement contract
@@ -1215,7 +1214,7 @@ class StemWorker:
             if (pending is None or pending.command.generation >= command.generation
                     or (matching and self._runtime_pin is None)):
                 raise
-            if not self._retire_obsolete_failure(pending, error):
+            if not self._retire_obsolete_failure(pending.command, error):
                 raise _Superseded from error
         else:
             if matching and reply is not None:
@@ -1686,8 +1685,7 @@ class StemWorker:
                         self._processing_generation = processed
                     else:
                         recipient = command
-                        pending = self._pending_inference
-                        command = pending.command
+                        command = self._pending_inference.command
                         obsolete = command.generation < self._generation
                 try:
                     if not producing:
@@ -1699,20 +1697,23 @@ class StemWorker:
                     if self._pending_inference is not None:
                         cached_prefix, retain = self._seek_prefix_status(command)
                         if not cached_prefix:
-                            pending = self._pending_inference
+                            # Keep only the owner for error reporting. Holding a
+                            # retired future or its reply here pins a full PCM
+                            # window throughout playback and subsequent seeks.
+                            previous = self._pending_inference.command
                             service_started = time.monotonic()
                             try:
                                 # Before a cold seek publishes, a failed old request
                                 # still belongs to its original generation. Keep a
                                 # successful reply for a contributing missing window.
-                                self._cancel_unneeded_inference(command, pending)
-                                reply = self._wait_inference(command, adopt=retain, keep_pending=retain)
-                                if retain and reply is not None:
+                                self._cancel_unneeded_inference(command, self._pending_inference)
+                                received = self._wait_inference(command, adopt=retain, keep_pending=retain) is not None
+                                if retain and received:
                                     retained_service_started = service_started
                             except _Superseded:
                                 raise
                             except Exception as error:
-                                if not self._retire_obsolete_failure(pending, error):
+                                if not self._retire_obsolete_failure(previous, error):
                                     return
                     # A retired native process is unnecessary while verified
                     # PCM can cover this seek. Start it at the first cache miss.
@@ -1737,7 +1738,7 @@ class StemWorker:
                     # A cached seek can reach EOF before unrelated work fails.
                     # Retire that old runtime without discarding verified PCM.
                     if not producing and obsolete:
-                        if not self._retire_obsolete_failure(pending, error):
+                        if not self._retire_obsolete_failure(command, error):
                             return
                         continue
                     with self._condition:
