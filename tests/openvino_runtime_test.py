@@ -217,14 +217,70 @@ class FrequencyLayoutTest(unittest.TestCase):
 
 
 class TransformTest(unittest.TestCase):
-    def test_transform_buffers_clear_between_requests(self):
+    def setUp(self):
         try:
             import numpy as np
         except ImportError:
             self.skipTest("NumPy is not installed")
         if "out" not in signature(np.fft.rfft).parameters:
             self.skipTest("OpenVINO audio transforms require NumPy's FFT output buffers")
+        self.np = np
 
+    def test_seek_during_transforms_discards_partial_work_and_reuses_scratch(self):
+        np = self.np
+        transform = MODULE["AudioTransform"](np)
+        infer = MODULE["infer"]
+        inference = Mock()
+        inference.wait_for.return_value = True
+        outputs = {shape: object() for shape in (MODULE["FREQ_SHAPE"], MODULE["TIME_SHAPE"])}
+        tensors = {port: SimpleNamespace(data=np.ones(shape, dtype=np.float32)) for shape, port in outputs.items()}
+        inference.get_tensor.side_effect = tensors.__getitem__
+        with TemporaryDirectory() as directory, ExitStack() as cleanup:
+            reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            cleanup.callback(os.close, reader)
+            cleanup.callback(os.close, writer)
+            source = Path(directory) / "input"
+            signal = np.zeros((MODULE["FRAMES"], 2), dtype=np.float32)
+            signal[0, 0] = 1
+            signal.tofile(source)
+            send = Mock()
+            cleanup.enter_context(patch.dict(infer.__globals__, {"send": send}))
+
+            def run(identifier):
+                target = Path(directory) / f"output-{identifier}"
+                request = {"id": identifier, "input": source, "output": target}
+                infer(transform, None, outputs, request, (inference, reader))
+                return target
+
+            for identifier, name in ((1, "rfft"), (2, "irfft")):
+                fft = getattr(np.fft, name)
+
+                def interrupt(*args, **kwargs):
+                    result = fft(*args, **kwargs)
+                    os.write(writer, identifier.to_bytes(8, "little"))
+                    return result
+
+                with self.subTest(stage=name), patch.object(np.fft, name, side_effect=interrupt) as called, \
+                        patch.object(transform, "stats", wraps=transform.stats) as stats:
+                    send.reset_mock()
+                    target = run(identifier)
+                    self.assertEqual(called.call_count, 1)
+                    if name == "rfft":
+                        self.assertEqual(stats.call_count, 0)
+                        inference.start_async.assert_not_called()
+                    self.assertFalse(target.exists())
+                    send.assert_called_once_with(event="cancelled", id=identifier)
+
+            signal.fill(0)
+            signal.tofile(source)
+            target = run(3)
+            self.assertEqual(send.call_args.kwargs["event"], "result")
+            self.assertEqual(send.call_args.kwargs["id"], 3)
+            samples = np.fromfile(target, dtype="<f4").reshape(4, MODULE["FRAMES"], 2)
+            self.assertFalse(np.any(samples))
+
+    def test_transform_buffers_clear_between_requests(self):
+        np = self.np
         transform = MODULE["AudioTransform"](np)
         signal = np.zeros((MODULE["FRAMES"], 2), dtype=np.float32)
         signal[0, 0] = 0.5
