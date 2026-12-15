@@ -615,6 +615,53 @@ class AnalyzeBpmTest(unittest.TestCase):
                 tail[:] = np.roll(tail, 2, axis=0)
                 self.assertEqual(bpm.filter_repeated_pulse_downbeats(pcm, beats, bars, []), bars)
 
+    def test_excess_bar_labels_on_identical_hits_follow_the_repeated_accent(self):
+        import numpy as np
+
+        # The model can propose a downbeat at every hit, even on a drum
+        # machine with one strong click per bar. Start partway through a bar.
+        marks = [round(i * 60 * bpm.RATE / 127) for i in range(1, 25)]
+        beats = [round(frame * bpm.FPS / bpm.RATE) / bpm.FPS for frame in marks]
+        for meter, phase in ((3, 1), (4, 2), (5, 0)):
+            with self.subTest(meter=meter):
+                pcm = np.zeros((marks[-1] + 5000, 2), dtype="<f4")
+                for i, start in enumerate(marks):
+                    pcm[start:start + 400] = [.2, -.3]
+                    pcm[start + 900, 1] = .1
+                    if i % meter == phase:
+                        pcm[start:start + 901] *= 1.8
+                bars = beats[phase::meter]
+                self.assertEqual(bpm.filter_repeated_pulse_downbeats(pcm, beats, beats, []), bars)
+                # Never create a missing downbeat or replace an alternative clock.
+                for offered in (beats[::2], [t for t in beats if t != bars[-1]]):
+                    self.assertEqual(bpm.filter_repeated_pulse_downbeats(pcm, beats, offered, []), offered)
+                if meter == 4:
+                    # One stray label cannot invalidate a coherent duple clock.
+                    duple = sorted(beats[::2] + [beats[1]])
+                    self.assertEqual(bpm.filter_repeated_pulse_downbeats(pcm, beats, duple, []), duple)
+                # A late change on just one channel contradicts the repeating hit.
+                pcm[marks[-1] + 900, 1] *= .8
+                self.assertEqual(bpm.filter_repeated_pulse_downbeats(pcm, beats, beats, []), beats)
+
+    def test_changing_accents_and_independent_stereo_parts_keep_their_labels(self):
+        import numpy as np
+
+        beats = [i / 2 for i in range(24)]
+        for case in ("change", "backbeat", "stereo", "pickup"):
+            with self.subTest(case=case):
+                pcm = np.zeros((12 * bpm.RATE, 2), dtype="<f4")
+                for i in range(len(beats)):
+                    start = i * bpm.RATE // 2
+                    strong = i % (3 if case == "change" and i >= 12 else 4) == 0
+                    if case == "backbeat" and i % 4 == 1:
+                        strong = True
+                    pcm[start:start + 200] = [.4, -.6] if strong else [.2, -.3]
+                    if case == "stereo":
+                        pcm[start:start + 200, 0] = .2
+                if case == "pickup":
+                    pcm[5 * bpm.RATE - 3000, 0] = .1
+                self.assertEqual(bpm.filter_repeated_pulse_downbeats(pcm, beats, beats, []), beats)
+
     def test_short_identical_pulses_withhold_bars_only_with_an_exact_clock(self):
         import numpy as np
 
