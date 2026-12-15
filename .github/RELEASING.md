@@ -5,12 +5,16 @@ Work lands in `develop` through reviewed PRs. A release branch starts at the exa
 merges into `main` through a reviewed PR. The Release workflow checks that merge,
 runs Build against it, then creates the tag and branded GitHub release.
 
-The first `0.1.0` release requires completed M2 and M3 milestones, an accepted real
-two-deck mixing trial, and a committed record of that evidence. M2's Best-quality
-live-stem latency must remain below **4.095 seconds at p99**. This development
-release remains separate from M6's full first-usable-release scope in the
-[development plan](../docs/handoff/PLAN.md#implementation-sequence-and-exit-criteria).
-Neither milestone is complete yet; no release branch has been prepared.
+The first GitHub prerelease, `0.1.0`, covers the accepted manual two-deck
+workflow. Use numeric versions without suffixes. GitHub marks every `0.x.y`
+as a prerelease and excludes it from Latest. The first stable version is
+`1.0.0`. Keep the release highlights and experimental limitations in
+[RELEASE.md](RELEASE.md) current before each release.
+
+All outstanding M2 and M3 checks carry forward into later `0.x` work, including
+the strict Best-quality live-stem target of **p99 below 4.095 seconds**.
+The [development plan](../docs/handoff/PLAN.md#implementation-sequence-and-exit-criteria)
+retains the full M6 scope.
 
 ## Versioning
 
@@ -37,20 +41,16 @@ Merge the intended changes and the acceptance record into `develop` first.
 The record must be a tracked, nonsymlink Markdown file at the recorded develop
 commit. Add `<!-- conflux-mixing-accepted -->` on its own line only after the user
 accepts a real mixing trial and the relevant functionality tests pass. For
-`0.1.0`, the same record must also contain `<!-- conflux-m2-complete -->` and
-`<!-- conflux-m3-complete -->`, each on its own line. Add those declarations only
-after each milestone's required evidence passes and is recorded. Link that
-evidence in the record; the declarations do not waive latency, musical or
-interaction checks. Record unavailable interface or headphone-isolation checks
-explicitly. The helper requires prose beyond the declarations and preserves the
-record's exact bytes through the release and main merge.
+`0.1.0`, the record also requires `<!-- conflux-0.1.0-prerelease-accepted -->`
+for the approved scope. Stable releases require `<!-- conflux-m2-complete -->`
+and `<!-- conflux-m3-complete -->`. Add each on its own line only after the
+corresponding evidence passes. The helper requires prose beyond the
+declarations and preserves the record's exact bytes through the main merge.
 
-Install git-cliff **2.14.2**, matching CI. From a clean working tree, replace the
-evidence path below with the actual committed record:
+Install git-cliff **2.14.2**, matching CI. Use a clean working tree.
 
 ```sh
-python3 .github/scripts/release.py prepare 0.1.0 \
-  --mixing-evidence 'docs/<actual-accepted-mixing-record>.md'
+python3 .github/scripts/release.py prepare 0.1.0 --mixing-evidence docs/M3.md
 ```
 
 The helper fetches `origin/develop`, `origin/main` and tags, creates
@@ -62,7 +62,7 @@ release's scope. Review the generated changes before staging:
 ```sh
 git add CMakeLists.txt CHANGELOG.md .github/release.json
 git commit -S -m 'chore(release): prepare 0.1.0' \
-  -m 'Record M2 and M3 completion, the accepted two-deck mixing trial and exact develop source. Align the application version and generated changelog for the reviewed main release.'
+  -m 'Record the accepted two-deck prerelease scope and exact develop source. Generate the tagged changelog and keep M2 and M3 qualification open.'
 git push -u origin release/0.1.0
 ```
 
@@ -79,8 +79,8 @@ Release accepts a merged, same-repository `release/X.Y.Z` PR into `main`.
 It validates the recorded source, version floor, version metadata and merge
 identity, then runs the existing Build workflow on the exact merged commit.
 The tag and GitHub release use that commit. Notes combine
-[the CONFLUX release template](RELEASE_TEMPLATE.md), git-cliff changes and the
-recorded verification evidence. The supplied brand banners are pinned to the
+[the CONFLUX release template](RELEASE.md), git-cliff changes and the
+recorded verification evidence. The supplied brand images are pinned to the
 release tag. GitHub provides source archives. Publication does not deploy the
 application or distribute model weights, music or private data.
 

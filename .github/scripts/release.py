@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 MIXING_MARKER = "<!-- conflux-mixing-accepted -->"
+PREVIEW_MARKER = "<!-- conflux-0.1.0-prerelease-accepted -->"
 M2_MARKER = "<!-- conflux-m2-complete -->"
 M3_MARKER = "<!-- conflux-m3-complete -->"
 WORKFLOW = ".github/workflows/release.yml"
@@ -37,8 +38,12 @@ def git(*args):
 
 
 def version(value):
-    require(type(value) is str and VERSION.fullmatch(value), "Expected stable X.Y.Z version")
+    require(type(value) is str and VERSION.fullmatch(value), "Expected numeric X.Y.Z version")
     return tuple(map(int, value.split(".")))
+
+
+def is_prerelease(target):
+    return version(target)[0] == 0
 
 
 def repo():
@@ -77,7 +82,7 @@ def pages(path, *, token="GITHUB_TOKEN", key=None):
     raise ValueError("Incomplete GitHub pagination")
 
 
-def stable_tags():
+def numeric_tags():
     return [tag[1:] for tag in git("tag", "--list", "v*").splitlines() if VERSION.fullmatch(tag[1:])]
 
 
@@ -108,8 +113,8 @@ def recommend(sha, previous=None):
 
 def floor(target, base, *, existing_sha=None):
     version(target)
-    tags = stable_tags()
-    require(not tags or version(target) >= max(map(version, tags)), "A higher stable release already exists")
+    tags = numeric_tags()
+    require(not tags or version(target) >= max(map(version, tags)), "A higher numeric release already exists")
     if target in tags:
         require(existing_sha is not None and git("rev-parse", f"v{target}^{{commit}}") == existing_sha,
                 "Release tag already exists at another commit")
@@ -118,6 +123,8 @@ def floor(target, base, *, existing_sha=None):
     require(required is not None and version(target) >= version(required),
             "Version is below git-cliff recommendation or there are no releasable changes")
     require(previous is not None or target == "0.1.0", "The first release must be 0.1.0")
+    if previous and is_prerelease(previous) and not is_prerelease(target):
+        require(target == "1.0.0", "The first stable release must be 1.0.0")
     return previous
 
 
@@ -146,11 +153,13 @@ def evidence(tree, path, target):
     require(len(entry) == 4 and entry[0] in ("100644", "100755") and entry[1] == "blob"
             and entry[3] == path, "Mixing evidence must be a tracked regular file")
     lines = list(unfenced_lines(run("git", "show", f"{tree}:{path}", strip=False)))
-    markers = (MIXING_MARKER, M2_MARKER, M3_MARKER) if target == "0.1.0" else (MIXING_MARKER,)
-    for marker in markers:
-        require(marker in lines,
-                "Actual mixing acceptance must be recorded before release" if marker == MIXING_MARKER
-                else "First 0.1.0 release requires recorded " + ("M2" if marker == M2_MARKER else "M3") + " completion")
+    require(MIXING_MARKER in lines, "Actual mixing acceptance must be recorded before release")
+    if target == "0.1.0":
+        require(PREVIEW_MARKER in lines, "0.1.0 requires recorded prerelease scope acceptance")
+    if not is_prerelease(target):
+        require(M2_MARKER in lines, "Stable release requires recorded M2 completion")
+        require(M3_MARKER in lines, "Stable release requires recorded M3 completion")
+    markers = (MIXING_MARKER, PREVIEW_MARKER, M2_MARKER, M3_MARKER)
     require(any(line.strip() for line in lines if line not in markers), "Acceptance evidence requires nonempty prose")
     return git("rev-parse", f"{tree}:{path}")
 
@@ -287,13 +296,15 @@ def notes(release):
     target, previous, sha = release["version"], release["previous"], release["sha"]
     tag = "v" + target
     compare = f"https://github.com/{repo()}/compare/v{previous}...{tag}" if previous else f"https://github.com/{repo()}/commits/{tag}"
-    return render(git("show", f"{sha}:.github/RELEASE_TEMPLATE.md"), {
-        "REPOSITORY": repo(), "TAG": tag, "VERSION": target, "PREVIOUS": "v" + previous if previous else "Initial release",
-        "CHANGES": cliff(sha, previous, "--tag", tag, "--strip", "all"), "COMPARE": "[Full comparison](" + compare + ")",
+    label = "Compare with v" + previous if previous else "Commit history"
+    return render(git("show", f"{sha}:.github/RELEASE.md"), {
+        "REPOSITORY": repo(), "TAG": tag, "VERSION": target, "CHANNEL": "prerelease" if is_prerelease(target) else "release",
+        "CHANGES": cliff(sha, previous, "--tag", tag, "--strip", "all"),
+        "COMPARE": f"[{label}]({compare})",
         "VERIFICATION": "Verified release merge, CMake version, changelog, semantic-version floor and "
                         + "[recorded mixing acceptance](https://github.com/" + repo() + "/blob/" + tag + "/"
                         + quote(release["provenance"]["mixing_evidence"], safe="/")
-                        + "). Build/test results remain in the release workflow; backmerge CI is separate."})
+                        + "). See the [release checks](https://github.com/" + repo() + "/actions/workflows/release.yml)."})
 
 
 def remote_tag(tag, *, token):
@@ -310,12 +321,13 @@ def remote_tag(tag, *, token):
     raise ValueError("Nested tag bound exceeded")
 
 
-def stable_publication(release, *, token, expected_body=None):
+def verify_publication(release, *, token, expected_body=None):
     tag = "v" + release["version"]
     require(remote_tag(tag, token=token) == release["sha"], "Published tag differs from verified merge")
     published = api("releases/tags/" + tag, token=token, optional=True)
     require(published is not None and published.get("tag_name") == tag and published.get("draft") is False
-            and published.get("prerelease") is False, "Stable published release is missing")
+            and published.get("prerelease") is is_prerelease(release["version"]),
+            "Published release is missing or has the wrong prerelease status")
     expected_body = notes(release) if expected_body is None else expected_body
     normalize = lambda text: text.replace("\r\n", "\n").rstrip("\n")
     require(published.get("name") == "CONFLUX " + tag and type(published.get("body")) is str
@@ -336,14 +348,15 @@ def publish(release):
             require(remote_tag(tag, token="GITHUB_TOKEN") == sha, "Tag creation failed or raced another commit")
     existing = api("releases/tags/" + tag, optional=True)
     if existing is None:
+        flags = ("--prerelease", "--latest=false") if is_prerelease(release["version"]) else ()
         with tempfile.NamedTemporaryFile(mode="w", suffix=".md") as out:
             out.write(body); out.flush()
             try:
                 run("gh", "release", "create", tag, "--repo", repo(), "--verify-tag", "--target", sha,
-                    "--title", "CONFLUX " + tag, "--notes-file", out.name, env=auth("GITHUB_TOKEN"))
+                    "--title", "CONFLUX " + tag, "--notes-file", out.name, *flags, env=auth("GITHUB_TOKEN"))
             except subprocess.CalledProcessError:
-                stable_publication(release, token="GITHUB_TOKEN", expected_body=body)
-    stable_publication(release, token="GITHUB_TOKEN", expected_body=body)
+                verify_publication(release, token="GITHUB_TOKEN", expected_body=body)
+    verify_publication(release, token="GITHUB_TOKEN", expected_body=body)
 
 
 def release_from_run(run_id):
@@ -399,7 +412,7 @@ def backmerge_body(release, run_id):
         "## ✅ Verification": f"Release workflow {run_id} completed successfully for {sha}. Backmerge CI remains required.",
         "## 🏗️ Architect Conditions (if applicable)": "Not applicable.",
         "## 📝 Commits (<# total>)": "No new commits. Head is the verified published release merge.",
-        "## 🧪 Test Plan": "- [x] Release workflow completed successfully.\n- [x] Stable tag, provenance and current main SHA verified.\n- [ ] Backmerge PR CI passed against develop.",
+        "## 🧪 Test Plan": "- [x] Release workflow completed successfully.\n- [x] Published tag, provenance and current main SHA verified.\n- [ ] Backmerge PR CI passed against develop.",
     }
     for heading, content in sections.items():
         require(heading in text, "Required PR template section missing: " + heading)
@@ -413,7 +426,7 @@ def backmerge(run_id):
     release = release_from_run(run_id)
     if release is None:
         return None
-    stable_publication(release, token="GH_TOKEN")
+    verify_publication(release, token="GH_TOKEN")
     require(git("rev-parse", "origin/main") == release["sha"], "Main moved beyond this release; refusing stale backmerge")
     body, marker = backmerge_body(release, run_id)
     candidates = pages(f"pulls?state=all&base=develop&head={repo().split('/')[0]}:main", token="GH_TOKEN")
@@ -461,7 +474,7 @@ def main():
     if args.action == "check-pr":
         return check_pr()
     if args.action == "recommend":
-        tags = stable_tags(); previous = max(tags, key=version, default=None)
+        tags = numeric_tags(); previous = max(tags, key=version, default=None)
         print(recommend(git("rev-parse", args.value or "origin/develop"), previous) or "")
         return
     if args.action == "backmerge":

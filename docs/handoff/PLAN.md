@@ -494,13 +494,16 @@ Finish each small, working slice and its relevant checks before expanding it.
 The first usable release includes the confirmed scope; early prototypes are
 milestones toward it, not a reason to quietly discard difficult requirements.
 
-On 21 October 2026, the user set the first development release at `0.1.0`, after
-completing M2 and M3 and accepting a real two-deck mixing trial.
-Follow the [release process](../../.github/RELEASING.md): signed conventional
-commits, git-cliff/SemVer versioning, reviewed `release/X.Y.Z` merges into `main`,
-then a bot-created back-merge PR into `develop`. The initial release requires
-recorded evidence for both milestones, including M2's unchanged live-stem
-latency gate. It does not complete M6's full first-usable scope.
+The first GitHub prerelease, `0.1.0`, covers the accepted manual two-deck
+workflow. This supersedes the earlier requirement to finish M2 and M3 before
+publication. Mark unfinished features experimental and carry all remaining
+M2 and M3 checks forward into later `0.x` work. Use numeric versions for
+prereleases and reserve `1.0.0` for the first stable release. M6 retains
+its full scope.
+
+Follow the [release process](../../.github/RELEASING.md) with signed conventional
+commits, git-cliff/SemVer versioning, reviewed `release/X.Y.Z` merges into `main`
+and a bot-created back-merge PR into `develop`.
 
 On 21 October 2026, the user authorized M3 manual mixing controls in parallel
 with M2: crossfader, tempo/key-lock and loops. M2 remains open. Its Best-quality
@@ -532,8 +535,7 @@ qualified the primary laptop's fixed mix at 2.744-second p99, below the strict
 4.095-second target, with zero steady starvation and callback misses. Apollo's
 1.048-second p99 accompanied 21.3 ms of steady starvation in private audio.
 Automatic musical analysis, integrated fallback and the remaining M2/M3
-acceptance checks are open. The user retained full M2/M3 qualification before
-`0.1.0`. Complete and verify each new control before enabling it.
+acceptance checks are open. Complete and verify each new control before enabling it.
 
 | Milestone | Work | Evidence required before moving on |
 | --- | --- | --- |

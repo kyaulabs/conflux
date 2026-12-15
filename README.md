@@ -15,7 +15,7 @@ CONFLUX branding and a CDJ-3000-style performance view.
 The project is building toward an AI DIRECTOR that arranges and mixes music
 while the performer controls EQ and effects. The current player provides
 manual two-deck playback. Automatic musical analysis and live stems are
-still being qualified. Editable sets and AI direction are later milestones.
+experimental. Editable sets and AI direction are later milestones.
 
 ## Current player
 
@@ -49,15 +49,15 @@ unverified where the required interfaces are unavailable. See the
 
 **M2 is in progress: library preparation and stems.** Its first slices add
 [persistent preparation, cancellation and local library import/load](docs/M2.md). The live-stem
-service target of **p99 below 4.095 seconds** remains a release blocker for
-the current candidate. The [M2 results](docs/M2.md) describe earlier passes
+service target of **p99 below 4.095 seconds** remains a requirement for
+M2 qualification. The [M2 results](docs/M2.md) describe earlier passes
 under specific conditions and later failures. The approved
 [M0 feasibility decision](docs/decisions/0002-m0-stem-runtime.md) retains that
 target unchanged. Manual playback qualification does not measure stem inference.
 
 The [development plan](docs/handoff/PLAN.md#implementation-sequence-and-exit-criteria)
-covers M0–M6, ending with the first usable release. This is a development
-prototype; release installation packages are not available yet.
+covers M0–M6. The [0.1.0 prerelease](docs/M3.md#prerelease-scope) covers
+manual two-deck mixing. M2 and M3 remain open. This is a source distribution.
 
 ## Build and run
 
