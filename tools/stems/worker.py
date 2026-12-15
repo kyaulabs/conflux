@@ -535,15 +535,19 @@ class _ReplayFile:
             if preferred not in occupied:
                 return preferred
             return next(slot for slot in range(_REPLAY_SLOTS) if slot not in occupied)
-        # Reserving a slot removes its old entry before the deferred write.
-        # Keep the rolling policy unless it would discard the only copy of
-        # the very next hop, or a restart already protects the forward range.
-        following = self.entries.get(start + HOP)
-        if following is not None and following.slot == preferred and following.start not in resident:
-            preserve_forward = True
+        # Reserving a slot retires its old entry before the deferred write.
+        # On an interior rewind, keep disk-only hops within the next rotation.
+        # Distant jumps still use rolling slots to retain the new cue range.
+        if not preserve_forward:
+            victim = next(frame for frame, entry in self.entries.items() if entry.slot == preferred)
+            if start < victim <= start + _REPLAY_SLOTS * HOP and victim not in resident:
+                # Take a redundant copy from the far end of the suffix so
+                # subsequent writes don't immediately overwrite the cue.
+                victim = max((frame for frame in self.entries if frame in resident), default=None)
+            if victim is not None:
+                return self.entries.pop(victim).slot
         for frame, entry in self.entries.items():
-            can_replace = (frame < start or frame in resident) if preserve_forward else entry.slot == preferred
-            if can_replace:
+            if frame < start or frame in resident:
                 del self.entries[frame]
                 return entry.slot
         return None
