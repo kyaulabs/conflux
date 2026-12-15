@@ -104,13 +104,21 @@ class AudioTransform:
         self.reflected = np.empty((2, PADDED), dtype=np.float32)
         self.input_windows = np.lib.stride_tricks.sliding_window_view(
             self.reflected, FFT, axis=-1)[:, ::HOP, :]
-        self.windowed = np.empty(self.input_windows.shape, dtype=np.float32)
-        self.spectrum = np.empty((2, LANES, BINS + 1), dtype=np.complex64)
+        # The real and complex FFT buffers are used together. Once both
+        # input tensors are packed, normalization can reuse their storage.
+        split = self.input_windows.size // 2
+        self.scratch = np.empty(split + 2 * LANES * (BINS + 1), dtype=np.float64)
+        self.windowed = self.scratch[:split].view(np.float32).reshape(self.input_windows.shape)
+        self.spectrum = self.scratch[split:].view(np.complex64).reshape(2, LANES, BINS + 1)
         self.frequency_input = np.empty((1, 4, BINS, LANES), dtype=np.float32)
 
     def stats(self, values):
         np = self.np
-        return np.float32(values.mean(dtype=np.float64)), np.float32(values.std(ddof=1, dtype=np.float64))
+        mean = values.mean(dtype=np.float64)
+        deviations = self.scratch[:values.size].reshape(values.shape)
+        np.subtract(values, mean, dtype=np.float64, out=deviations)
+        np.square(deviations, out=deviations)
+        return np.float32(mean), np.float32(np.sqrt(deviations.sum() / (values.size - 1)))
 
     def graph_inputs(self, source, cancelled=None):
         np = self.np
