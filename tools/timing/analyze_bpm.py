@@ -529,30 +529,26 @@ MIN_EXACT_PULSE_BEATS = 9
 MIN_SCALED_PULSE_BEATS = 13
 
 
-def rounded_pulse_repetition(stereo, low, high):
-    """Check isolated copies of one hit placed on a fractional sample clock."""
+def isolated_pulse_train(stereo, low, high):
+    """Locate complete isolated hits on one fractional sample clock."""
     import numpy as np
 
-    # Only a complete, silence-separated train can prove this. Keep both
-    # channels of the first hit and account for every intervening frame.
-    if not stereo[0].any() or not stereo[-1].any() or stereo[low - 1].any():
-        return False
+    # Keep both channels of every hit and account for all intervening frames.
+    if len(stereo) < low or not stereo[0].any() or not stereo[-1].any() or stereo[low - 1].any():
+        return None
     width = low - first_nonzero_frame(stereo[:low][::-1])
-    hit = stereo[:width]
     start = 0
     onsets = [start]
     while start + width < len(stereo):
         if np.any(stereo[start + width:start + low]):
-            return False
+            return None
         offset = first_nonzero_frame(stereo[start + low:start + high + 1])
         if offset is None:
-            return False
+            return None
         start += low + offset
-        if not np.array_equal(stereo[start:start + width], hit):
-            return False
         onsets.append(start)
-    if len(onsets) < MIN_EXACT_PULSE_BEATS:
-        return False
+    if start + width != len(stereo) or len(onsets) < MIN_EXACT_PULSE_BEATS:
+        return None
 
     # A trimmed loop can start partway through the original sample clock.
     # Both ends of each span round by up to half a frame. Intersect the
@@ -563,8 +559,8 @@ def rounded_pulse_repetition(stereo, low, high):
         low = max(low, (int(spans.max()) - 1) / count)
         high = min(high, (int(spans.min()) + 1) / count)
         if low >= high:
-            return False
-    return True
+            return None
+    return onsets, [stereo[start:start + width] for start in onsets]
 
 
 def exact_pulse_repetition(stereo, beat_seconds, *, bounds=None):
@@ -606,8 +602,11 @@ def exact_pulse_repetition(stereo, beat_seconds, *, bounds=None):
         if low > high:
             return False
 
-    if rounded_pulse_repetition(stereo, low, high):
-        return True
+    train = isolated_pulse_train(stereo, low, high)
+    if train is not None:
+        _, hits = train
+        if all(np.array_equal(hit, hits[0]) for hit in hits[1:]):
+            return True
 
     # Search a prefix at least as long as every candidate lag. The separator
     # is outside the hex alphabet and enforces whole stereo-frame alignment.
@@ -629,14 +628,62 @@ def exact_pulse_repetition(stereo, beat_seconds, *, bounds=None):
                for end in (min(start + block_frames, len(stereo) - lag),))
 
 
+def competing_pulse_labels(stereo, beats, downbeats, origin):
+    """Reject adjacent bar guesses contradicted by a repeated gain accent."""
+    import numpy as np
+
+    adjacent = set()
+    for a, b in pairwise(beats):
+        if a in downbeats and b in downbeats:
+            adjacent.update((a, b))
+    if not adjacent:
+        return set()
+    frames = [round(t * RATE) - origin for t in beats]
+    period = round(statistics.median(b - a for a, b in pairwise(frames)))
+    if not FASTEST_LOCAL_PERIOD <= period <= 3 * RATE:
+        return set()
+    train = isolated_pulse_train(stereo, period - SUBDIVISION_TICK, period + SUBDIVISION_TICK)
+    if train is None:
+        return set()
+    onsets, hits = train
+    if len(onsets) != len(frames) or any(abs(a - b) > 2 * SUBDIVISION_TICK for a, b in zip(onsets, frames)):
+        return set()
+
+    # A gain accent must explain the complete waveform on both channels.
+    # Require two exact templates, allowing only float rounding between them.
+    peaks = [float(np.max(np.abs(hit))) for hit in hits]
+    low, high = min(peaks), max(peaks)
+    if high < 1.5 * low:
+        return set()
+    strong = [i for i, peak in enumerate(peaks) if peak == high]
+    if len(strong) < 2:
+        return set()
+    phase, meter = strong[0], strong[1] - strong[0]
+    if not 2 <= meter <= 7 or strong != list(range(phase % meter, len(beats), meter)):
+        return set()
+    supported = {beats[i] for i in strong}
+    # A single stray label must not erase a different coherent bar clock.
+    # Require conflicts at four repeated accents that the model also marked.
+    if not supported <= downbeats or len(supported & adjacent) < 4:
+        return set()
+    normal, accent = hits[peaks.index(low)], hits[phase]
+    expected = normal.astype(np.float64) * (high / low)
+    if not np.all(np.abs(accent - expected) <= 2 * np.finfo(np.float32).eps * np.abs(expected)):
+        return set()
+    if any(not np.array_equal(hit, accent if peak == high else normal) for hit, peak in zip(hits, peaks)):
+        return set()
+    return downbeats.intersection(beats) - supported
+
+
 def filter_repeated_pulse_downbeats(stereo, beats, downbeats, gaps, *, signal_bounds=None):
-    """Withhold bar labels only on a verified, identical-pulse passage."""
+    """Check proposed bar labels against repeated, isolated pulses."""
     if not downbeats or len(beats) < MIN_EXACT_PULSE_BEATS:
         return downbeats
     check_full = len(beats) >= MIN_SCALED_PULSE_BEATS
     if check_full and exact_pulse_repetition(stereo, beats):
         return []
     beat_frames = source_beat_frames(beats, len(stereo))
+    proposed = set(downbeats)
     rejected = set()
     signal_first, signal_last = signal_bounds if signal_bounds is not None else (0, len(stereo) - 1)
     start = 0
@@ -660,10 +707,12 @@ def filter_repeated_pulse_downbeats(stereo, beats, downbeats, gaps, *, signal_bo
         if lead is None:
             continue
         end = len(passage) - first_nonzero_frame(passage[::-1])
-        if check_full and not gaps and lead == 0 and end == len(stereo):
-            continue  # This is the same full-file check already run above.
-        if exact_pulse_repetition(stereo, beats[first:last], bounds=(origin + lead, origin + end)):
-            rejected.update(beats[first:last])
+        local = beats[first:last]
+        full = check_full and not gaps and lead == 0 and end == len(stereo)
+        if not full and exact_pulse_repetition(stereo, local, bounds=(origin + lead, origin + end)):
+            rejected.update(local)
+        else:
+            rejected.update(competing_pulse_labels(passage[lead:end], local, proposed, origin + lead))
     return [time for time in downbeats if time not in rejected]
 
 
