@@ -238,6 +238,7 @@ class TransformTest(unittest.TestCase):
         freq = np.zeros(MODULE["FREQ_SHAPE"], dtype=np.float32)
         time = np.zeros(MODULE["TIME_SHAPE"], dtype=np.float32)
         freq[0, 0, 1, 10] = 1
+        freq[0, 1, 2, 11] = -.5
         time[0, 1, 0] = .25
         output = transform.graph_output(freq, time, np.array([0, 1, 0, 1], dtype=np.float32))
         self.assertTrue(np.any(output[0, :, 0]))
@@ -246,6 +247,14 @@ class TransformTest(unittest.TestCase):
         for role, samples in inputs.items():
             np.testing.assert_array_equal(samples, original[role])
         saved = output.copy()
+
+        # Encode the same real and imaginary components with a nonzero
+        # mean. Restoring them must not add that mean to the Nyquist bin.
+        freq *= 2
+        freq -= .5
+        freq.flags.writeable = False
+        shifted = transform.graph_output(freq, time, np.array([.25, .5, 0, 1], dtype=np.float32))
+        np.testing.assert_array_equal(shifted, saved)
 
         silence, silent_normalization = transform.graph_inputs(np.zeros_like(signal))
         for samples in silence.values():

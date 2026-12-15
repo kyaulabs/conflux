@@ -153,10 +153,15 @@ class AudioTransform:
         inverse = self.windowed
         accumulation = np.empty((2, TOTAL), dtype=np.float32)
         time_pair = self.reflected[:, :FRAMES]
+        # Pack the transposed components before scaling. The float view
+        # covers both parts of each complex bin and leaves Nyquist at zero.
+        block = bins[..., :BINS]
+        packed = block.view(np.float32)
         for index, real_imag in enumerate(freq):
-            for part, destination in enumerate((bins[..., :BINS].real, bins[..., :BINS].imag)):
-                np.multiply(real_imag[:, part].transpose(0, 2, 1), freq_std, out=destination)
-                np.add(destination, freq_mean, out=destination)
+            np.copyto(block.real, real_imag[:, 0].transpose(0, 2, 1))
+            np.copyto(block.imag, real_imag[:, 1].transpose(0, 2, 1))
+            np.multiply(packed, freq_std, out=packed)
+            np.add(packed, freq_mean, out=packed)
             np.fft.irfft(bins, n=FFT, axis=-1, norm="ortho", out=inverse)
             np.multiply(inverse, self.window, out=inverse)
             accumulation.fill(0)
