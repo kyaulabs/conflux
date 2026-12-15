@@ -4,6 +4,7 @@
 
 from concurrent.futures import Future
 from contextlib import ExitStack
+import gc
 import hashlib
 import io
 import json
@@ -22,6 +23,7 @@ import unittest
 from unittest.mock import Mock, patch
 import wave
 import warnings
+import weakref
 
 import numpy as np
 
@@ -966,6 +968,41 @@ class WorkerTest(unittest.TestCase):
                                       expected[:, HOP + 37:suffix_frame])
         np.testing.assert_array_equal(tail["samples"], expected[:, suffix_frame:])
         self.assertEqual(fake.calls, capacity + 3)
+
+    def test_seek_releases_retired_native_output_before_close(self):
+        class TrackingRuntime(FakeRuntime):
+            def infer(self, samples, request_id):
+                output, metrics = super().infer(samples, request_id)
+                if request_id == 1:
+                    self.first_output = weakref.ref(output)
+                return output, metrics
+
+        raw = self.root / "retired-output.f32"
+        self.audio.astype("<f4").tofile(raw)
+        for idle in (False, True):
+            with self.subTest(idle=idle):
+                worker, fake = self.worker(TrackingRuntime(blocked=True), max_ready=1, _finalized_replay=True)
+                initial = worker.load_f32(raw)
+                self.assertTrue(fake.wait_call(1))
+                if idle:
+                    # Let the old request finish after the EOF seek completes.
+                    self.assertEqual(self.collect(worker, worker.seek(len(self.audio))), [])
+                    fake.release()
+                    self.event(worker, "discarded", initial)
+
+                # Use the opening window as preroll, then drive the executor
+                # to the next request before checking the raw reply's lifetime.
+                latest = worker.seek(HOP + 17)
+                fake.release(3)
+                first, tail = self.collect(worker, latest)
+                self.assertEqual((first["request_id"], tail["request_id"]), (2, 3))
+                gc.collect()
+                self.assertIsNone(fake.first_output())
+
+                replay, _ = self.collect(worker, worker.seek(HOP + 17))
+                np.testing.assert_array_equal(replay["samples"], first["samples"])
+                self.assertEqual(fake.calls, 3)
+                worker.close()
 
     def test_seek_uses_active_target_window_with_cached_preroll(self):
         raw = self.root / "seek-active-target.f32"
