@@ -188,6 +188,34 @@ class ProtocolTest(unittest.TestCase):
         self.assertNotEqual(expected, revision("ov1", "np2"))
 
 
+class FrequencyLayoutTest(unittest.TestCase):
+    def test_frequency_fold_preserves_values_and_ignores_other_permutations(self):
+        try:
+            import numpy as np
+            import openvino as ov
+        except ImportError:
+            self.skipTest("Optional OpenVINO runtime is not installed")
+
+        ops = ov.opset13
+        channels, bins, frames = 192, 32, MODULE["LANES"]
+        shape = [1, channels, bins, frames]
+        source = ops.parameter(shape, np.float32)
+        outputs = []
+        for order in ([0, 2, 1, 3], [0, 2, 3, 1]):
+            moved = ops.transpose(source, order)
+            outputs.append(ops.reshape(moved, [bins, channels, frames], False))
+        graph = ov.Model(outputs, [source])
+        MODULE["fold_frequency_bins"](graph, ops)
+        self.assertEqual(graph.get_results()[0].input_value(0).get_node().get_type_name(), "Transpose")
+        self.assertEqual(graph.get_results()[1].input_value(0).get_node().get_type_name(), "Reshape")
+
+        data = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+        result = [ov.Tensor(ov.Type.f32, [bins, channels, frames]) for _ in outputs]
+        self.assertTrue(graph.evaluate(result, [ov.Tensor(data)]))
+        np.testing.assert_array_equal(result[0].data, data[0].swapaxes(0, 1))
+        np.testing.assert_array_equal(result[1].data, data[0].transpose(1, 2, 0).reshape(bins, channels, frames))
+
+
 class TransformTest(unittest.TestCase):
     def test_transform_buffers_clear_between_requests(self):
         try:

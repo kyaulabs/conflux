@@ -185,10 +185,38 @@ def send(**row):
     print(json.dumps(row, allow_nan=False), flush=True)
 
 
+def fold_frequency_bins(model, ops):
+    # The frequency blocks run a 1D convolution per bin. Keep channels last
+    # while dropping the unit batch axis so the CPU plugin can reuse the
+    # preceding convolution's layout. Both paths present [bin, channel, time].
+    for fold in model.get_ordered_ops():
+        if fold.get_type_name() != "Reshape":
+            continue
+        swap = fold.input_value(0).get_node()
+        if swap.get_type_name() != "Transpose":
+            continue
+        source = swap.input_value(0)
+        shape = tuple(source.shape)
+        if len(shape) != 4 or shape[0] != 1 or shape[3] != LANES:
+            continue
+        _, channels, bins, frames = shape
+        if (channels, bins) not in ((48, 512), (96, 128), (192, 32)):
+            continue
+        order = swap.input_value(1).get_node()
+        if (order.get_type_name() != "Constant" or order.data.tolist() != [0, 2, 1, 3]
+                or tuple(fold.output(0).shape) != (bins, channels, frames)):
+            continue
+        packed = ops.transpose(source, [0, 2, 3, 1])
+        rows = ops.reshape(packed, [bins, frames, channels], False)
+        fold.output(0).replace(ops.transpose(rows, [0, 2, 1]).output(0))
+    model.validate_nodes_and_infer_types()
+
+
 def compile_cpu(ov, package, threads, cache):
     graph, weights = model_bytes(package, runtime=ov)
     core = ov.Core()
     model = core.read_model(graph, weights)
+    fold_frequency_bins(model, ov.opset13)
     settings = {"INFERENCE_NUM_THREADS": threads, "NUM_STREAMS": 1,
                 "INFERENCE_PRECISION_HINT": "f32", "PERFORMANCE_HINT": "LATENCY"}
     if cache:
