@@ -539,8 +539,8 @@ def rounded_pulse_repetition(stereo, low, high):
         return False
     width = low - first_nonzero_frame(stereo[:low][::-1])
     hit = stereo[:width]
-    start = intervals = 0
-    lower, upper = low, high
+    start = 0
+    onsets = [start]
     while start + width < len(stereo):
         if np.any(stereo[start + width:start + low]):
             return False
@@ -548,14 +548,23 @@ def rounded_pulse_repetition(stereo, low, high):
         if offset is None:
             return False
         start += low + offset
-        intervals += 1
-        # Each rounded onset must be within half a frame of the same
-        # period measured from the first hit. Reject drift and ambiguous ties.
-        lower = max(lower, (start - .5) / intervals)
-        upper = min(upper, (start + .5) / intervals)
-        if lower >= upper or not np.array_equal(stereo[start:start + width], hit):
+        if not np.array_equal(stereo[start:start + width], hit):
             return False
-    return intervals + 1 >= MIN_EXACT_PULSE_BEATS
+        onsets.append(start)
+    if len(onsets) < MIN_EXACT_PULSE_BEATS:
+        return False
+
+    # A trimmed loop can start partway through the original sample clock.
+    # Both ends of each span round by up to half a frame. Intersect the
+    # period bounds for every pair so all hits share one phase and period.
+    frames = np.asarray(onsets)
+    for count in range(1, len(frames)):
+        spans = frames[count:] - frames[:-count]
+        low = max(low, (int(spans.max()) - 1) / count)
+        high = min(high, (int(spans.min()) + 1) / count)
+        if low >= high:
+            return False
+    return True
 
 
 def exact_pulse_repetition(stereo, beat_seconds, *, bounds=None):

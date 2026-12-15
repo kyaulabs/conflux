@@ -589,9 +589,11 @@ class AnalyzeBpmTest(unittest.TestCase):
     def test_identical_hits_on_a_fractional_sample_clock_have_no_bar_phase(self):
         import numpy as np
 
-        for tempo in (101, 123, 137):
-            with self.subTest(tempo=tempo):
-                marks = [24000 + round(i * 60 * bpm.RATE / tempo) for i in range(24)]
+        for tempo, skip in ((101, 0), (123, 0), (137, 0), (123, 1)):
+            with self.subTest(tempo=tempo, skip=skip):
+                # Trimming the first hit keeps the original rounding phase.
+                marks = [round(i * 60 * bpm.RATE / tempo) for i in range(skip, skip + 24)]
+                marks = [24000 + frame - marks[0] for frame in marks]
                 beats = [round(frame * bpm.FPS / bpm.RATE) / bpm.FPS for frame in marks]
                 bars = beats[::4]
                 pcm = np.zeros((marks[-1] + 24000, 2), dtype="<f4")
@@ -629,6 +631,11 @@ class AnalyzeBpmTest(unittest.TestCase):
             return bpm.filter_repeated_pulse_downbeats(stereo, times, times[::4], [])
 
         self.assertEqual(bars(source, beats), [])
+        # Delaying one interior hit by a frame makes the adjacent gaps
+        # differ by two frames, impossible on one unambiguous clock.
+        shifted = source.copy()
+        shifted[4 * period:5 * period] = np.roll(pulse, 1, axis=0)
+        self.assertEqual(bars(shifted, beats), beats[::4])
         displaced = [.94] + [1. + i * .5 for i in range(1, 12)]
         for times in (displaced, beats[:4] + beats[5:]):
             self.assertEqual(bars(source, times), times[::4])
