@@ -470,6 +470,8 @@ Item {
         }
         Label {
             id: localTempo
+            // The compact LCD shares this row with the current file during a load.
+            visible: !surface.compactDisplay || !trackStatus.visible
             objectName: "deck" + surface.deckIndex + "LocalTempo"
             x: 14
             y: Math.max(elapsedLabel.y + elapsedLabel.height, bpmReference.y + bpmReference.height) + 2
@@ -498,24 +500,27 @@ Item {
             id: trackStatus
             objectName: "deck" + surface.deckIndex + "TransportStatus"
             x: 14
-            y: Math.max(148, localTempo.y + localTempo.height + 6)
-            visible: !surface.compactDisplay
-            text: surface.showingPreparation ? (surface.deck.loaded ? "CURRENT AUDIO: " + surface.deck.name : "WAITING FOR PREPARED AUDIO")
+            y: surface.compactDisplay ? localTempo.y : Math.max(148, localTempo.y + localTempo.height + 6)
+            visible: !surface.compactDisplay || (surface.showingPreparation && surface.deck.loaded)
+            Accessible.name: surface.deckName + ", " + text
+            text: surface.deck.replacing ? "SWITCHING TRACK"
+                  : surface.showingPreparation ? (surface.deck.loaded ? "CURRENT AUDIO: " + surface.deck.name : "WAITING FOR PREPARED AUDIO")
                   : surface.deck.loaded ? surface.transportStatus + "  ·  STEREO 48 kHz" : "LOAD TO PREPARE AUDIO"
             textFormat: Text.PlainText
             width: parent.width - 28
             elide: Text.ElideRight
             color: "#8EAAA7"
             font.family: Brand.ConfluxTheme.monoFont
-            font.pixelSize: Brand.ConfluxTheme.textPixels(9)
+            font.pixelSize: Brand.ConfluxTheme.textPixels(surface.compactDisplay ? 8 : 9)
+            maximumLineCount: 1
         }
         Canvas {
             id: waveform
             objectName: "deck" + surface.deckIndex + "Waveform"
             x: 14
             y: Math.max(surface.designScreenHeight - height - 24,
-                        (trackStatus.visible ? trackStatus.y + trackStatus.height
-                         : localTempo.y + localTempo.height) + 8)
+                        (surface.compactDisplay ? localTempo.y + localTempo.height
+                         : trackStatus.y + trackStatus.height) + 8)
             width: parent.width - 28
             height: surface.compactDisplay ? 31 : 47 + Math.max(0, surface.designScreenHeight - 250)
             onWidthChanged: requestPaint()
@@ -1295,18 +1300,23 @@ Item {
         }
         Rectangle {
             anchors.centerIn: parent
-            width: parent.width * 0.37
+            // Reserve the longest status so the ring stays still as playback changes.
+            // Leave room for the four-pixel playing border and two pixels of padding.
+            width: Math.max(parent.width * 0.37,
+                            Math.hypot(widestStatus.advanceWidth, readout.implicitHeight) + 12)
             height: width
             radius: width / 2
             color: "#071014"
             border.color: surface.displayAccent
             border.width: surface.playIndicatorOn ? 4 : 2
+            TextMetrics { id: widestStatus; font: jogStatus.font; text: "END OF TRACK" }
             Column {
+                id: readout
                 anchors.centerIn: parent
                 spacing: 4
                 Label { anchors.horizontalCenter: parent.horizontalCenter; text: surface.deckName.toUpperCase(); color: surface.displayAccent; font.family: Brand.ConfluxTheme.displayFont; font.pixelSize: Brand.ConfluxTheme.textPixels(12) }
                 Label { anchors.horizontalCenter: parent.horizontalCenter; text: surface.deck.loaded ? surface.timeText(surface.deck.positionSeconds) : "—:—"; color: "#EFF8F6"; font.family: Brand.ConfluxTheme.monoFont; font.pixelSize: Brand.ConfluxTheme.textPixels(jog.width >= 330 ? 23 : 17) }
-                Label { anchors.horizontalCenter: parent.horizontalCenter; text: surface.transportStatus; color: "#9DB1B0"; font.family: Brand.ConfluxTheme.monoFont; font.pixelSize: Brand.ConfluxTheme.textPixels(8) }
+                Label { id: jogStatus; anchors.horizontalCenter: parent.horizontalCenter; text: surface.transportStatus; color: "#9DB1B0"; font.family: Brand.ConfluxTheme.monoFont; font.pixelSize: Brand.ConfluxTheme.textPixels(8) }
             }
         }
         MouseArea {
