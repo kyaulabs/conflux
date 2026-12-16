@@ -781,7 +781,15 @@ def quantized_period(beat_frames, periods, short, *, require_unique_bpm=False):
         latest_phase = max(range(len(offsets)), key=offsets.__getitem__)
         if offsets[latest_phase] - offsets[earliest_phase] <= tick + 1e-6:
             if require_unique_bpm and round(60 * RATE / low, 1) != round(60 * RATE / high, 1):
-                return None
+                # Compatible periods form an interval. If the sample
+                # straddles a rounding boundary, check both edges of the
+                # displayed tenth against every beat. Use twentieths of
+                # a BPM so an exact tie still keeps the group estimate.
+                tenths = round(60 * RATE * 10 / candidate)
+                for boundary in (2 * tenths - 1, 2 * tenths + 1):
+                    phases = [frame * boundary - i * 60 * RATE * 20 for i, frame in enumerate(beat_frames)]
+                    if max(phases) - min(phases) <= tick * boundary:
+                        return None
             return candidate
         first, end = sorted((earliest_phase, latest_phase))
         span = beat_frames[end] - beat_frames[first]
