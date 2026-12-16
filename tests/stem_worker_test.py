@@ -1795,6 +1795,36 @@ class WorkerTest(unittest.TestCase):
         self.assertIsNone(disk.fd)
         self.assertEqual(list(self.root.glob("*replay*")), [raw])
 
+    def test_whole_track_replay_uses_distinct_disk_and_memory_hops(self):
+        from tools.stems.worker import _FINALIZED_HOPS, _REPLAY_SLOTS
+
+        # The opening has its own slot. Fill the entire remaining capacity,
+        # with a partial final hop so the last cached sample also matters.
+        count = 1 + _REPLAY_SLOTS + _FINALIZED_HOPS
+        raw = self.root / "whole-track.f32"
+        np.resize(self.audio, (count * HOP - 13, CHANNELS)).astype("<f4").tofile(raw)
+        worker, backend = self.worker(max_ready=1, _finalized_replay=True, _replay_directory=self.root)
+
+        def play(generation):
+            hashes = []
+            for index in range(count):
+                chunk = self.event(worker, "chunk", generation)
+                self.assertEqual(chunk["frame_start"], index * HOP)
+                hashes.append(hashlib.sha256(chunk["samples"].tobytes()).digest())
+            self.event(worker, "complete", generation)
+            return hashes
+
+        reference = play(worker.load_f32(raw))
+        disk = worker._finalized_hops.disk
+        if disk.fd is None:
+            self.skipTest("Test filesystem lacks anonymous direct I/O")
+        self.assertEqual(backend.calls, count)
+        self.assertEqual(play(worker.seek(0)), reference)
+        self.assertEqual(backend.calls, count)
+        with worker._condition:
+            self.assertLessEqual(len(disk.entries), _REPLAY_SLOTS)
+            self.assertLessEqual(worker._replay_cache_bytes_locked(), _CACHE_PCM_BYTES)
+
     def test_interior_rewind_keeps_the_repeated_cue_and_archived_suffix(self):
         from tools.stems.worker import _REPLAY_SLOTS
 
