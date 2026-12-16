@@ -88,6 +88,9 @@ public:
     // unity->nonzero requires request(). Key-lock changes also use request().
     // Latest requests may coalesce; old queued data keeps its old metadata.
     bool requestSpeed(double percent) noexcept;
+    // Prepared file loops only. Preserve the queue and continuous DSP if
+    // the worker has yet to stage the next repetition. Otherwise re-prime.
+    bool tryExitLoop(std::uint64_t frame) noexcept;
     // No queued older configuration remains after the initial generation
     // request, or once the latest input revision has reached the consumer.
     // Unlike pending, this remains true across a temporary empty output ring.

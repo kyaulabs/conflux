@@ -245,6 +245,56 @@ void continuousSrcAndMasterTempo()
             }
 }
 
+void processedExitBeforeReadAhead()
+{
+    Signals signals;
+    constexpr std::uint64_t in = 31, out = in + 32769;
+    for (const bool lock : {false, true})
+    {
+        const double percent = lock ? 6 : -6;
+        const auto expected = reference(signals, 1, percent, lock, in, Signals::frames, in, 38000);
+        auto owner = signals.playback(false);
+        require(owner->prime(in, 2s), "Cannot prime EXIT source");
+        const auto source = owner->sourceRef();
+        auto *context = source.context;
+        require(source.loopControl(context, AudioLoopCommand::In, in), "Cannot set IN");
+        wait([&] { return source.loopState(context).ready; }, "Loop not ready");
+        require(source.loopControl(context, AudioLoopCommand::Out, out) &&
+                    source.tempoControl(context, AudioTempoCommand::Set, percent, lock, in),
+                "Cannot start processed loop");
+
+        std::array<float, 514> pcm{};
+        std::size_t consumed = 0;
+        double position = in;
+        auto read = [&]
+        {
+            CallbackScope scope;
+            const auto result = source.read(context, std::uint64_t(position), pcm);
+            require(!result.failed && !result.finished && result.positionValid && !result.loopWraps,
+                    "EXIT failed or consumed a stale wrap");
+            require(2 * (consumed + result.frames) <= expected.size(), "EXIT did not advance");
+            for (std::size_t i = 0; i < 2 * result.frames; ++i)
+                require(same(pcm[i], expected[2 * consumed + i]), "EXIT changed continuous PCM");
+            consumed += result.frames;
+            position = result.nominalPosition;
+            return result.frames;
+        };
+        wait([&] { return read() > 0; }, "Processed loop did not start");
+        const auto generation = source.tempoState(context).generation;
+        {
+            CallbackScope scope;
+            require(source.loopControl(context, AudioLoopCommand::Toggle, std::uint64_t(position)) &&
+                        !source.loopState(context).active && source.tempoState(context).generation == generation,
+                    "Early EXIT discarded continuous audio");
+        }
+        require(read() == pcm.size() / 2, "Early EXIT buffered");
+        while (position <= out + 1024)
+            wait([&] { return read() > 0; }, "EXIT did not continue past OUT");
+        require(std::abs(position - (in + consumed * (1 + percent / 100))) < 1e-6,
+                "Early EXIT lost the fractional cursor");
+    }
+}
+
 void combinedControlsAndPeerClock()
 {
     Signals signals;
@@ -687,6 +737,7 @@ int main()
     {
         unityWrapsPartialConsumptionAndRangeRejection();
         continuousSrcAndMasterTempo();
+        processedExitBeforeReadAhead();
         combinedControlsAndPeerClock();
         sessionResumeRetainsPreparedPcmAndPhase();
         currentStemGainsAcrossProcessedWrapsAndReset();
