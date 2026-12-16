@@ -1814,6 +1814,8 @@ private slots:
                                           "Active artist", "Active album", artworkDataUrl(QColor("#528ba1")));
         }
         ui_->endpoint.setReady(true);
+        const auto filename = QString("Active %1 <mix>.flac").arg(deck);
+        ui_->endpoint.snapshotDeck(deck, {{"playing", true}, {"name", filename}});
         const auto accepted = ui_->endpoint.decks();
         const auto peer = accepted[1 - deck];
         const auto prefix = QString("deck%1").arg(deck);
@@ -1868,6 +1870,25 @@ private slots:
         QTRY_COMPARE(waveform.evaluate().toString(), QString("[0.05,0.8,0.4,0.6]"));
         QVERIFY(!waveform.hasError());
         QTRY_VERIFY(progress->width() > 0 && progress->width() < progress->parentItem()->width());
+        // Play and CUE still address the loaded file while the incoming title is shown.
+        auto* current = ui_->item((prefix + "TransportStatus").toUtf8().constData());
+        auto* local = ui_->item((prefix + "LocalTempo").toUtf8().constData());
+        QVERIFY(current && local);
+        for (const QSize viewport : {QSize(1680, 1020), QSize(1180, 760)}) {
+            ui_->window->resize(viewport);
+            QTRY_COMPARE_WITH_TIMEOUT(surface->property("compactDisplay").toBool(), viewport.width() == 1180, 1000);
+            QVERIFY(current->isVisible());
+            QVERIFY(current->property("text").toString().contains(filename));
+            QVERIFY(current->implicitWidth() <= current->width() + .5);
+            QVERIFY(current->implicitHeight() <= current->height() + .5);
+            auto* label = QAccessible::queryAccessibleInterface(current);
+            QVERIFY(label && label->text(QAccessible::Name).contains(filename));
+            QVERIFY(label->text(QAccessible::Name).contains(deck == 0 ? "Deck A" : "Deck B"));
+            QCOMPARE(title->property("text").toString(), QString("Incoming title"));
+            QStringList rows{prefix + "BpmReference", prefix + "TransportStatus", prefix + "Waveform", prefix + "LoadFeedback"};
+            if (local->isVisible()) rows.append(prefix + "LocalTempo");
+            verifyControlsFit(rows);
+        }
         const auto decodedWidth = progress->width();
         QVERIFY(status->property("text").toString().contains("1/4 STAGES"));
         auto* accessible = QAccessible::queryAccessibleInterface(feedback);
@@ -1884,6 +1905,11 @@ private slots:
         if (outcome == "Cancelled") {
             ui_->endpoint.snapshotDeck(deck, {{"loadPhase", "cancel"}, {"loadPhaseText", "Cancelling preparation"}});
             QTRY_COMPARE(status->property("text").toString(), QString("CANCELLING…"));
+            QVERIFY(current->property("text").toString().contains(filename));
+        } else {
+            ui_->endpoint.setReplacing(deck, true);
+            QTRY_COMPARE(current->property("text").toString(), QString("SWITCHING TRACK"));
+            ui_->endpoint.setReplacing(deck, false);
         }
         ui_->endpoint.snapshotDeck(deck, {{"loading", false}, {"pendingName", ""}, {"pendingPath", ""},
                                            {"pendingPresentation", QVariantMap{}}, {"pendingWaveform", QVariantList{}},
@@ -1891,6 +1917,7 @@ private slots:
                                            {"loadTotalStages", 0}, {"loadProgress", 0.0}});
         ui_->endpoint.setPreparation(outcome, deck);
         QTRY_VERIFY(!feedback->isVisible());
+        QVERIFY(!current->isVisible() && local->isVisible());
         QTRY_COMPARE(title->property("text").toString(), QString("Active title %1").arg(deck));
         QCOMPARE(artist->property("text").toString(), QString("Active artist"));
         QCOMPARE(image->property("source").toUrl(), oldArtwork);
@@ -8499,7 +8526,9 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
         for (int deck = 0; deck < 2; ++deck) {
             ui_->endpoint.loadState(deck);
             ui_->endpoint.snapshotSongInfo(deck, "Title", "Artist", "Album", {});
-            ui_->endpoint.snapshotDeck(deck, {{"localTiming", QVariantMap{{"status", "Estimated"},
+            ui_->endpoint.snapshotDeck(deck, {{"positionSeconds", deck == 0 ? 2. : 10.},
+                {"playing", true}, {"cuePreview", deck == 0},
+                {"localTiming", QVariantMap{{"status", "Estimated"},
                 {"bpm", 400.}, {"firstFrame", qulonglong(0)}, {"endFrame", qulonglong(7200)}}}});
         }
         ui_->endpoint.setReady(true);
@@ -8556,7 +8585,9 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
         for (int deck = 0; deck < 2; ++deck) {
             ui_->endpoint.loadState(deck);
             ui_->endpoint.snapshotSongInfo(deck, "Title", "Artist", "Album", {});
-            ui_->endpoint.snapshotDeck(deck, {{"localTiming", QVariantMap{{"status", "Estimated"},
+            ui_->endpoint.snapshotDeck(deck, {{"positionSeconds", deck == 0 ? 2. : 10.},
+                {"playing", true}, {"cuePreview", deck == 0},
+                {"localTiming", QVariantMap{{"status", "Estimated"},
                 {"bpm", 400.}, {"firstFrame", qulonglong(0)}, {"endFrame", qulonglong(7200)}}}});
         }
         ui_->endpoint.setReady(true);
@@ -8659,6 +8690,17 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
             while (item && ancestors-- > 0) item = item->parentItem();
             return item;
         };
+        // The inner platter ring must clear the readout, including its widest status.
+        for (int deck = 0; deck < 2; ++deck) {
+            auto* jog = ui_->item(deck == 0 ? "deck0Jog" : "deck1Jog");
+            const auto expected = deck == 0 ? QStringLiteral("CUE PREVIEW") : QStringLiteral("END OF TRACK");
+            auto* status = findLabel(findLabel, jog, expected, expected);
+            QVERIFY(status);
+            const auto ring = sceneRect(panel(status, 2));
+            const auto text = sceneRect(status);
+            QVERIFY2(QLineF(ring.center(), text.bottomRight()).length() < ring.width() / 2,
+                     qPrintable(status->property("text").toString() + " crosses the platter ring"));
+        }
         const auto letters = QStringLiteral("CABD");
         QStringList overflow;
         for (int index = 0; index < letters.size(); ++index) {
