@@ -704,9 +704,14 @@ bool PreparedPlayback::loopControl(AudioLoopCommand command, std::uint64_t frame
         return true;
     }
     if (!loopCache_) return false;
+    // Both EXIT and a fresh IN continue from the current pass. Restart
+    // only if the processed queue cannot safely follow the linear track.
+    const auto leaveLoop = [&] {
+        return (tempo.active && tempoSource_->tryExitLoop(frame)) || request(frame);
+    };
     if (command == AudioLoopCommand::In) {
         if (frame == frames_ || preparedRenderError()) return false;
-        if (loop_.active && !request(frame)) return false;
+        if (loop_.active && !leaveLoop()) return false;
         const bool wasCached = loop_.cached;
         loop_ = {};
         if (wasCached) seekLinear(frame);
@@ -728,7 +733,7 @@ bool PreparedPlayback::loopControl(AudioLoopCommand command, std::uint64_t frame
     }
     if (command == AudioLoopCommand::Toggle && loop_.outSet) {
         if (loop_.active) {
-            if (tempo.active && !tempoSource_->tryExitLoop(frame) && !request(frame)) return false;
+            if (!leaveLoop()) return false;
             loop_.active = false;
             return true;
         }

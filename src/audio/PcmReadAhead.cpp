@@ -77,15 +77,15 @@ public:
             }};
     }
 
-    bool reuseBufferedForward(std::uint64_t frame) noexcept
+    bool reuseBuffered(std::uint64_t frame) noexcept
     {
-        if (frame <= consumerFrame_ || frame == frames_)
+        if (frame == frames_)
             return false;
         const auto end = written_.load(std::memory_order_acquire);
         if (errorEpoch_.load(std::memory_order_acquire) == consumerEpoch_)
             return false;
-        // All published slots remain ours until we advance consumed_. Keep
-        // the destination slot and skip only the blocks before it.
+        // The current slot still belongs to us, including the prefix
+        // already played. Never rewind consumed_ into a released slot.
         for (auto position = consumed_.load(std::memory_order_relaxed); position != end; ++position) {
             const auto& slot = slots_[position % slotCount];
             if (slot.epoch != consumerEpoch_ || slot.error || frame < slot.first ||
@@ -106,7 +106,7 @@ public:
         if (frame > frames_ || frame == consumerFrame_)
             return;
         controlError_.store(0, std::memory_order_relaxed);
-        if (reuseBufferedForward(frame))
+        if (reuseBuffered(frame))
             return;
         consumerFrame_ = frame;
         consumerEpoch_ += 2;
