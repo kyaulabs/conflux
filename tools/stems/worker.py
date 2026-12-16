@@ -544,7 +544,7 @@ class _ReplayFile:
         if self.entries.get(entry.start) is entry:
             del self.entries[entry.start]
 
-    def begin_write(self, start, resident, *, preserve_forward):
+    def begin_write(self, start, resident, *, source_frames, preserve_forward):
         if self.unavailable or start in self.entries:
             return None
         preferred = start // HOP % _REPLAY_SLOTS
@@ -553,6 +553,12 @@ class _ReplayFile:
             if preferred not in occupied:
                 return preferred
             return next(slot for slot in range(_REPLAY_SLOTS) if slot not in occupied)
+        # The opening is pinned separately. If disk covers every hop before
+        # the final RAM-sized span, keep that prefix instead of replacing it
+        # with another copy of a resident hop.
+        tail_start = source_frames - len(resident) * HOP
+        if start in resident and all(frame in self.entries for frame in range(HOP, tail_start, HOP)):
+            return None
         # Reserving a slot retires its old entry before the deferred write.
         # On an interior rewind, keep disk-only hops within the next rotation.
         # Distant jumps still use rolling slots to retain the new cue range.
@@ -1682,7 +1688,8 @@ class StemWorker:
                     if self._closed or finalized.source is not source:
                         raise _Superseded
                     archive_slot = finalized.disk.begin_write(
-                        start, finalized.hops, preserve_forward=target_window == 0)
+                        start, finalized.hops, source_frames=source.frames,
+                        preserve_forward=target_window == 0)
                     if archive_slot is not None:
                         self._deferred_replay = (
                             finalized, source, (archive_slot, start, request_id, completed_hop, overlap_tail))
