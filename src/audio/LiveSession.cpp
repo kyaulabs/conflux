@@ -1231,6 +1231,7 @@ public:
         std::size_t cueCount = 0, retiredReleases = 0;
         bool deferBatch = false;
         std::array<bool, RenderCore::deckCount> markedCue{};
+        std::array<bool, RenderCore::deckCount> exitedLoop{};
         // A clear followed by a pad press captures a point, while a
         // second press recalls it. Track occupancy in queue order without
         // editing the renderer before the whole batch is classified.
@@ -1285,6 +1286,16 @@ public:
                 }
                 deferBatch = true;
                 break;
+            case Type::LoopToggle: {
+                // EXIT continues from the current frame. RELOOP jumps to IN,
+                // including a second toggle on this deck in the same batch.
+                const auto deck = command.deck;
+                if (deck >= exitedLoop.size() || exitedLoop[deck] || !renderer_.loopState(deck).active)
+                    return false;
+                exitedLoop[deck] = true;
+                deferBatch = true;
+                break;
+            }
             case Type::LoopIn:
             case Type::TempoPercent:
             case Type::MasterTempo:
