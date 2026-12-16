@@ -1796,12 +1796,18 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(list(self.root.glob("*replay*")), [raw])
 
     def test_whole_track_replay_uses_distinct_disk_and_memory_hops(self):
-        self._check_whole_track_replay(skip=False)
+        self._check_whole_track_replay()
 
     def test_rewind_only_computes_the_gap_left_by_a_forward_seek(self):
-        self._check_whole_track_replay(skip=True)
+        # A seek into the overlap at hop 18 also requests hop 17.
+        self._check_whole_track_replay(seek=18 * HOP + 17, skipped=3)
 
-    def _check_whole_track_replay(self, *, skip):
+    def test_rewind_preserves_the_opening_after_a_seek_past_the_overlap(self):
+        # Hop 26 starts without its predecessor. Completing it on rewind
+        # should leave room for hop 25 without displacing hop 1 on disk.
+        self._check_whole_track_replay(seek=26 * HOP + OVERLAP + 8, skipped=12)
+
+    def _check_whole_track_replay(self, *, seek=None, skipped=0):
         from tools.stems.worker import _FINALIZED_HOPS, _REPLAY_SLOTS
 
         # The opening has its own slot. Fill the entire remaining capacity,
@@ -1821,19 +1827,18 @@ class WorkerTest(unittest.TestCase):
             return hashes
 
         opening = worker.load_f32(raw)
-        if skip:
+        if seek is not None:
             for _ in range(13):
                 self.event(worker, "chunk", opening)
             # Keep hop 13 queued so the producer cannot start hop 14.
-            # Seeking inside hop 18 also requests hop 17 for overlap.
             with worker._condition:
                 self.assertTrue(worker._condition.wait_for(lambda: len(worker._chunks) == 1, timeout=4))
                 self.assertEqual(worker._chunks[0]["frame_start"], 13 * HOP)
-            late = worker.seek(18 * HOP + 17)
-            for _ in range(18, count):
+            late = worker.seek(seek)
+            for _ in range(seek // HOP, count):
                 self.event(worker, "chunk", late)
             self.event(worker, "complete", late)
-            self.assertEqual(backend.calls, count - 3)
+            self.assertEqual(backend.calls, count - skipped)
             opening = worker.seek(0)
 
         reference = play(opening)
