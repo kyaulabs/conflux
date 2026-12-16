@@ -1252,6 +1252,11 @@ public:
             case Type::CueGain:
                 pending[cueCount++] = command;
                 break;
+            case Type::SeekNextCue:
+                // RenderCore rejects a vocal cue already reached while
+                // rendering the retained block. Neither deck will jump.
+                if (command.frame > renderer_.sourceFrame(command.deck)) return false;
+                break;
             case Type::CueRelease:
                 // Only an active audition rewinds on release. After PLAY
                 // latches the deck, both outputs still need this block.
