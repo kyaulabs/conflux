@@ -728,7 +728,7 @@ bool PreparedPlayback::loopControl(AudioLoopCommand command, std::uint64_t frame
     }
     if (command == AudioLoopCommand::Toggle && loop_.outSet) {
         if (loop_.active) {
-            if (!request(frame)) return false;
+            if (tempo.active && !tempoSource_->tryExitLoop(frame) && !request(frame)) return false;
             loop_.active = false;
             return true;
         }

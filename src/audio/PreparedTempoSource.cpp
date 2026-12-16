@@ -178,6 +178,23 @@ public:
         retireStale();
         return true;
     }
+    bool tryExitLoop(std::uint64_t frame) noexcept
+    {
+        // Consuming the current command proves that this generation's
+        // worker has reset the exit window and the old speed has drained.
+        if (stream_.read || !ownerLoopOut_ || ownerAppliedCommand_ != ownerSerial_ ||
+            ownerWraps_ >= exitClaimed || errorCode() || frame != std::uint64_t(nominalPosition()) ||
+            !peek().frames) return false;
+        // A packet starting before OUT may already be playing its wrapped
+        // suffix. It cannot be read linearly with the same slot metadata.
+        const auto& slot = slots_[consumed_.load(std::memory_order_relaxed) % liveSlotCount];
+        if (slot.nominalStart + static_cast<long double>(offset_) * slot.nominalStep >= ownerLoopOut_)
+            return false;
+        auto wraps = ownerWraps_;
+        if (!exitWindow_.compare_exchange_strong(wraps, exitClaimed)) return false;
+        ownerLoopIn_ = ownerLoopOut_ = ownerWraps_ = 0;
+        return true;
+    }
     bool requestSpeed(double percent) noexcept
     {
         if (!validPercent(percent) || !ownerEnabled_ || ownerFinished_ || errorCode() ||
@@ -515,7 +532,8 @@ private:
         std::size_t partialFrames = 0, continuationDiscard = 0;
         std::size_t warmupFrames = 0, periodFrames = 0, generatedFrames = 0, capturedFrames = 0;
         std::uint64_t firstGenerationSlot = 0;
-        bool livePitchLock = false;
+        bool livePitchLock = false, exited = false;
+        std::uint64_t inputWraps = 0, outputWraps = 0;
         auto queueCapacity = [&](std::uint64_t consumed) noexcept {
             // Keep the initial fill at eight slots. Only extend the live R3
             // reserve after playback has retired its first output packet.
@@ -581,6 +599,9 @@ private:
                 generatedFrames = capturedFrames = 0;
                 firstGenerationSlot = written_.load(std::memory_order_relaxed);
                 generation = request.generation;
+                inputWraps = outputWraps = 0;
+                exited = false;
+                exitWindow_.store(exitClosed);
                 livePitchLock = stream_.read && !stream_.allowLoops && leafCount_ == maximumLeaves &&
                     request.keyLock && request.initialPercent != 0;
                 nextFrame = request.frame;
@@ -644,8 +665,24 @@ private:
                         desiredPercent = request.percent;
                         desiredCommand = request.serial;
                     }
-                    if (inputOffset == inputFrames && request.loopOut && nextFrame == request.loopOut)
+                    if (request.loopOut && !stream_.read) {
+                        // EXIT can reuse the queue only on the same pass as
+                        // the reader and producer. The callback may claim it
+                        // during this step, so neither the next input block
+                        // nor a full output block at +6% may reach OUT.
+                        if (!exited) {
+                            const bool safe = inputWraps == outputWraps && inputWraps < exitClaimed &&
+                                nextFrame + blockFrames < request.loopOut &&
+                                nominal + 2 * blockFrames < request.loopOut;
+                            exited = exitWindow_.exchange(safe ? inputWraps : exitClosed) == exitClaimed;
+                        }
+                        // The same generation can still carry old loop bounds.
+                        if (exited) request.loopIn = request.loopOut = 0;
+                    }
+                    if (inputOffset == inputFrames && request.loopOut && nextFrame == request.loopOut) {
                         nextFrame = request.loopIn;
+                        if (!stream_.read) ++inputWraps;
+                    }
                     const auto inputEnd = request.loopOut ? request.loopOut : frames_;
                     bool inputUnavailable = false, inputStaged = false;
                     const auto channels = leafCount_ * 2U;
@@ -772,8 +809,11 @@ private:
                         slot.leaves[leaf][(partialFrames + frame) * 2U + channel] =
                             output[(preroll + frame) * channels + leaf * 2U + channel];
             partialFrames += produced;
-            nominal = mapPosition(nominal + static_cast<long double>(produced) * slot.nominalStep,
-                                  request.loopIn, request.loopOut);
+            const auto endPosition = nominal + static_cast<long double>(produced) * slot.nominalStep;
+            if (request.loopOut && !stream_.read && endPosition >= request.loopOut)
+                outputWraps += static_cast<std::uint64_t>(std::floor((endPosition - request.loopIn) /
+                    (request.loopOut - request.loopIn)));
+            nominal = mapPosition(endPosition, request.loopIn, request.loopOut);
             if (terminalPending) {
                 if (publishPartial(true)) generationDone = true;
             } else if (partialFrames == blockFrames) {
@@ -795,6 +835,9 @@ private:
     std::array<int, maximumLeaves> fds_{-1, -1, -1, -1};
     std::array<struct stat, maximumLeaves> identities_{};
     std::array<Slot, liveSlotCount> slots_{};
+    static constexpr auto exitClosed = std::numeric_limits<std::uint64_t>::max();
+    static constexpr auto exitClaimed = exitClosed - 1U;
+    std::atomic<std::uint64_t> exitWindow_{exitClosed};
     std::atomic<std::uint64_t> written_{0}, consumed_{0};
     std::atomic<std::uint64_t> activeGeneration_{0}, errorGeneration_{0};
     std::atomic<int> workerError_{0}, ownerError_{0};
@@ -820,6 +863,7 @@ bool PreparedTempoSource::request(std::uint64_t frame, double percent, bool keyL
 { return impl_->request(frame, percent, keyLock, loopIn, loopOut, double(frame)); }
 bool PreparedTempoSource::requestAt(double position, double percent, bool keyLock, bool continuation) noexcept
 { return impl_->requestAt(position, percent, keyLock, continuation); }
+bool PreparedTempoSource::tryExitLoop(std::uint64_t frame) noexcept { return impl_->tryExitLoop(frame); }
 bool PreparedTempoSource::requestSpeed(double percent) noexcept { return impl_->requestSpeed(percent); }
 bool PreparedTempoSource::outputConfigurationCurrent() const noexcept { return impl_->outputConfigurationCurrent(); }
 bool PreparedTempoSource::cancel() noexcept { return impl_->cancel(); }
