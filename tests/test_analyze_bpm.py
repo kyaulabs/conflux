@@ -269,6 +269,15 @@ class AnalyzeBpmTest(unittest.TestCase):
                     frames = round(beats[-1] * bpm.RATE) + 1
                     self.assertEqual(bpm.summarize_beats(beats, frames), (tempo, count))
 
+    def test_unsampled_beats_can_resolve_the_displayed_tempo(self):
+        # The 96 sampled positions allow a neighboring tenth. The full
+        # grids constrain the tempos to 217.371–217.412 and 295.082–295.120.
+        for tempo, count, phase in ((217.4, 160, 0), (295.1, 191, .75)):
+            with self.subTest(tempo=tempo):
+                beats = [round(phase + i * 60 * bpm.FPS / tempo) / bpm.FPS for i in range(count)]
+                frames = round(beats[-1] * bpm.RATE) + 1
+                self.assertEqual(bpm.summarize_beats(beats, frames), (tempo, count))
+
     def test_long_clock_keeps_group_estimate_for_ambiguous_tempo_or_break(self):
         # The rounded 97-beat sequence supports both 122.4 and 122.5.
         beats = [round(i * 60 * bpm.FPS / 122.5) / bpm.FPS for i in range(97)]
