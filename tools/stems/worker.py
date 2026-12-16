@@ -1523,11 +1523,22 @@ class StemWorker:
         self._deferred_replay = None
         if write is None:
             return
-        finalized, source, args = write
+        finalized, source, (preserve_forward, start, request_id, samples, tail) = write
         with self._condition:
             if self._closed or finalized.source is not source:
                 return
-        entry = finalized.disk.write(*args)
+            # A clipped successor can become a complete hop while this write
+            # waits. Try retaining its predecessor without the overlap tail
+            # before choosing which disk copy to replace.
+            if (start + HOP in finalized.hops and start not in finalized.hops
+                    and start not in self._weighted_windows):
+                finalized.add(start, source, request_id, samples, tail,
+                              spare_bytes=_CACHE_PCM_BYTES - self._replay_cache_bytes_locked())
+            slot = finalized.disk.begin_write(start, finalized.hops, source_frames=source.frames,
+                                              preserve_forward=preserve_forward)
+            if slot is None:
+                return
+        entry = finalized.disk.write(slot, start, request_id, samples, tail)
         with self._condition:
             if entry is not None and not self._closed and finalized.source is source:
                 finalized.disk.remember(entry)
@@ -1690,12 +1701,9 @@ class StemWorker:
                 with self._condition:
                     if self._closed or finalized.source is not source:
                         raise _Superseded
-                    archive_slot = finalized.disk.begin_write(
-                        start, finalized.hops, source_frames=source.frames,
-                        preserve_forward=target_window == 0)
-                    if archive_slot is not None:
+                    if not finalized.disk.unavailable:
                         self._deferred_replay = (
-                            finalized, source, (archive_slot, start, request_id, completed_hop, overlap_tail))
+                            finalized, source, (target_window == 0, start, request_id, completed_hop, overlap_tail))
         self._flush_replay()
         self._check(command)
         self._emit("complete", command.generation, source_id=source.identity,
