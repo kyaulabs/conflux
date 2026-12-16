@@ -1230,7 +1230,7 @@ public:
         const auto finalId = queued.empty() ? 0 : queued.back().id;
         std::size_t cueCount = 0, retiredReleases = 0;
         bool deferBatch = false;
-        std::array<bool, RenderCore::deckCount> markedCue{};
+        std::array<bool, RenderCore::deckCount> markedCue{}, repositioned{};
         std::array<bool, RenderCore::deckCount> exitedLoop{};
         // A clear followed by a pad press captures a point, while a
         // second press recalls it. Track occupancy in queue order without
@@ -1238,9 +1238,8 @@ public:
         std::array<std::array<bool, RenderCore::HotCues::count>, RenderCore::deckCount> pads;
         for (std::size_t deck = 0; deck < pads.size(); ++deck)
             pads[deck] = renderer_.hotCues(deck).set;
-        // Compact the snapshot only. Jumps and playback changes need a
-        // fresh block. Mix, tempo and point edits leave the current cursor
-        // in place and can wait until the next render.
+        // Compact the snapshot only. Audible jumps and playback changes
+        // need a fresh block. Other edits can wait until the next render.
         for (const auto& command : queued) {
             if (hasObsoleteSourceBinding(command)) {
                 retiredReleases += acknowledgeRetiredScratchRelease(command);
@@ -1256,14 +1255,26 @@ public:
                 break;
             case Type::SeekNextCue:
                 // RenderCore rejects a vocal cue already reached while
-                // rendering the retained block. Neither deck will jump.
-                if (command.frame > renderer_.sourceFrame(command.deck)) return false;
+                // rendering the retained block.
+                if (command.frame <= renderer_.sourceFrame(command.deck)) break;
+                [[fallthrough]];
+            case Type::Seek:
+            case Type::Jog: {
+                // Moving a silent deck must not skip the other deck's
+                // recorded block. A CUE press in the same batch can start
+                // an audition, so handle that combination on a fresh block.
+                const auto deck = command.deck;
+                if (deck >= markedCue.size() || markedCue[deck] || !renderer_.isDeckSilentForReplacement(deck))
+                    return false;
+                repositioned[deck] = true;
+                deferBatch = true;
                 break;
+            }
             case Type::CuePress: {
                 // Off its cue point, a paused deck only sets a mark. A
                 // release and second press can audition it in this batch.
                 const auto deck = command.deck;
-                if (deck >= markedCue.size() || markedCue[deck] || renderer_.isPlaying(deck) ||
+                if (deck >= markedCue.size() || markedCue[deck] || repositioned[deck] || renderer_.isPlaying(deck) ||
                     renderer_.isCuePreviewing(deck) || renderer_.scratchState(deck).active ||
                     renderer_.sourceFrame(deck) == renderer_.cueFrame(deck)) return false;
                 markedCue[deck] = true;
