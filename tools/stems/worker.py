@@ -1573,7 +1573,7 @@ class StemWorker:
             else:
                 request_id, weighted, overlap_started, timings = self._weighted_for_window(
                     command, source, start, target_window, preroll, cached)
-                weighted_hop, overlap_tail = weighted
+                overlap_tail = weighted[1]
                 if preroll:
                     previous = overlap_tail
                     if source.source_format == "f32le" and not timings.get("inference_reused", False):
@@ -1583,16 +1583,22 @@ class StemWorker:
                                 raise _Superseded
                             self._remember_window_locked(start, source, request_id, weighted, playback_start=start + HOP)
                             self._retire_inference_locked(request_id)
+                    del weighted
                     continue
                 valid = min(HOP, source.frames - start)
-                hop = weighted_hop[:, :valid].copy()
+                # Only a fresh full body can become the replay hop in place.
+                # A cached contributor must stay weighted for later seeks.
+                finalize = finalized is not None and previous is not None
+                if finalize and cached is None and valid == HOP:
+                    hop = weighted[0]
+                else:
+                    hop = weighted[0][:, :valid].copy()
                 denominator = _WEIGHT[:valid]
                 if previous is not None:
                     denominator = denominator.copy()
                     overlap = min(valid, OVERLAP)
                     hop[:, :overlap] += previous[:, :overlap]
                     denominator[:overlap] += _WEIGHT[HOP:HOP + overlap]
-                complete_body = previous is not None
                 previous = overlap_tail
                 hop /= denominator
                 # audio.cpp restores the track-wide mono mean to EACH source.
@@ -1601,10 +1607,13 @@ class StemWorker:
                 if not np.isfinite(hop).all():
                     raise RuntimeError("stem reconstruction contains non-finite samples")
                 # A seek past the overlap can render a slice without reconstructing its full hop.
-                if finalized is not None and complete_body:
+                if finalize:
                     completed_hop = hop
             trim = max(0, command.start - start)
-            hop = hop[:, trim:].copy()
+            # Consumers own their samples. Copy only for a clipped view or
+            # when replay also needs the reconstructed body.
+            if trim or complete is not None or completed_hop is not None:
+                hop = hop[:, trim:].copy()
             ready = time.monotonic()
             event = {"event": "chunk", "generation": command.generation,
                      "timestamp": ready, "ready_at": ready, "request_id": request_id,
@@ -1650,6 +1659,8 @@ class StemWorker:
                 self._ready_high_water = max(self._ready_high_water, len(self._chunks))
                 event["ready_queue_depth"] = len(self._chunks)
                 self._condition.notify_all()
+            # The queue owns the published chunk while the next request runs.
+            del event, hop, weighted
             if completed_hop is not None and finalized.disk is not None:
                 # A cached successor can complete a seek's playback reserve.
                 # Publish it before draining the preceding archive write.
