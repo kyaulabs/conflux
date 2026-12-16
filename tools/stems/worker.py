@@ -553,12 +553,15 @@ class _ReplayFile:
             if preferred not in occupied:
                 return preferred
             return next(slot for slot in range(_REPLAY_SLOTS) if slot not in occupied)
-        # The opening is pinned separately. If disk covers every hop before
-        # the final RAM-sized span, keep that prefix instead of replacing it
-        # with another copy of a resident hop.
-        tail_start = source_frames - len(resident) * HOP
-        if start in resident and all(frame in self.entries for frame in range(HOP, tail_start, HOP)):
-            return None
+        # A seek can leave holes before the resident suffix. On tracks
+        # that fit across both stores and the pinned opening, keep the
+        # earlier disk copies. RAM evicts its earliest hop first.
+        if source_frames <= (1 + _REPLAY_SLOTS + _FINALIZED_HOPS) * HOP:
+            duplicate = max((frame for frame in self.entries if frame in resident), default=None)
+            if start in resident and (duplicate is None or start > duplicate):
+                return None
+            if duplicate is not None:
+                return self.entries.pop(duplicate).slot
         # Reserving a slot retires its old entry before the deferred write.
         # On an interior rewind, keep disk-only hops within the next rotation.
         # Distant jumps still use rolling slots to retain the new cue range.
