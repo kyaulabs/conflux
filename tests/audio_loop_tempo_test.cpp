@@ -245,7 +245,7 @@ void continuousSrcAndMasterTempo()
             }
 }
 
-void processedExitBeforeReadAhead()
+void processedExitBeforeReadAhead(AudioLoopCommand command)
 {
     Signals signals;
     constexpr std::uint64_t in = 31, out = in + 32769;
@@ -283,9 +283,14 @@ void processedExitBeforeReadAhead()
         const auto generation = source.tempoState(context).generation;
         {
             CallbackScope scope;
-            require(source.loopControl(context, AudioLoopCommand::Toggle, std::uint64_t(position)) &&
-                        !source.loopState(context).active && source.tempoState(context).generation == generation,
-                    "Early EXIT discarded continuous audio");
+            const auto frame = std::uint64_t(position);
+            require(source.loopControl(context, command, frame) && source.tempoState(context).generation == generation,
+                    "Leaving the loop discarded continuous audio");
+            const auto loop = source.loopState(context);
+            const bool replacing = command == AudioLoopCommand::In;
+            require(!loop.active && loop.inSet && loop.inFrame == (replacing ? frame : in) &&
+                        loop.outSet != replacing,
+                    "Leaving the loop retained incorrect bounds");
         }
         require(read() == pcm.size() / 2, "Early EXIT buffered");
         while (position <= out + 1024)
@@ -772,7 +777,8 @@ int main()
     {
         unityWrapsPartialConsumptionAndRangeRejection();
         continuousSrcAndMasterTempo();
-        processedExitBeforeReadAhead();
+        processedExitBeforeReadAhead(AudioLoopCommand::Toggle);
+        processedExitBeforeReadAhead(AudioLoopCommand::In);
         processedExitInsideWrappedPacket();
         combinedControlsAndPeerClock();
         sessionResumeRetainsPreparedPcmAndPhase();

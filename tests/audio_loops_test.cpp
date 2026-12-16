@@ -369,6 +369,44 @@ void forwardHotCueUsesPublishedPcm()
     oracle.linearTo(block * 3 + 128);
 }
 
+void newInUsesParkedReaderBlock()
+{
+    constexpr auto block = PcmReadAhead::blockFrames;
+    // Prime beyond the initial ring at an unaligned offset so only the
+    // linear reader can claim the gate before the first loop is armed.
+    constexpr auto start = block * PcmReadAhead::slotCount + 31;
+    Signals signals(start + 2 * block);
+    for (const bool bank : {false, true}) {
+        std::unique_ptr<PreparedPlayback> owner;
+        ReadGate gate(fileno(signals.files[0].get()), start + block);
+        owner = signals.playback(bank);
+        require(owner->prime(start, 2s), "Cannot prime parked reader");
+        gate.entered();
+
+        RenderCore core(owner->sourceRef(), AudioSource::fromMemory(signals.peer));
+        Oracle oracle(core, signals, bank);
+        require(core.restorePrimedCursor(0, start) && core.loopIn(0), "Cannot start loop");
+        awaitCache(core);
+        oracle.render(2048);
+        require(core.loopOut(0), "Cannot park linear reader at OUT");
+        oracle.render(257);
+        require(core.loopIn(0) && core.loopState(0).inFrame == start + 257 &&
+                    !core.loopState(0).outSet, "IN did not replace the active loop");
+        oracle.render(2048); // The current block still covers both sides of the old OUT.
+        awaitCache(core);
+        require(core.loopOut(0) && core.sourceFrame(0) == start + 257, "New OUT returned to the old IN");
+        oracle.render(256);
+
+        require(core.loopToggle(0), "Cannot exit replacement loop");
+        oracle.render(block - 257 - 256); // The reader has now released the entire block.
+        require(core.seek(0, start), "Cannot return to the original IN");
+        oracle.render(256, true);
+        require(core.isBuffering(0) && core.sourceFrame(0) == start, "Reused a released reader block");
+        gate.release();
+        oracle.linearTo(start + 256);
+    }
+}
+
 void minimumAndRejectedOutPreserveTransport()
 {
     Signals signals;
@@ -599,6 +637,7 @@ int main()
         repeatedWrapsAndExitReloop();
         pointHotCueExitsLoopWithoutStoringLoopAsPoint();
         forwardHotCueUsesPublishedPcm();
+        newInUsesParkedReaderBlock();
         minimumAndRejectedOutPreserveTransport();
         optionalCacheFailurePreservesHealthyLinearPlayback();
         sameFrameTransportInvalidatesPendingAndActiveLoops();
