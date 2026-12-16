@@ -2150,6 +2150,53 @@ class WorkerTest(unittest.TestCase):
                 finally:
                     worker.close(timeout=0.05)
 
+    def test_return_seek_preserves_completed_suffix_with_full_cache(self):
+        count = _SEEK_CACHE_WINDOWS + 2
+        raw = self.root / "return-seek.f32"
+        np.resize(self.audio, (count * HOP, CHANNELS)).astype("<f4").tofile(raw)
+        reference, _ = self.worker()
+        continuous = self.collect(reference, reference.load_f32(raw))
+
+        worker, backend = self.worker(FakeRuntime(blocked=True), max_ready=1, _finalized_replay=True)
+        # Clip each window past its overlap so it occupies a weighted slot.
+        # Leave each chunk queued until the next seek to suppress read-ahead.
+        initial = worker.load_f32(raw, start_frame=count * HOP)
+        self.event(worker, "complete", initial)
+        suffix = []
+        for index in range(2, count):
+            worker.seek(index * HOP + OVERLAP)
+            backend.release()
+            with worker._condition:
+                self.assertTrue(worker._condition.wait_for(lambda: bool(worker._chunks), timeout=3))
+                suffix.append(worker._chunks[0]["request_id"])
+
+        rewind = worker.seek(HOP + OVERLAP)
+        pending = self.event(worker, "started", rewind)
+        offset = OVERLAP + 37
+        remember = worker._remember_superseded_seek_window
+        returned = []
+
+        def return_during_handoff(*args):
+            returned.append(worker.seek(HOP + offset))
+            return remember(*args)
+
+        # Seek away while the missing window runs, then back as it arrives.
+        with patch.object(worker, "_remember_superseded_seek_window", side_effect=return_during_handoff):
+            worker.seek(0)
+            backend.release(count)
+            first = self.event(worker, "chunk")
+        self.assertEqual(returned, [first["generation"]])
+        self.assertEqual(first["frame_start"], HOP + offset)
+        self.assertEqual(first["request_id"], pending["request_id"])
+        np.testing.assert_array_equal(first["samples"], continuous[1]["samples"][:, offset:])
+        following = self.collect(worker, first["generation"])
+        self.assertEqual([chunk["request_id"] for chunk in following], suffix)
+        self.assertEqual(backend.calls, count - 1)
+        for chunk, expected in zip(following, continuous[2:], strict=True):
+            np.testing.assert_array_equal(chunk["samples"], expected["samples"])
+        with worker._condition:
+            self.assertLessEqual(worker._replay_cache_bytes_locked(), _CACHE_PCM_BYTES)
+
     def test_cold_seek_reuses_completed_successor_with_full_cache(self):
         capacity = _SEEK_CACHE_WINDOWS
         target = capacity + 2
