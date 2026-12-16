@@ -1796,6 +1796,12 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(list(self.root.glob("*replay*")), [raw])
 
     def test_whole_track_replay_uses_distinct_disk_and_memory_hops(self):
+        self._check_whole_track_replay(skip=False)
+
+    def test_rewind_only_computes_the_gap_left_by_a_forward_seek(self):
+        self._check_whole_track_replay(skip=True)
+
+    def _check_whole_track_replay(self, *, skip):
         from tools.stems.worker import _FINALIZED_HOPS, _REPLAY_SLOTS
 
         # The opening has its own slot. Fill the entire remaining capacity,
@@ -1814,7 +1820,23 @@ class WorkerTest(unittest.TestCase):
             self.event(worker, "complete", generation)
             return hashes
 
-        reference = play(worker.load_f32(raw))
+        opening = worker.load_f32(raw)
+        if skip:
+            for _ in range(13):
+                self.event(worker, "chunk", opening)
+            # Keep hop 13 queued so the producer cannot start hop 14.
+            # Seeking inside hop 18 also requests hop 17 for overlap.
+            with worker._condition:
+                self.assertTrue(worker._condition.wait_for(lambda: len(worker._chunks) == 1, timeout=4))
+                self.assertEqual(worker._chunks[0]["frame_start"], 13 * HOP)
+            late = worker.seek(18 * HOP + 17)
+            for _ in range(18, count):
+                self.event(worker, "chunk", late)
+            self.event(worker, "complete", late)
+            self.assertEqual(backend.calls, count - 3)
+            opening = worker.seek(0)
+
+        reference = play(opening)
         disk = worker._finalized_hops.disk
         if disk.fd is None:
             self.skipTest("Test filesystem lacks anonymous direct I/O")
