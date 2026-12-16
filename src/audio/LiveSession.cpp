@@ -1252,6 +1252,12 @@ public:
             case Type::CueGain:
                 pending[cueCount++] = command;
                 break;
+            case Type::CueRelease:
+                // Only an active audition rewinds on release. After PLAY
+                // latches the deck, both outputs still need this block.
+                if (renderer_.isCuePreviewing(command.deck)) return false;
+                deferBatch = true;
+                break;
             case Type::HotCue:
             case Type::HotCueClear:
                 // Source binding above has already checked the deck.
