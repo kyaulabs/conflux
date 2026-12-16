@@ -8498,6 +8498,7 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
         QTest::newRow("normal-19") << QSize(1680, 1020) << 19;
         QTest::newRow("minimum-22") << QSize(1180, 760) << 22;
         QTest::newRow("minimum-24") << QSize(1180, 760) << 24;
+        QTest::newRow("one-pixel-taller-24") << QSize(1510, 761) << 24;
         QTest::newRow("laptop-24") << QSize(1280, 800) << 24;
         QTest::newRow("normal-24") << QSize(1680, 1020) << 24;
     }
@@ -8623,6 +8624,17 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
             QCOMPARE(cue->size(), baselineGeometry[deck][2]);
             QVERIFY(jog->width() >= 220 && jog->width() <= baselineGeometry[deck][1].width());
             QCOMPARE(jog->height(), jog->width());
+            // The footer is inside the window, but outside the interactive deck.
+            const auto* surface = jog->parentItem();
+            QVERIFY(surface);
+            const auto deckRect = surface->mapRectToScene(surface->boundingRect());
+            for (const auto* suffix : {"Jog", "Cue", "Play", "Tempo", "TempoReset"}) {
+                auto* control = ui_->item((prefix + suffix).toUtf8().constData());
+                QVERIFY(control);
+                const auto bounds = control->mapRectToScene(control->boundingRect());
+                QVERIFY2(deckRect.adjusted(-.5, -.5, .5, .5).contains(bounds),
+                         qPrintable(prefix + suffix + " extends beyond its deck"));
+            }
             auto* ownership = text[0];
             auto* accessible = QAccessible::queryAccessibleInterface(ownership);
             QVERIFY(accessible);
@@ -8671,7 +8683,9 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
         }
         verifyControlsFit({"deck0Cue", "deck0Play", "deck0Seek", "deck0Gain", "deck0Ownership", "deck0Jog",
                            "deck1Cue", "deck1Play", "deck1Seek", "deck1Gain", "deck1Ownership", "deck1Jog",
-                           "masterGain", "cueGain", "crossfader", "audioSettingsOpen", "themeToggle"});
+                           "masterGain", "cueGain", "crossfader", "audioSettingsOpen", "themeToggle",
+                           "controlStatusOpen", QString("windowResize%1").arg(Qt::TopEdge),
+                           QString("windowResize%1").arg(Qt::BottomEdge)});
         const auto sceneRect = [](const QQuickItem* item) {
             return item->mapRectToScene(QRectF(QPointF{}, item->size()));
         };

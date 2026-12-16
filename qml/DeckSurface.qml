@@ -93,6 +93,8 @@ Item {
                                              ? presentation.artworkDataUrl : ""
     // Keep the design breakpoint independent of font-driven LCD growth.
     readonly property bool compactDisplay: designScreenHeight < 232
+    // Keep enlarged credits on one line when the platter needs the vertical room.
+    readonly property bool inlineCredits: compactDisplay && Brand.ConfluxTheme.textScale > 1.25
     readonly property real edge: width >= 560 ? 22 : 16
     readonly property real sideWidth: width >= 560 ? 76 : 66
     readonly property real designScreenHeight: Math.max(174, Math.min(height * 0.28,
@@ -369,7 +371,7 @@ Item {
             objectName: "deck" + surface.deckIndex + "Artist"
             x: titleLabel.x
             y: titleLabel.y + titleLabel.height + 1
-            width: titleLabel.width
+            width: surface.inlineCredits ? (titleLabel.width - 10) / 2 : titleLabel.width
             text: surface.showingPreparation ? (surface.presentation.artist || "Reading track information…")
                   : surface.deck.loaded ? (surface.deck.artist || "Artist unknown") : "—"
             textFormat: Text.PlainText
@@ -383,9 +385,9 @@ Item {
         Label {
             id: trackAlbum
             objectName: "deck" + surface.deckIndex + "Album"
-            x: titleLabel.x
-            y: trackArtist.y + trackArtist.height + 1
-            width: titleLabel.width
+            x: surface.inlineCredits ? trackArtist.x + trackArtist.width + 10 : titleLabel.x
+            y: surface.inlineCredits ? trackArtist.y : trackArtist.y + trackArtist.height + 1
+            width: trackArtist.width
             text: surface.showingPreparation ? (surface.presentation.album || "")
                   : surface.deck.loaded ? (surface.deck.album || "Album unknown") : "—"
             textFormat: Text.PlainText
@@ -401,7 +403,8 @@ Item {
             objectName: "deck" + surface.deckIndex + "Elapsed"
             x: 14
             y: Math.max(surface.compactDisplay ? 80 : 100,
-                        artworkFrame.y + artworkFrame.height + 6, trackAlbum.y + trackAlbum.height + 6)
+                        artworkFrame.y + artworkFrame.height + 6, trackArtist.y + trackArtist.height + 6,
+                        trackAlbum.y + trackAlbum.height + 6)
             width: Math.max(0, bpmReference.x - x - 8)
             text: surface.showingPreparation ? "—:—" : surface.deck.loaded ? surface.timeText(seek.pressed ? seek.value : surface.deck.positionSeconds) : "—:—"
             color: "#F2F8F4"
