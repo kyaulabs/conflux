@@ -103,9 +103,13 @@ ApplicationWindow {
     }
 
     ColumnLayout {
+        // Share extra height between the two row gaps and two outer margins.
+        // Keep the outer margins clear of the five-pixel resize handles.
         anchors.fill: parent
         anchors.margins: 12
-        spacing: 10
+        anchors.topMargin: spacing + 2
+        anchors.bottomMargin: spacing + 2
+        spacing: Math.min(10, 3 + Math.floor((window.height - window.minimumHeight) / 4))
         RowLayout {
             Layout.fillWidth: true
             Layout.preferredHeight: 46
@@ -384,7 +388,7 @@ ApplicationWindow {
     }
 
     // Let Wayland/the window manager own resizing and its pointer grab.
-    // The thin border sits outside the performance controls' 12px margin.
+    // The thin border sits outside the performance controls.
     Repeater {
         model: [Qt.LeftEdge, Qt.RightEdge, Qt.TopEdge, Qt.BottomEdge,
                 Qt.LeftEdge | Qt.TopEdge, Qt.RightEdge | Qt.TopEdge,
