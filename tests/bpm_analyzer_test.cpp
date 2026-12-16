@@ -1094,6 +1094,60 @@ private slots:
         }
     }
 
+    void localTempoRejectsIsolatedSpikesOnASteadyPulse()
+    {
+        library::BpmEstimate estimate;
+        estimate.analysisFrames = 1000000;
+        for (unsigned i = 0; i <= 40; ++i)
+            estimate.beats.push_back({i * 24000U, i % 4 == 0});
+        // A beat detected 40 ms late would show 111 then 130 BPM.
+        estimate.beats[20].frame += 1920;
+        const library::BpmTiming timing(estimate);
+        for (const auto i : {19U, 20U}) {
+            const auto first = estimate.beats[i].frame;
+            const auto end = estimate.beats[i + 1].frame;
+            const auto displayed = timing.at(first);
+            const auto direct = library::localTempoAt(estimate, end - 1);
+            QVERIFY(displayed && direct);
+            QCOMPARE(displayed->firstFrame, first);
+            QCOMPARE(displayed->endFrame, end);
+            QCOMPARE(displayed->bpm, 120.);
+            QCOMPARE(direct->bpm, displayed->bpm);
+        }
+
+        // The same pair is ambiguous after an interruption or tempo change.
+        const auto first = estimate.beats[19].frame;
+        estimate.beats[11].unmeasuredBefore = true;
+        QVERIFY(!library::localTempoAt(estimate, estimate.beats[10].frame));
+        const auto interrupted = library::localTempoAt(estimate, first);
+        QVERIFY(interrupted);
+        QCOMPARE(interrupted->bpm, 3000. / 27.);
+        estimate.beats[11].unmeasuredBefore = false;
+        for (unsigned i = 0; i < 10; ++i) estimate.beats[i].frame += (10 - i) * 1920;
+        const auto changed = library::localTempoAt(estimate, first);
+        QVERIFY(changed);
+        QCOMPARE(changed->bpm, 3000. / 27.);
+    }
+
+    void localTempoPreservesSwingAcrossRoundedBeatPositions()
+    {
+        // A 76 BPM swing with a 4% offset gives alternating long and short
+        // intervals, even though the rounded short gaps vary by a tick.
+        library::BpmEstimate estimate;
+        estimate.analysisFrames = 1600000;
+        for (unsigned i = 0; i <= 40; ++i) {
+            const auto ticks = .05 + (i + (i % 2 ? .04 : 0.)) * 3000. / 76.;
+            estimate.beats.push_back({std::uint32_t(std::round(ticks)) * 960U});
+        }
+        const library::BpmTiming timing(estimate);
+        for (const auto i : {19U, 20U, 21U, 22U}) {
+            const auto first = estimate.beats[i].frame;
+            const auto interval = timing.at(first);
+            QVERIFY(interval);
+            QCOMPARE(interval->bpm, 2880000. / (estimate.beats[i + 1].frame - first));
+        }
+    }
+
     void localTempoKeepsMeasuredIntervalAtTempoChangeOrUnmeasuredGap()
     {
         library::BpmEstimate estimate;

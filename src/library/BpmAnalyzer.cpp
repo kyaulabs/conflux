@@ -578,6 +578,19 @@ constexpr double framesPerMinute = 60. * 48000.;
 constexpr std::uint32_t minimumTempoPeriod = 7200;
 constexpr std::uint32_t maximumTempoPeriod = 144000;
 
+std::pair<std::uint32_t, std::uint32_t> spanBounds(const BpmBeat* first, std::size_t intervals,
+                                                   std::size_t separation) noexcept
+{
+    auto shortest = first[separation].frame - first[0].frame;
+    auto longest = shortest;
+    for (std::size_t i = 1; i + separation <= intervals; ++i) {
+        const auto span = first[i + separation].frame - first[i].frame;
+        shortest = std::min(shortest, span);
+        longest = std::max(longest, span);
+    }
+    return {shortest, longest};
+}
+
 double steadyLocalPeriod(const std::vector<BpmBeat>& beats, std::size_t interval, double adjacent,
                          std::size_t maxIntervals = 10) noexcept
 {
@@ -611,13 +624,7 @@ double steadyLocalPeriod(const std::vector<BpmBeat>& beats, std::size_t interval
     // model tick. Only use a common period if every pair supports it.
     double low = minimumTempoPeriod, high = maximumTempoPeriod;
     for (std::size_t separation = 1; separation <= intervals; ++separation) {
-        auto shortest = first[separation].frame - first[0].frame;
-        auto longest = shortest;
-        for (std::size_t i = 1; i + separation <= intervals; ++i) {
-            const auto span = first[i + separation].frame - first[i].frame;
-            shortest = std::min(shortest, span);
-            longest = std::max(longest, span);
-        }
+        const auto [shortest, longest] = spanBounds(first, intervals, separation);
         low = std::max(low, (double(longest) - modelTick) / separation);
         high = std::min(high, (double(shortest) + modelTick) / separation);
         // Touching bounds identify one shared period, as in the worker.
@@ -676,6 +683,59 @@ double centeredLocalPeriod(const std::vector<BpmBeat>& beats, std::size_t interv
     std::array estimates{double(adjacent), tight, wide};
     std::sort(estimates.begin(), estimates.end());
     return std::abs(estimates[1] - adjacent) <= tick ? estimates[1] : adjacent;
+}
+
+// On a sustained pulse, one displaced beat can give two opposite local
+// tempo spikes. Use the worker's eight-interval scale to check for drift.
+double displacedBeatPeriod(const std::vector<BpmBeat>& beats, std::size_t interval,
+                           double adjacent) noexcept
+{
+    constexpr std::size_t side = 12, limit = 32, width = 8;
+    constexpr std::uint32_t tick = 48000U / 50U;
+    if (interval < side || interval + side + 1 >= beats.size()) return adjacent;
+    const auto gap = [&](std::size_t i) { return double(beats[i + 1].frame - beats[i].frame); };
+    if (std::abs(gap(interval - 1) - adjacent) < 2 * tick &&
+        std::abs(gap(interval + 1) - adjacent) < 2 * tick) return adjacent;
+
+    auto first = interval;
+    auto last = interval + 1;
+    while (interval - first < limit && first && !beats[first].unmeasuredBefore) --first;
+    while (last - (interval + 1) < limit && last + 1 < beats.size() && !beats[last + 1].unmeasuredBefore) ++last;
+    if (interval - first < side || last - (interval + 1) < side) return adjacent;
+
+    // Use overlapping spans inside this measured run. The middle 80%
+    // must agree within 2% of the median, as in the steady tempo check.
+    std::array<std::uint32_t, 2 * limit + 2 - width> spans{};
+    std::size_t count = 0;
+    for (auto i = first + 1; i <= last; ++i) {
+        const auto length = beats[i].frame - beats[i - 1].frame;
+        if (length % tick || length < minimumTempoPeriod || length > maximumTempoPeriod) return adjacent;
+        if (i >= first + width) spans[count++] = beats[i].frame - beats[i - width].frame;
+    }
+    std::sort(spans.begin(), spans.begin() + count);
+    const auto middle = (spans[(count - 1) / 2] + spans[count / 2]) / 2.;
+    const auto tail = count / 10;
+    if (50 * (spans[count - 1 - tail] - spans[tail]) > middle) return adjacent;
+
+    const auto period = middle / width;
+    const auto deviates = [&](double value) {
+        const auto error = std::abs(value - period);
+        return error >= tick / 2 && 8 * error <= period;
+    };
+    const auto reverses = [&](double value) {
+        return deviates(value) && (value > period) != (adjacent > period) &&
+               std::abs(value - adjacent) >= 2 * tick;
+    };
+    if (!deviates(adjacent) || (!reverses(gap(interval - 1)) && !reverses(gap(interval + 1)))) return adjacent;
+
+    // Swing can round to different gaps on each repeat. If a full cycle
+    // repeats within a tick, keep the measured rhythmic variation.
+    const auto* center = beats.data() + interval - width;
+    for (std::size_t lag = 2; lag <= width; ++lag) {
+        const auto [shortest, longest] = spanBounds(center, 2 * width + 1, lag);
+        if (longest - shortest <= tick) return adjacent;
+    }
+    return period;
 }
 
 std::optional<double> edgeQuantizedPeriod(const std::vector<BpmBeat>& beats, std::size_t interval,
@@ -739,6 +799,7 @@ std::optional<BpmTempoInterval> findTimingInterval(const BpmEstimate& estimate, 
     if (adjacent < minimumTempoPeriod || adjacent > maximumTempoPeriod) return {};
     auto period = steadyLocalPeriod(beats, interval, adjacent);
     if (period == adjacent) period = centeredLocalPeriod(beats, interval, adjacent);
+    if (period == adjacent) period = displacedBeatPeriod(beats, interval, adjacent);
     return BpmTempoInterval{first->frame, next->frame, framesPerMinute / period};
 }
 } // namespace
