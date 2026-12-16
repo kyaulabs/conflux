@@ -1419,14 +1419,18 @@ class StemWorker:
                     evict = min(self._weighted_windows)
                     if start <= evict or source.frames - start > _SEEK_CACHE_WINDOWS * HOP:
                         return
+                    self._evict_window_locked(evict)
                 else:
                     first = _first_contributing_window(latest.start) * HOP
-                    # A clipped cold hop may still need its completed successor
-                    # to fill the playback reserve. Pin the first-hop contributors.
                     if not first <= start <= target + HOP:
                         return
-                    evict = next(window for window in self._weighted_windows if not first <= window <= target)
-                self._evict_window_locked(evict)
+                    # A clipped seek needs the next window to fill the reserve.
+                    # If it is cached, let normal admission reuse a slot behind
+                    # the cursor or park the reply without breaking the suffix.
+                    if target + HOP not in self._weighted_windows or self._retained_target is not None:
+                        evict = next(window for window in self._weighted_windows
+                                     if not first <= window <= target + HOP)
+                        self._evict_window_locked(evict)
             # A newer seek can arrive during validation. Protect its reserve
             # even when a weighted slot is free but the byte budget is full.
             self._remember_window_locked(start, source, pending.event["request_id"], weighted,
