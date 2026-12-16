@@ -185,13 +185,15 @@ public:
         if (stream_.read || !ownerLoopOut_ || ownerAppliedCommand_ != ownerSerial_ ||
             ownerWraps_ >= exitClaimed || errorCode() || frame != std::uint64_t(nominalPosition()) ||
             !peek().frames) return false;
-        // A packet starting before OUT may already be playing its wrapped
-        // suffix. It cannot be read linearly with the same slot metadata.
-        const auto& slot = slots_[consumed_.load(std::memory_order_relaxed) % liveSlotCount];
-        if (slot.nominalStart + static_cast<long double>(offset_) * slot.nominalStep >= ownerLoopOut_)
-            return false;
         auto wraps = ownerWraps_;
         if (!exitWindow_.compare_exchange_strong(wraps, exitClaimed)) return false;
+        // OUT can fall inside the current packet. Its unread suffix is
+        // already on the new pass. Rebase only this consumer-owned slot
+        // before removing the loop mapping. Later slots start after IN.
+        auto& slot = slots_[consumed_.load(std::memory_order_relaxed) % liveSlotCount];
+        const auto elapsed = static_cast<long double>(offset_) * slot.nominalStep;
+        if (slot.nominalStart + elapsed >= ownerLoopOut_)
+            slot.nominalStart = ownerNominal_ - elapsed;
         ownerLoopIn_ = ownerLoopOut_ = ownerWraps_ = 0;
         return true;
     }

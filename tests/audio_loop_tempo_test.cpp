@@ -295,6 +295,41 @@ void processedExitBeforeReadAhead()
     }
 }
 
+void processedExitInsideWrappedPacket()
+{
+    Signals signals;
+    constexpr std::uint64_t in = 0, out = 32769, start = out - 211;
+    const auto fds = signals.fds();
+    for (const bool lock : {false, true})
+    {
+        const double percent = lock ? 6 : -6;
+        const auto expected = reference(signals, 1, percent, lock, in, out, start, 2048);
+        PreparedTempoSource source{std::span(fds).first(1), Signals::frames};
+        require(source.request(start, percent, lock, in, out), "Cannot start near OUT");
+        const auto generation = source.generation();
+        wait([&] { return source.peekPrepared().frames > 257; }, "Missing packet across OUT");
+        require(source.consume(257) && source.loopWraps() == 1, "Did not wrap inside the first packet");
+        const auto position = source.nominalPosition();
+        {
+            CallbackScope scope;
+            require(source.tryExitLoop(std::uint64_t(position)), "EXIT discarded the new pass after wrapping");
+        }
+        require(source.generation() == generation && source.nominalPosition() == position && !source.loopWraps(),
+                "EXIT reset the processed position");
+        for (std::size_t consumed = 257; consumed < 2048;)
+        {
+            const auto view = next(source);
+            const auto count = std::min(view.frames, 2048 - consumed);
+            require(std::abs(view.nominalStart - (position + (consumed - 257) * (1 + percent / 100))) < 1e-6,
+                    "EXIT restored the previous pass's position");
+            for (std::size_t i = 0; i < count * 2; ++i)
+                require(same(view.leaves[0][i], expected[consumed * 2 + i]), "EXIT changed the wrapped audio");
+            require(source.consume(count), "Cannot read across the packet boundary");
+            consumed += count;
+        }
+    }
+}
+
 void combinedControlsAndPeerClock()
 {
     Signals signals;
@@ -738,6 +773,7 @@ int main()
         unityWrapsPartialConsumptionAndRangeRejection();
         continuousSrcAndMasterTempo();
         processedExitBeforeReadAhead();
+        processedExitInsideWrappedPacket();
         combinedControlsAndPeerClock();
         sessionResumeRetainsPreparedPcmAndPhase();
         currentStemGainsAcrossProcessedWrapsAndReset();
