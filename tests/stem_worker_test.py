@@ -803,11 +803,11 @@ class WorkerTest(unittest.TestCase):
                             wait_started = Future()
                             original_wait = worker._wait_inference
 
-                            def timed_wait(command=None, *, adopt=False, keep_pending=False):
+                            def timed_wait(command=None, *, adopt=False, **kwargs):
                                 if (adopt and command is not None and command.start == frame
                                         and not wait_started.done()):
                                     wait_started.set_result(time.monotonic())
-                                return original_wait(command, adopt=adopt, keep_pending=keep_pending)
+                                return original_wait(command, adopt=adopt, **kwargs)
 
                             worker._wait_inference = timed_wait
                         seek = worker.seek(frame)
@@ -2240,6 +2240,46 @@ class WorkerTest(unittest.TestCase):
         np.testing.assert_array_equal(following["samples"], continuous[successor]["samples"])
         with worker._condition:
             self.assertLessEqual(len(worker._weighted_windows), capacity)
+
+    def test_cached_rewind_keeps_inflight_successor_of_first_gap_with_full_cache(self):
+        count = _SEEK_CACHE_WINDOWS + 3
+        raw = self.root / "rewind-gap.f32"
+        fixture(self.root / "rewind-gap.wav", count * HOP).astype("<f4").tofile(raw)
+        worker, backend = self.worker(FakeRuntime(blocked=True), max_ready=1, _finalized_replay=True)
+
+        # Queue the opening and a full suffix of clipped windows. Leave
+        # each chunk queued until the next seek to prevent read-ahead.
+        def fill_slot():
+            backend.release()
+            with worker._condition:
+                self.assertTrue(worker._condition.wait_for(lambda: bool(worker._chunks), timeout=3))
+
+        worker.load_f32(raw)
+        fill_slot()
+        for index in range(3, count):
+            worker.seek(index * HOP + OVERLAP)
+            fill_slot()
+
+        # Window 1 is missing. Window 2 is already running when we rewind.
+        forward = worker.seek(2 * HOP + OVERLAP)
+        pending = self.event(worker, "started", forward)
+        self.assertEqual(pending["window_start_frame"], 2 * HOP)
+        rewind = worker.seek(0)
+        opening = self.event(worker, "chunk", rewind)
+        self.assertTrue(opening["inference_reused"])
+        backend.release(count)
+        chunks = [opening, *self.collect(worker, rewind)]
+        self.assertEqual(chunks[2]["request_id"], pending["request_id"])
+        self.assertEqual(backend.calls, count)
+        with worker._condition:
+            self.assertLessEqual(worker._replay_cache_bytes_locked(), _CACHE_PCM_BYTES)
+
+        reference, _ = self.worker(max_ready=1)
+        linear = reference.load_f32(raw)
+        self.assertEqual(len(chunks), count)
+        for chunk in chunks:
+            expected = self.event(reference, "chunk", linear)
+            np.testing.assert_array_equal(chunk["samples"], expected["samples"])
 
     def test_cached_seek_cancels_distant_inference_at_first_cache_miss(self):
         self.check_cached_seek_cancellation((_SEEK_CACHE_WINDOWS + 3) * HOP, 0)

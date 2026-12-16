@@ -1112,7 +1112,7 @@ class StemWorker:
         if self._retained_target is not None and self._retained_target.event["request_id"] == request_id:
             self._retained_target = None
 
-    def _wait_inference(self, command=None, *, adopt=False, keep_pending=False):
+    def _wait_inference(self, command=None, *, adopt=False, keep_pending=False, park_successor=False):
         pending = self._pending_inference
         if pending is None:
             return None
@@ -1141,6 +1141,13 @@ class StemWorker:
                 raise
             if not keep_pending:
                 self._retire_inference_locked(event["request_id"])
+                # After a cached prefix the next useful window can be
+                # several hops past the original seek. A full cache would
+                # reject it, so hold it while we fill the gap before it.
+                if (park_successor and self._retained_target is None
+                        and len(self._weighted_windows) >= _SEEK_CACHE_WINDOWS):
+                    self._retained_target = pending
+                    return None
         if owner != command and not adopt:
             self._remember_superseded_seek_window(command, pending, output)
             self._emit("discarded", owner.generation, request_id=event["request_id"],
@@ -1205,7 +1212,9 @@ class StemWorker:
                 self._cancel_unneeded_inference(command, pending, needed_start=start)
             # A matching reply can supply PCM immediately. Leave the optional
             # write staged until publication or the next required native request.
-            reply = self._wait_inference(command, adopt=matching, keep_pending=matching)
+            successor = start > command.start and self._matches_window(pending, command, source, start + HOP)
+            reply = self._wait_inference(command, adopt=matching, keep_pending=matching,
+                                         park_successor=successor)
         except _Superseded:
             raise
         except Exception as error:
