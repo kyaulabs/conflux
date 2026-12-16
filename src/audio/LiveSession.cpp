@@ -1230,6 +1230,7 @@ public:
         const auto finalId = queued.empty() ? 0 : queued.back().id;
         std::size_t cueCount = 0, retiredReleases = 0;
         bool deferBatch = false;
+        std::array<bool, RenderCore::deckCount> markedCue{};
         // A clear followed by a pad press captures a point, while a
         // second press recalls it. Track occupancy in queue order without
         // editing the renderer before the whole batch is classified.
@@ -1257,6 +1258,17 @@ public:
                 // rendering the retained block. Neither deck will jump.
                 if (command.frame > renderer_.sourceFrame(command.deck)) return false;
                 break;
+            case Type::CuePress: {
+                // Off its cue point, a paused deck only sets a mark. A
+                // release and second press can audition it in this batch.
+                const auto deck = command.deck;
+                if (deck >= markedCue.size() || markedCue[deck] || renderer_.isPlaying(deck) ||
+                    renderer_.isCuePreviewing(deck) || renderer_.scratchState(deck).active ||
+                    renderer_.sourceFrame(deck) == renderer_.cueFrame(deck)) return false;
+                markedCue[deck] = true;
+                deferBatch = true;
+                break;
+            }
             case Type::CueRelease:
                 // Only an active audition rewinds on release. After PLAY
                 // latches the deck, both outputs still need this block.
