@@ -969,6 +969,32 @@ class WorkerTest(unittest.TestCase):
         np.testing.assert_array_equal(tail["samples"], expected[:, suffix_frame:])
         self.assertEqual(fake.calls, capacity + 3)
 
+    def test_consumed_chunks_are_released_during_inference_and_replay_stays_private(self):
+        raw = self.root / "source.f32"
+        self.audio.astype("<f4").tofile(raw)
+        worker, fake = self.worker(FakeRuntime(blocked=True), max_ready=1, _finalized_replay=True)
+        generation = worker.load_f32(raw)
+        expected = []
+        for request in (1, 2):
+            fake.release()
+            chunk = self.event(worker, "chunk", generation)
+            expected.append(chunk["samples"].copy())
+            # A consumer may edit its own copy without corrupting a later seek.
+            chunk["samples"].fill(0)
+            consumed = weakref.ref(chunk["samples"])
+            del chunk
+            self.assertTrue(fake.wait_call(request + 1))
+            gc.collect()
+            with self.subTest(request=request):
+                self.assertIsNone(consumed())
+
+        fake.release()
+        self.collect(worker, generation)
+        first, second, _ = self.collect(worker, worker.seek(0))
+        np.testing.assert_array_equal(first["samples"], expected[0])
+        np.testing.assert_array_equal(second["samples"], expected[1])
+        self.assertEqual(fake.calls, 3)
+
     def test_seek_releases_retired_native_output_before_close(self):
         class TrackingRuntime(FakeRuntime):
             def infer(self, samples, request_id):
