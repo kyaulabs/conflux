@@ -1743,15 +1743,16 @@ class StemWorker:
                             # retired future or its reply here pins a full PCM
                             # window throughout playback and subsequent seeks.
                             previous = self._pending_inference.command
-                            service_started = time.monotonic()
+                            # Count the wait for a required window even if
+                            # its worker fails and we have to request it again.
+                            if retain:
+                                retained_service_started = time.monotonic()
                             try:
                                 # Before a cold seek publishes, a failed old request
                                 # still belongs to its original generation. Keep a
                                 # successful reply for a contributing missing window.
                                 self._cancel_unneeded_inference(command, self._pending_inference)
-                                received = self._wait_inference(command, adopt=retain, keep_pending=retain) is not None
-                                if retain and received:
-                                    retained_service_started = service_started
+                                self._wait_inference(command, adopt=retain, keep_pending=retain)
                             except _Superseded:
                                 raise
                             except Exception as error:
