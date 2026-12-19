@@ -314,7 +314,11 @@ public:
     }
     bool ready() const noexcept
     {
-        return ready_.load(std::memory_order_acquire) && graphValid_.load(std::memory_order_acquire) &&
+        return ready_.load(std::memory_order_acquire) && masterRouteValid();
+    }
+    bool masterRouteValid() const noexcept
+    {
+        return graphValid_.load(std::memory_order_acquire) &&
             masterBuffersReady_.load(std::memory_order_acquire) &&
             masterGate_.load(std::memory_order_acquire) && !bufferFault_.load(std::memory_order_relaxed) &&
             !graphFault_.load(std::memory_order_relaxed);
@@ -1051,9 +1055,9 @@ public:
             command.type == RenderCore::Command::Type::ScratchEnd && command.scratchToken != 0;
     }
 
-    void consumeCommands() noexcept
+    void consumeCommands(std::size_t limit = TransportQueue::capacity) noexcept
     {
-        for (std::size_t count = 0; count < TransportQueue::capacity; ++count) {
+        for (std::size_t count = 0; count < limit; ++count) {
             RenderCore::Command command;
             if (!commands_.tryPop(command)) break;
             const bool applied = hasObsoleteSourceBinding(command) ?
@@ -1198,6 +1202,7 @@ public:
         CallbackTiming::DriverClock clock;
         std::uint64_t fadingReplacementGeneration = 0;
         bool valid = false, includesCue = false, cueRemixable = false;
+        bool retryPausedBlock = false;
 
         bool matches(const CallbackTiming::DriverClock& now) const noexcept
         {
@@ -1205,8 +1210,13 @@ public:
             if (clock.id != now.id || clock.rateNum != now.rateNum ||
                 clock.rateDenom != now.rateDenom || !now.duration ||
                 clock.duration != now.duration || (now.flags & capabilities.discontinuityFlag) ||
-                now.position <= clock.position)
+                now.position < clock.position)
                 return false;
+
+            // A filter pause can interrupt publication without advancing
+            // the graph. Only retry that exact, still-current cycle.
+            if (now.position == clock.position)
+                return retryPausedBlock && now.nsec && sameGraphBlock(clock, now);
 
             // PipeWire advances its cycle counter with the graph. A genuine
             // resync must not turn an old buffer into the first block of a
@@ -1229,9 +1239,9 @@ public:
         const auto queued = std::span(pending).first(commands_.pending(pending));
         const auto finalId = queued.empty() ? 0 : queued.back().id;
         std::size_t cueCount = 0, retiredReleases = 0;
-        bool deferBatch = false;
+        bool deferBatch = false, applyBatch = false;
         std::array<bool, RenderCore::deckCount> markedCue{}, repositioned{};
-        std::array<bool, RenderCore::deckCount> exitedLoop{};
+        std::array<bool, RenderCore::deckCount> exitedLoop{}, latched{};
         // A clear followed by a pad press captures a point, while a
         // second press recalls it. Track occupancy in queue order without
         // editing the renderer before the whole batch is classified.
@@ -1281,11 +1291,35 @@ public:
                 deferBatch = true;
                 break;
             }
+            case Type::ScratchBegin:
+            case Type::ScratchEnd: {
+                // A stationary touch on a paused platter adds no sound.
+                // Check both pre-fader peaks across the retained block so
+                // a moving scratch or its release tail still stops promptly.
+                const auto deck = command.deck; // Source binding checked above.
+                const auto& peak = meters_.deck[deck].peak;
+                if (renderer_.isPlaying(deck) || renderer_.isCuePreviewing(deck) || peak[0] != 0 || peak[1] != 0)
+                    return false;
+                applyBatch = true;
+                break;
+            }
+            case Type::Play:
+            case Type::TogglePlayback: {
+                // PLAY during a held audition keeps the same audio moving.
+                // A second toggle would stop it and needs a fresh render.
+                const auto deck = command.deck;
+                if (!renderer_.isCuePreviewing(deck) || latched[deck] || renderer_.scratchState(deck).active)
+                    return false;
+                latched[deck] = true;
+                applyBatch = true;
+                break;
+            }
             case Type::CueRelease:
-                // Only an active audition rewinds on release. After PLAY
-                // latches the deck, both outputs still need this block.
-                if (renderer_.isCuePreviewing(command.deck)) return false;
-                deferBatch = true;
+                if (renderer_.isCuePreviewing(command.deck)) {
+                    if (!latched[command.deck]) return false;
+                } else {
+                    deferBatch = true;
+                }
                 break;
             case Type::HotCue:
             case Type::HotCueClear:
@@ -1307,6 +1341,11 @@ public:
                 deferBatch = true;
                 break;
             }
+            // Arming recovery and requesting a return at OUT only change
+            // future reads. Publish the recorded block before either takes
+            // effect. Entering or cancelling a hold still needs fresh PCM.
+            case Type::ResidentHoldArm:
+            case Type::ResidentHoldExit:
             case Type::LoopIn:
             case Type::TempoPercent:
             case Type::MasterTempo:
@@ -1322,6 +1361,13 @@ public:
             default:
                 return false;
             }
+        }
+        if (applyBatch) {
+            // Acknowledge the inspected touch or PLAY in order. A transport
+            // revision change invalidates saved cue taps even on another
+            // late cycle. Apply mixer edits to the next fresh render.
+            consumeCommands(queued.size());
+            retained_.cueRemixable = false;
         }
         const bool sendCue = cue && retained_.includesCue;
         const bool remixCue = sendCue && retained_.cueRemixable && !deferBatch && cueCount != 0;
@@ -1463,10 +1509,13 @@ public:
         const bool cueValid = !expiredDuringAcquire && valid[2] && valid[3];
         if (masterValid) self.masterBuffersReady_.store(true, std::memory_order_release);
         bool cue = acquireCue && self.cueActivationOpen(cueStateAtEntry);
+        // Classify buffer misses, replay and fresh rendering against one
+        // streaming state. Recheck it before publishing the samples.
+        const bool playbackReady = self.ready();
         // A ready graph can temporarily lose its buffers while PipeWire
         // renegotiates the quantum. One missing block uses the allowance
         // until the required buffers are seen again.
-        const bool readyForQuantum = !expiredDuringAcquire && durationValid && rateValid && self.ready();
+        const bool readyForQuantum = !expiredDuringAcquire && durationValid && rateValid && playbackReady;
         // Count missing buffers by graph block. A callback can retry a block
         // that was already published or one that is still missing its pair.
         const bool sameMasterMiss = canReplay && clock.nsec && self.masterMissedBlock_ &&
@@ -1491,7 +1540,7 @@ public:
                 self.masterMissedBlock_ = clock;
             }
         }
-        if (cue && self.ready() && rateValid && masterValid && !cueValid) {
+        if (cue && playbackReady && rateValid && masterValid && !cueValid) {
             // A paused link may become active before its first usable pair.
             // Once this activation has published stereo, allow one missing
             // block. A returned invalid buffer still faults at a steady quantum.
@@ -1520,21 +1569,29 @@ public:
         bool capturedCue = false;
         // A continuation preserves the output timeline while it waits for
         // resident OUT. Publish already rendered audio before advancing it.
-        const bool replacing = replacementPending && replacement.kind == SourceHandoff::Kind::Replacement;
-        const auto replacementGeneration = replacing ? replacement.generation : 0;
+        // A queued replacement still has the old owners. Publish their
+        // pending block before starting the fade. Only bind audio to the
+        // replacement once the render thread has actually staged it.
+        const auto fadingGeneration = [&]() noexcept {
+            return replacementPending && !replacementCompleted && replacement.kind == SourceHandoff::Kind::Replacement &&
+                self.stagedGeneration_ == replacement.generation ? replacement.generation : 0;
+        };
         bool retainRenderedOutput = true;
-        const bool resumed = !repeated && canReplay && self.ready() && masterValid &&
-            self.restoreOutput(clock, frames, outputs, cue || stageCue, replacementGeneration);
-        // A single master miss did not advance the renderer. Keep its previous
-        // unpublished block only while the graph is still in the same sequence.
-        const bool awaitingMaster = retryMaster && self.retained_.valid &&
-            self.retained_.fadingReplacementGeneration == replacementGeneration && self.retained_.matches(clock);
+        if (self.retained_.valid && (expiredDuringAcquire || clock.position != self.retained_.clock.position))
+            self.retained_.retryPausedBlock = false;
+        const bool resumed = !repeated && canReplay && playbackReady && masterValid &&
+            self.restoreOutput(clock, frames, outputs, cue || stageCue, fadingGeneration());
+        // Neither a recoverable buffer miss nor a paused filter advances
+        // the renderer. Require the same route, graph and source owners.
+        const bool awaitingMaster = self.retained_.valid &&
+            (retryMaster || (!playbackReady && self.masterRouteValid())) &&
+            self.retained_.fadingReplacementGeneration == fadingGeneration() && self.retained_.matches(clock);
         if (!repeated && !expiredDuringAcquire && !resumed && !awaitingMaster) self.retained_.valid = false;
-        if (!durationValid || (!expiredDuringAcquire && self.ready() && !masterValid &&
+        if (!durationValid || (!expiredDuringAcquire && playbackReady && !masterValid &&
                                !changingQuantum && !duplicateMasterMiss)) {
             ++self.invalidBuffers_;
             if (!retryMaster) self.bufferFault_.store(true, std::memory_order_relaxed);
-        } else if (!repeated && !resumed && self.ready() && rateValid && masterValid) {
+        } else if (!repeated && !resumed && playbackReady && rateValid && masterValid) {
             self.consumeCommands(); self.meters_ = {};
             const auto tryContinuation = [&]() noexcept {
                 if (!replacementPending || replacementCompleted || replacement.kind != SourceHandoff::Kind::Continuation)
@@ -1734,15 +1791,17 @@ public:
                 (!resumed || self.retained_.includesCue);
             self.lastPublication_ = PublishedOutput{clock, hasCueSamples, cueResize};
         }
-        // Replay is safe only if no channel received a nonempty chunk from
-        // this block before the clock changed.
-        if (expired && !publishedSamples && canReplay && self.ready() && masterValid &&
-            retainRenderedOutput && (resumed || rendered == frames)) {
+        // A clock change or filter pause can prevent publication after
+        // recording. Keep only a complete, wholly unpublished block. Losing
+        // the route or failing a master buffer return rules out replay.
+        if (!publishedSamples && canReplay && masterValid && retainRenderedOutput &&
+            (resumed || rendered == frames) && self.masterRouteValid()) {
             // The recorder and source clocks already own this render. Reuse
             // its samples at the next valid callback without advancing them.
             self.retained_.clock = clock;
+            self.retained_.retryPausedBlock = !expired;
             // Finish publishing the fade before installing this replacement.
-            self.retained_.fadingReplacementGeneration = replacementCompleted ? 0 : replacementGeneration;
+            self.retained_.fadingReplacementGeneration = fadingGeneration();
             self.retained_.includesCue = stageCue && self.cueActivationOpen(cueStateAtEntry) &&
                 (!resumed || self.retained_.includesCue);
             self.retained_.cueRemixable = self.retained_.includesCue &&
