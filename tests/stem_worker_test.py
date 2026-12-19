@@ -774,6 +774,20 @@ class WorkerTest(unittest.TestCase):
                 np.testing.assert_array_equal(final["samples"], expected[:, 2 * HOP:])
                 self.assertEqual(fake.calls, calls_to_target + 1)
 
+    @staticmethod
+    def watch_adopted_request(worker, frame):
+        wait_started = Future()
+        original_wait = worker._wait_inference
+
+        def timed_wait(command=None, *, adopt=False, **kwargs):
+            if (adopt and command is not None and command.start == frame
+                    and not wait_started.done()):
+                wait_started.set_result(time.monotonic())
+            return original_wait(command, adopt=adopt, **kwargs)
+
+        worker._wait_inference = timed_wait
+        return wait_started
+
     def test_cold_seek_service_includes_preroll_in_both_replay_modes(self):
         raw = self.root / "cold-seek-service.f32"
         self.audio.astype("<f4").tofile(raw)
@@ -800,16 +814,7 @@ class WorkerTest(unittest.TestCase):
 
                         frame = HOP + 17
                         if adopt:
-                            wait_started = Future()
-                            original_wait = worker._wait_inference
-
-                            def timed_wait(command=None, *, adopt=False, **kwargs):
-                                if (adopt and command is not None and command.start == frame
-                                        and not wait_started.done()):
-                                    wait_started.set_result(time.monotonic())
-                                return original_wait(command, adopt=adopt, **kwargs)
-
-                            worker._wait_inference = timed_wait
+                            wait_started = self.watch_adopted_request(worker, frame)
                         seek = worker.seek(frame)
                         if not adopt:
                             preroll = self.event(worker, "started", seek)
@@ -2874,7 +2879,9 @@ class WorkerTest(unittest.TestCase):
         old = worker.load_f32(raw)
         self.assertTrue(broken.wait_call(1))
         frame = HOP + 17
+        wait_started = self.watch_adopted_request(worker, frame)
         latest = worker.seek(frame)
+        preroll_started = wait_started.result(timeout=2)
         broken.release()
 
         failure = self.event(worker, "error")
@@ -2883,6 +2890,7 @@ class WorkerTest(unittest.TestCase):
         chunks = self.collect(worker, latest)
         self.assertEqual(chunks[0]["frame_start"], frame)
         self.assertEqual(chunks[0]["request_id"], 3)  # Prior-grid window then requested window.
+        self.assertGreaterEqual(chunks[0]["hop_service_ms"], (chunks[0]["ready_at"] - preroll_started) * 1000)
         self.assertFalse(chunks[0].get("inference_reused", False))
         reference, _ = self.worker()
         continuous = self.collect(reference, reference.load_f32(raw))
