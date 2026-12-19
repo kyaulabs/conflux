@@ -1450,6 +1450,7 @@ Item {
         }
         MultiPointTouchArea {
             objectName: "deck" + surface.deckIndex + "ScratchTouch"
+            // Keep the accepted contact without grabbing another deck's held CUE.
             anchors.fill: parent
             mouseEnabled: false
             enabled: surface.canScratch
@@ -1479,7 +1480,6 @@ Item {
                 }
             }
             onCanceled: points => { if (heldTouch(points)) jogInput.finishScratch() }
-            onGestureStarted: gesture => gesture.grab()
         }
         onActiveFocusChanged: { if (!activeFocus && jogInput.touchId < 0) jogInput.finishScratch() }
         onHostWindowChanged: { if ((!hostWindow || !hostWindow.active) && jogInput) jogInput.finishScratch() }

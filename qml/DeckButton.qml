@@ -236,6 +236,7 @@ Item {
         }
     }
     // A held CUE touch belongs to its contact even when another control takes focus.
+    // Grabbing the entire gesture would cancel a platter or waveform on the other deck.
     Loader {
         anchors.fill: parent
         active: control.holdAction
@@ -275,7 +276,6 @@ Item {
                         control.requestCancel(true)
                 }
             }
-            onGestureStarted: gesture => gesture.grab()
         }
     }
     // Disabled controls remain honest, while their explanatory tooltip can

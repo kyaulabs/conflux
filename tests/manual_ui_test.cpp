@@ -4652,6 +4652,79 @@ private slots:
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
+    void cueAndScratchKeepIndependentTouches_data()
+    {
+        QTest::addColumn<int>("cueDeck");
+        QTest::addColumn<bool>("cueFirst");
+        for (int deck : {0, 1}) {
+            QTest::newRow(qPrintable(QString("cue-%1-first").arg(deck))) << deck << true;
+            QTest::newRow(qPrintable(QString("cue-%1-second").arg(deck))) << deck << false;
+        }
+    }
+
+    void cueAndScratchKeepIndependentTouches()
+    {
+        QFETCH(int, cueDeck);
+        QFETCH(bool, cueFirst);
+        const int scratchDeck = 1 - cueDeck;
+        ui_->window->resize(1180, 760);
+        QTRY_COMPARE(ui_->window->size(), QSize(1180, 760));
+        ui_->endpoint.loadState(cueDeck, 0);
+        ui_->endpoint.loadState(scratchDeck, 5);
+        ui_->endpoint.setReady(true);
+        auto* cue = ui_->item(QString("deck%1Cue").arg(cueDeck).toUtf8().constData());
+        auto* jog = ui_->item(QString("deck%1Jog").arg(scratchDeck).toUtf8().constData());
+        QVERIFY(cue && jog);
+        QSignalSpy polished(ui_->window, &QQuickWindow::frameSwapped);
+        cue->polish();
+        jog->polish();
+        ui_->window->update();
+        QTRY_VERIFY(polished.count() > 0);
+        const auto held = ui_->center(cue);
+        const auto start = jog->mapToScene(QPointF(jog->width() * .5, jog->height() * .15)).toPoint();
+        const auto end = jog->mapToScene(QPointF(jog->width() * .85, jog->height() * .5)).toPoint();
+        auto touch = QTest::touchEvent(ui_->window, touchDevice_.get(), false);
+        touchActive_ = true;
+        touch.press(0, cueFirst ? held : start, ui_->window).commit();
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        secondTouchActive_ = true;
+        touch.stationary(0).press(1, cueFirst ? start : held, ui_->window).commit();
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 2);
+        const int cueId = cueFirst ? 0 : 1;
+        const int jogId = 1 - cueId;
+        verifyCueCall(cueId, "cuePress", cueDeck);
+        verifyCueCall(jogId, "scratchBegin", scratchDeck);
+        const auto token = ui_->endpoint.calls[jogId].toMap()["token"];
+
+        // Drag the second contact first. Neither control may cancel the
+        // other when Qt recognizes the drag. Stay inside the CUE button.
+        const auto nudge = held + QPoint(qRound(cue->width() * .38), 0);
+        if (!cueFirst) {
+            touch.stationary(jogId).move(cueId, nudge, ui_->window).commit();
+            const auto frames = polished.count();
+            ui_->window->update();
+            QTRY_VERIFY(polished.count() > frames);
+            QCOMPARE(ui_->endpoint.calls.size(), 2);
+        }
+        touch.stationary(cueId).move(jogId, end, ui_->window).commit();
+        QTRY_VERIFY(ui_->endpoint.calls.size() >= 3);
+        QVERIFY(ui_->endpoint.decks()[cueDeck].toMap()["cueHeld"].toBool());
+        verifyCueCall(2, "scratchMove", scratchDeck);
+        QCOMPARE(ui_->endpoint.calls[2].toMap()["token"], token);
+        touch.stationary(cueId).release(jogId, end, ui_->window).commit();
+        touchActive_ = cueFirst;
+        secondTouchActive_ = !cueFirst;
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 4);
+        verifyCueCall(3, "scratchEnd", scratchDeck);
+        QCOMPARE(ui_->endpoint.calls[3].toMap()["token"], token);
+        QVERIFY(ui_->endpoint.decks()[cueDeck].toMap()["cueHeld"].toBool());
+        touch.release(cueId, cueFirst ? held : nudge, ui_->window).commit();
+        touchActive_ = secondTouchActive_ = false;
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 5);
+        verifyCueCall(4, "cueRelease", cueDeck);
+        QVERIFY(!ui_->endpoint.decks()[cueDeck].toMap()["cueHeld"].toBool());
+    }
+
     void bothDecksHoldCueWithIndependentTouchContacts()
     {
         ui_->window->resize(1180, 760);
