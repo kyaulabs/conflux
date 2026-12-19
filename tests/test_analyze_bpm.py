@@ -286,6 +286,106 @@ class AnalyzeBpmTest(unittest.TestCase):
         gap = round(beats[90] * bpm.RATE)
         self.assertEqual(bpm.summarize_beats(beats, 63 * bpm.RATE, (gap,)), (173.9, 180))
 
+    def test_long_passages_need_the_same_unambiguous_tempo_across_a_rest(self):
+        def split(count, tempo=175, *, confirmed=True):
+            left = [round(i * 60 * bpm.FPS / 175) for i in range(count)]
+            resume = left[-1] + 215
+            right = [resume + round(.67 + i * 60 * bpm.FPS / tempo) for i in range(count)]
+            beats = [tick / bpm.FPS for tick in left + right]
+            begin = round(beats[count - 1] * bpm.RATE) + 8000
+            end = round(beats[count] * bpm.RATE) - 8000
+            rests = ((begin, end),) if confirmed else ()
+            return bpm.summarize_beats(beats, round(beats[-1] * bpm.RATE) + 1,
+                                       (begin,), silent_cores=rests)
+
+        # With 49 beats on each side, the first twelve groups of eight
+        # intervals qualify. Trimming those groups loses a required tick.
+        for count in (48, 49, 97):
+            with self.subTest(count=count):
+                self.assertEqual(split(count), (175., count * 2))
+        self.assertEqual(split(97, confirmed=False), (175.2, 194))
+        self.assertEqual(split(97, 175.1), (175.2, 194))
+        self.assertEqual(split(97, 128), (148.6, 194))
+
+    def test_independent_jittered_clocks_over_a_rest_can_correct_the_group_estimate(self):
+        # Move one detection by a tick, keeping the two adjacent interval
+        # lengths but making an exact 50 Hz rounding fit impossible.
+        ticks = [round(.5 + i * 60 * bpm.FPS / 123) for i in range(49)]
+        ticks[1] -= 1
+        resume = ticks[-1] + 215
+        beats = [tick / bpm.FPS for tick in ticks + [resume + t for t in ticks]]
+        begin = round(beats[48] * bpm.RATE) + 8000
+        end = round(beats[49] * bpm.RATE) - 8000
+        frames = round(beats[-1] * bpm.RATE) + 1
+        self.assertEqual(bpm.summarize_beats(beats, frames, (begin,)), (123.1, 98))
+        self.assertEqual(bpm.summarize_beats(beats, frames, (begin,), silent_cores=((begin, end),)),
+                         (123., 98))
+
+    def test_short_passages_need_independent_agreement_across_silence(self):
+        def split(tempo, count=32):
+            first = [round(.43 + i * 60 * bpm.FPS / 128) for i in range(32)]
+            second = [round(first[-1] + 211.12 + i * 60 * bpm.FPS / tempo) for i in range(count)]
+            beats = [tick / bpm.FPS for tick in first + second]
+            begin = round(beats[31] * bpm.RATE) + 8000
+            end = round(beats[32] * bpm.RATE) - 8000
+            frames = round(beats[-1] * bpm.RATE) + 1
+            return bpm.summarize_beats(beats, frames, (begin,), silent_cores=((begin, end),))
+
+        # The detector rounds the 128 BPM pulse to 23 and 24 ticks.
+        # Its single-interval median would be 130.4 BPM.
+        self.assertEqual(split(128), (128., 64))
+        self.assertEqual(split(128.1), (130.4, 64))
+        self.assertEqual(split(122), (125., 64))
+        self.assertEqual(split(128, 7), (130.4, 39))
+
+    def test_jittered_passages_require_a_confirmed_rest_and_two_clocks(self):
+        # Beat This detections for two 128 BPM kick patterns separated by silence.
+        ticks = [25, 49, 73, 96, 119, 143, 166, 189, 213, 236, 260, 283, 307, 330, 354, 377,
+                 401, 424, 448, 471, 494, 518, 541, 564, 588, 611, 635, 658, 682, 705, 728, 752,
+                 976, 1000, 1024, 1047, 1070, 1094, 1117, 1141, 1164, 1187, 1211, 1234, 1258,
+                 1281, 1305, 1328, 1351, 1375, 1398, 1422, 1445, 1468, 1492, 1516, 1539, 1562,
+                 1586, 1609, 1633, 1656, 1680, 1703]
+        beats = [tick / bpm.FPS for tick in ticks]
+        frames = 35 * bpm.RATE
+        begin, end = 16 * bpm.RATE, 19 * bpm.RATE
+        rest = ((begin, end),)
+        self.assertEqual(bpm.summarize_beats(beats, frames, (begin,)), (130.4, 64))
+        for side in (beats[:33], beats[31:]):
+            self.assertEqual(bpm.summarize_beats(side, frames, (begin,), silent_cores=rest), (130.4, 33))
+        self.assertEqual(bpm.summarize_beats(beats, frames, (begin,), silent_cores=rest), (128., 64))
+
+    def test_jittered_passages_disagree_on_midpoint_but_fit_the_same_tempo(self):
+        # Two 90 BPM kick patterns. Tick rounding with a displaced attack
+        # puts the period midpoints on opposite sides of a displayed tenth.
+        ticks = [25, 59, 92, 126, 159, 193, 226, 259, 293, 326, 359, 393, 426, 459, 493, 526,
+                 559, 593, 626, 659, 693, 726, 759, 793, 826, 859, 893, 926, 959, 993, 1026, 1060,
+                 1293, 1326, 1360, 1394, 1427, 1461, 1494, 1527, 1560, 1594, 1627, 1660, 1694,
+                 1727, 1760, 1794, 1827, 1860, 1894, 1927, 1960, 1994, 2027, 2060, 2094, 2127,
+                 2160, 2194, 2227, 2260, 2294, 2327]
+        beats = [tick / bpm.FPS for tick in ticks]
+        frames = 48 * bpm.RATE
+        begin, end = 22 * bpm.RATE, 25 * bpm.RATE
+        rest = ((begin, end),)
+        self.assertEqual(bpm.summarize_beats(beats, frames, (begin,)), (90.9, 64))
+        self.assertEqual(bpm.summarize_beats(beats, frames, (begin,), silent_cores=rest), (90., 64))
+        # A missing beat invalidates the second passage.
+        del beats[48]
+        self.assertEqual(bpm.summarize_beats(beats, frames, (begin,), silent_cores=rest), (90.9, 63))
+
+    def test_matching_passages_keep_the_existing_tempo_after_jitter(self):
+        def passage(phase, displaced):
+            ticks = [round(phase + i * 60 * bpm.FPS / 194.1) for i in range(26)]
+            ticks[displaced] = ticks[displaced - 1] + ticks[displaced + 1] - ticks[displaced]
+            return ticks
+
+        # Both passages already agree to a tenth. Replacing those estimates
+        # with separate slopes would lose agreement and fall back to 200 BPM.
+        ticks = passage(.7, 1) + [602 + tick for tick in passage(.55, 15)]
+        beats = [tick / bpm.FPS for tick in ticks]
+        begin, end = 8 * bpm.RATE, 11 * bpm.RATE
+        self.assertEqual(bpm.summarize_beats(beats, 20 * bpm.RATE, (begin,), silent_cores=((begin, end),)),
+                         (194.2, 52))
+
     def test_short_tempo_survives_detector_jitter_on_a_steady_clock(self):
         # A 123 BPM drum machine produces two adjacent tick counts, but
         # these detector timestamps exceed the half-tick rounding error.

@@ -716,7 +716,7 @@ def filter_repeated_pulse_downbeats(stereo, beats, downbeats, gaps, *, signal_bo
     return [time for time in downbeats if time not in rejected]
 
 
-def short_steady_period(beat_frames, *, allow_jitter=False):
+def short_period_bounds(beat_frames, *, allow_jitter=False):
     # The rounded endpoints of a valid constant clock differ from their
     # underlying separation by at most one model tick. Intersect the period
     # ranges from every pair, with a fixed bound on short-track work.
@@ -744,7 +744,60 @@ def short_steady_period(beat_frames, *, allow_jitter=False):
             if high < low:
                 return None
     period = (low + high) / 2
-    return period if high - low <= .01 * period else None
+    return (low, high) if high - low <= .01 * period else None
+
+
+def steady_passage_bpm(beat_frames, periods, *, has_group_estimate):
+    """Fit each audible passage independently, allowing a new phase after a rest."""
+    breaks = [index for index, period in enumerate(periods, 1) if period is None]
+    estimates, fitted = [], []
+    for start, end in pairwise([0, *breaks, len(beat_frames)]):
+        if end - start < 2:
+            continue  # No measured interval between consecutive gap markers.
+        passage = beat_frames[start:end]
+        if has_group_estimate:
+            # Trimming groups of eight can remove an occasional extra tick.
+            # On the rounded clock, every compatible period must give the
+            # same displayed BPM before overriding the group estimate.
+            steps = periods[start:end - 1]
+            short = min(steps)
+            tick = RATE // FPS
+            if short % tick or any(step not in (short, short + tick) for step in steps):
+                return None
+            period = quantized_period(passage, steps, short, require_unique_bpm=True)
+            if period is not None:
+                estimates.append(round(60 * RATE / period, 1))
+                continue
+            if not breaks:
+                return None
+        bounds = short_period_bounds(passage)
+        jitter = bounds is None
+        if jitter:
+            bounds = short_period_bounds(passage, allow_jitter=True)
+            if bounds is None:
+                return None
+        elif has_group_estimate:
+            # Rounding alone fits more than one displayed tempo. Keep the
+            # group estimate instead of breaking the tie with a wider fit.
+            return None
+
+        low, high = bounds
+        period = (low + high) / 2
+        estimates.append(round(60 * RATE / period, 1))
+        if breaks and not has_group_estimate:
+            # A displaced beat can skew the midpoint of the feasible range.
+            # Fit all the beats within each passage, keeping the original
+            # error limits and allowing phase to restart after the silence.
+            if jitter:
+                slope = statistics.linear_regression(range(len(passage)), passage).slope
+                period = min(high, max(low, slope))
+            fitted.append(round(60 * RATE / period, 1))
+    # A single measured flank cannot confirm a tempo across a break.
+    if breaks and len(estimates) < 2:
+        return None
+    if len(set(estimates)) == 1:
+        return estimates[0]
+    return fitted[0] if len(set(fitted)) == 1 else None
 
 
 MIN_EDGE_INTERVALS = 12
@@ -848,19 +901,12 @@ def summarize_beats(seconds, frames, gap_starts=(), *, silent_cores=()):
     if not measured:
         return None, len(beat_frames)
     steady = steady_tempo_period(summary_periods, statistics.median(measured), len(measured))
-    if steady is not None and measured == periods:
-        # Trimming groups of eight can remove the occasional extra tick
-        # needed to stay in phase. Prefer the whole clock only when every
-        # compatible period gives the same displayed BPM.
-        short = min(measured)
-        if short % tick == 0 and all(period in (short, short + tick) for period in measured):
-            fitted = quantized_period(beat_frames, measured, short, require_unique_bpm=True)
-            if fitted is not None:
-                steady = fitted
-    elif measured == periods:
-        steady = short_steady_period(beat_frames)
-        if steady is None:
-            steady = short_steady_period(beat_frames, allow_jitter=True)
+    if summary_periods == periods and periods.count(None) == sum(unmeasured):
+        # Only confirmed rests may split the fit. Preserve the fallback for
+        # unsupported periods and gaps without silence evidence.
+        estimate = steady_passage_bpm(beat_frames, periods, has_group_estimate=steady is not None)
+        if estimate is not None:
+            return estimate, len(beat_frames)
     summary = 60 * RATE / steady if steady is not None else statistics.median(60 * RATE / period for period in measured)
     return round(summary, 1), len(beat_frames)
 
