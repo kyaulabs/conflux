@@ -12,7 +12,7 @@ for this isolated experiment, not the application build.
 from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
@@ -505,7 +505,13 @@ _REPLAY_TRANSFER_BYTES = 256 * 1024
 _REPLAY_SLOTS = 24
 _REPLAY_FRAME_BYTES = len(STEMS) * CHANNELS * 4
 _REPLAY_STRIDE = (WINDOW * _REPLAY_FRAME_BYTES + _REPLAY_ALIGNMENT - 1) // _REPLAY_ALIGNMENT * _REPLAY_ALIGNMENT
-REPLAY_DISK_BYTES = _REPLAY_SLOTS * _REPLAY_STRIDE + _REPLAY_ALIGNMENT
+_REPLAY_BYTES = _REPLAY_SLOTS * _REPLAY_STRIDE
+REPLAY_DISK_BYTES = _REPLAY_BYTES + _REPLAY_ALIGNMENT
+_BODY_STRIDE = (HOP * _REPLAY_FRAME_BYTES + _REPLAY_ALIGNMENT - 1) // _REPLAY_ALIGNMENT * _REPLAY_ALIGNMENT
+_TAIL_STRIDE = (OVERLAP * _REPLAY_FRAME_BYTES + _REPLAY_ALIGNMENT - 1) // _REPLAY_ALIGNMENT * _REPLAY_ALIGNMENT
+# Retain as many independent seek boundaries as the weighted overlap
+# cache plus one for the active range.
+_COMPACT_BODIES = (_REPLAY_BYTES - (_SEEK_CACHE_OVERLAPS + 1) * _TAIL_STRIDE) // _BODY_STRIDE
 
 
 @dataclass(frozen=True)
@@ -514,15 +520,17 @@ class _ReplaySlot:
     start: int
     request_id: int
     frames: int
-    overlap_digest: bytes
+    overlap_digest: bytes | None
     samples_digest: bytes
+    tail_slot: int | None
 
 
 class _ReplayFile:
     """Optional anonymous direct-I/O storage for whole, exact stem hops.
 
-    Each slot starts with its separately verified overlap so seek preroll
-    can read just that prefix. Slot geometry and allocation stay fixed.
+    Bodies grow from the start of the allocation and the independently
+    checked overlaps from its end. A saved successor already includes the
+    contribution of the preceding overlap.
 
     The worker condition protects slot metadata. The producer alone opens,
     reads, writes, and closes the file outside that condition.
@@ -531,32 +539,87 @@ class _ReplayFile:
     def __init__(self, directory):
         self.directory = directory
         self.entries = {}
+        self.compact_prefix = False
         self.fd = self.buffer = None
         self.unavailable = False
 
     def clear(self):
         self.entries.clear()
+        self.compact_prefix = False
 
     def find(self, start):
         return self.entries.get(start)
 
-    def forget(self, entry):
+    def forget(self, entry, *, overlap_only=False):
         if self.entries.get(entry.start) is entry:
-            del self.entries[entry.start]
+            if overlap_only:
+                self.entries[entry.start] = replace(entry, tail_slot=None, overlap_digest=None)
+            else:
+                del self.entries[entry.start]
+
+    def _body_slots(self, source_frames, start, preserve_forward):
+        # The opening and a short final hop fit in RAM. Keep the rolling
+        # layout when the full track cannot fit across both stores.
+        needed = (source_frames - OVERLAP - 1) // HOP - _FINALIZED_HOPS
+        if needed == _COMPACT_BODIES + 1 and source_frames <= (1 + _FINALIZED_HOPS + needed) * HOP:
+            # One extra body leaves room for only three isolated overlaps.
+            # Switch layouts only when the first rotation is complete. A
+            # saved successor already contains its predecessor's overlap.
+            # Keep the layout after read failures until the source changes.
+            if (not self.compact_prefix and preserve_forward and start == (_REPLAY_SLOTS + 1) * HOP
+                    and all(frame in self.entries for frame in range(HOP, start, HOP))):
+                self.compact_prefix = True
+                for entry in self.entries.values():
+                    self.forget(entry, overlap_only=True)
+            if self.compact_prefix:
+                return needed
+        if not _REPLAY_SLOTS < needed <= _COMPACT_BODIES:
+            return _REPLAY_SLOTS
+        if needed == _COMPACT_BODIES:
+            # A clipped window may still need its weighted tail. Borrow
+            # space for one more body only if no overlap occupies it.
+            # A failed read can leave this slot live below capacity.
+            extra = needed + 1
+            room = (_REPLAY_BYTES - extra * _BODY_STRIDE) // _TAIL_STRIDE
+            if any(entry.slot == needed for entry in self.entries.values()):
+                return extra
+            if len(self.entries) == needed and all(
+                    e.tail_slot is None or e.tail_slot < room for e in self.entries.values()):
+                return extra
+        return _COMPACT_BODIES
 
     def begin_write(self, start, resident, *, source_frames, preserve_forward):
         if self.unavailable or start in self.entries:
             return None
-        preferred = start // HOP % _REPLAY_SLOTS
-        if len(self.entries) < _REPLAY_SLOTS:
+        slots = self._body_slots(source_frames, start, preserve_forward)
+        slot = self._reserve_body(start, resident, source_frames, preserve_forward, slots)
+        if slot is None:
+            return None
+        if slots == _REPLAY_SLOTS:
+            return slot, slot
+
+        # Reserve the predecessor's tail for reuse before writing the
+        # successor. Failed writes fall back to exact reconstruction.
+        previous = self.entries.get(start - HOP)
+        if previous is not None and previous.tail_slot is not None:
+            self.forget(previous, overlap_only=True)
+        if start + HOP in self.entries or start + HOP >= source_frames:
+            return slot, None
+        occupied = {entry.tail_slot for entry in self.entries.values()}
+        capacity = (_REPLAY_BYTES - slots * _BODY_STRIDE) // _TAIL_STRIDE
+        return slot, next((i for i in range(capacity) if i not in occupied), None)
+
+    def _reserve_body(self, start, resident, source_frames, preserve_forward, slots):
+        preferred = start // HOP % slots
+        if len(self.entries) < slots:
             occupied = {entry.slot for entry in self.entries.values()}
             if preferred not in occupied:
                 return preferred
-            return next(slot for slot in range(_REPLAY_SLOTS) if slot not in occupied)
+            return next(slot for slot in range(slots) if slot not in occupied)
         # A seek can leave holes before the resident suffix. On tracks
         # that fit across both stores and the pinned opening, keep the
         # earlier disk copies. RAM evicts its earliest hop first.
-        if source_frames <= (1 + _REPLAY_SLOTS + _FINALIZED_HOPS) * HOP:
+        if source_frames <= (1 + slots + _FINALIZED_HOPS) * HOP + OVERLAP:
             duplicate = max((frame for frame in self.entries if frame in resident), default=None)
             if start in resident and (duplicate is None or start > duplicate):
                 return None
@@ -567,7 +630,7 @@ class _ReplayFile:
         # Distant jumps still use rolling slots to retain the new cue range.
         if not preserve_forward:
             victim = next(frame for frame, entry in self.entries.items() if entry.slot == preferred)
-            if start < victim <= start + _REPLAY_SLOTS * HOP and victim not in resident:
+            if start < victim <= start + slots * HOP and victim not in resident:
                 # Take a redundant copy from the far end of the suffix so
                 # subsequent writes don't immediately overwrite the cue.
                 victim = max((frame for frame in self.entries if frame in resident), default=None)
@@ -583,7 +646,7 @@ class _ReplayFile:
         self.entries[entry.start] = entry
 
     def _open(self):
-        allocation = _REPLAY_SLOTS * _REPLAY_STRIDE
+        allocation = _REPLAY_BYTES
         flags = os.O_TMPFILE | os.O_RDWR | os.O_DIRECT | os.O_CLOEXEC
         fd = os.open(self.directory, flags, 0o600)
         try:
@@ -601,65 +664,70 @@ class _ReplayFile:
     def _block_length(length):
         return (length + _REPLAY_ALIGNMENT - 1) // _REPLAY_ALIGNMENT * _REPLAY_ALIGNMENT
 
-    def read(self, entry, *, overlap_only=False):
-        overlap_bytes = OVERLAP * _REPLAY_FRAME_BYTES
-        total = overlap_bytes if overlap_only else (OVERLAP + entry.frames) * _REPLAY_FRAME_BYTES
+    def _read(self, base, frames, digest):
+        total = frames * _REPLAY_FRAME_BYTES
         payload = bytearray(total)
-        base = entry.slot * _REPLAY_STRIDE
+        with memoryview(self.buffer) as workspace:
+            for offset in range(0, total, _REPLAY_TRANSFER_BYTES):
+                length = min(total - offset, _REPLAY_TRANSFER_BYTES)
+                padded = self._block_length(length)
+                if os.preadv(self.fd, [workspace[:padded]], base + offset) != padded:
+                    return None
+                payload[offset:offset + length] = workspace[:length]
+        if hashlib.sha256(payload).digest() != digest:
+            return None
+        samples = np.frombuffer(payload, dtype="<f4").reshape(len(STEMS), frames, CHANNELS)
+        samples.setflags(write=False)
+        return samples
+
+    def read(self, entry, *, overlap_only=False):
+        # An intact successor already includes the weighted overlap.
+        # Read and verify only the component needed for this request.
         try:
-            with memoryview(self.buffer) as workspace:
-                for offset in range(0, total, _REPLAY_TRANSFER_BYTES):
-                    length = min(total - offset, _REPLAY_TRANSFER_BYTES)
-                    padded = self._block_length(length)
-                    if os.preadv(self.fd, [workspace[:padded]], base + offset) != padded:
-                        return None
-                    payload[offset:offset + length] = workspace[:length]
+            if overlap_only:
+                if entry.tail_slot is None:
+                    return None
+                base = _REPLAY_BYTES - (entry.tail_slot + 1) * _TAIL_STRIDE
+                tail = self._read(base, OVERLAP, entry.overlap_digest)
+                return (entry.request_id, None, tail) if tail is not None else None
+            body = self._read(entry.slot * _BODY_STRIDE, entry.frames, entry.samples_digest)
+            return (entry.request_id, body, None) if body is not None else None
         except OSError:
             return None
-        content = memoryview(payload)
-        overlap = content[:overlap_bytes]
-        if hashlib.sha256(overlap).digest() != entry.overlap_digest:
-            return None
-        tail = np.frombuffer(overlap, dtype="<f4").reshape(len(STEMS), OVERLAP, CHANNELS)
-        tail.setflags(write=False)
-        if overlap_only:
-            return entry.request_id, None, tail
-        samples = content[overlap_bytes:]
-        if hashlib.sha256(samples).digest() != entry.samples_digest:
-            return None
-        body = np.frombuffer(samples, dtype="<f4").reshape(len(STEMS), entry.frames, CHANNELS)
-        body.setflags(write=False)
-        return entry.request_id, body, tail
 
-    def write(self, slot, start, request_id, samples, tail):
+    def _write(self, base, samples):
+        digest = hashlib.sha256()
+        with memoryview(samples).cast("B") as data, memoryview(self.buffer) as workspace:
+            for offset in range(0, len(data), _REPLAY_TRANSFER_BYTES):
+                length = min(len(data) - offset, _REPLAY_TRANSFER_BYTES)
+                workspace[:length] = data[offset:offset + length]
+                digest.update(workspace[:length])
+                padded = self._block_length(length)
+                workspace[length:padded] = bytes(padded - length)
+                if os.pwritev(self.fd, [workspace[:padded]], base + offset) != padded:
+                    return None
+        return digest.digest()
+
+    def write(self, slots, start, request_id, samples, tail):
+        slot, tail_slot = slots
         if self.fd is None:
             try:
                 self._open()
             except (AttributeError, OSError):
                 return None
-        with memoryview(tail).cast("B") as overlap, memoryview(samples).cast("B") as body:
-            total = len(overlap) + len(body)
-            base = slot * _REPLAY_STRIDE
-            overlap_digest, samples_digest = hashlib.sha256(), hashlib.sha256()
-            try:
-                with memoryview(self.buffer) as workspace:
-                    for offset in range(0, total, _REPLAY_TRANSFER_BYTES):
-                        length = min(total - offset, _REPLAY_TRANSFER_BYTES)
-                        prefix = max(0, min(len(overlap) - offset, length))
-                        if prefix:
-                            workspace[:prefix] = overlap[offset:offset + prefix]
-                            overlap_digest.update(workspace[:prefix])
-                        if prefix < length:
-                            body_start = offset + prefix - len(overlap)
-                            workspace[prefix:length] = body[body_start:body_start + length - prefix]
-                            samples_digest.update(workspace[prefix:length])
-                        padded = self._block_length(length)
-                        workspace[length:padded] = bytes(padded - length)
-                        if os.pwritev(self.fd, [workspace[:padded]], base + offset) != padded:
-                            return None
-            except OSError:
+        try:
+            overlap_digest = None
+            if tail_slot is not None:
+                base = _REPLAY_BYTES - (tail_slot + 1) * _TAIL_STRIDE
+                overlap_digest = self._write(base, tail)
+                if overlap_digest is None:
+                    return None
+            samples_digest = self._write(slot * _BODY_STRIDE, samples)
+            if samples_digest is None:
                 return None
-        return _ReplaySlot(slot, start, request_id, samples.shape[1], overlap_digest.digest(), samples_digest.digest())
+        except OSError:
+            return None
+        return _ReplaySlot(slot, start, request_id, samples.shape[1], overlap_digest, samples_digest, tail_slot)
 
     def close(self):
         if self.fd is not None:
@@ -706,8 +774,13 @@ class _FinalizedHops:
             self.clear()
         if start in self.hops:
             return False
-        # The overlap only feeds a following hop. At EOF no seek can use
-        # it, so leave those bytes available for a missing preroll instead.
+        # At EOF there is no following hop. A short final hop can use the
+        # bytes normally reserved for the overlap of a contiguous suffix.
+        limit = _FINALIZED_HOPS
+        partial = source.frames % HOP
+        last = source.frames - partial
+        if 0 < partial <= OVERLAP and (start == last or last in self.hops):
+            limit += 1
         keep_tail = start + HOP < source.frames and start + HOP not in self.hops
         if self.hops and start < max(self.hops):
             # Fill unused space on rewind without displacing the retained suffix.
@@ -715,15 +788,35 @@ class _FinalizedHops:
             prior_tail = self.tails.get(start - HOP)
             if prior_tail is not None:
                 extra -= prior_tail.nbytes
-            if len(self.hops) >= _FINALIZED_HOPS or extra > spare_bytes:
+            if len(self.hops) >= limit:
                 return False
+            if extra > spare_bytes:
+                # At full disk capacity, prefer removing redundant tails
+                # to evicting the only saved copy of an earlier hop.
+                if self.disk is None:
+                    return False
+                if len(self.disk.entries) < _COMPACT_BODIES and any(
+                        frame != start and not self.contains(frame, source)
+                        for frame in range(HOP, source.frames, HOP)):
+                    return False
+                redundant = []
+                for frame, overlap in self.tails.items():
+                    if frame != start - HOP and self.disk.find(frame + HOP) is not None:
+                        redundant.append(frame)
+                        spare_bytes += overlap.nbytes
+                        if extra <= spare_bytes:
+                            break
+                if extra > spare_bytes:
+                    return False
+                for frame in redundant:
+                    del self.tails[frame]
         samples.setflags(write=False)
         self.source = source
         self.hops[start] = request_id, samples
         self.tails.pop(start - HOP, None)
         if keep_tail:
             self.tails[start] = tail
-        if len(self.hops) > _FINALIZED_HOPS:
+        if len(self.hops) > limit:
             self.evict_earliest()
         return True
 
@@ -1294,10 +1387,13 @@ class StemWorker:
                         return False, True
         return cached_prefix, False
 
-    def _weighted_window_locked(self, start):
-        if start == 0:
-            return self._opening_weighted_window
-        return self._weighted_windows.get(start)
+    def _weighted_window_locked(self, start, *, preroll=False):
+        if start:
+            return self._weighted_windows.get(start)
+        opening = self._opening_weighted_window
+        if preroll and opening is not None and opening[2][1] is None:
+            return None
+        return opening
 
     def _weighted_overlap_locked(self, start, source):
         entry = self._weighted_overlaps.get(start)
@@ -1311,7 +1407,7 @@ class StemWorker:
         return None
 
     def _has_cached_contributor_locked(self, start, source, preroll):
-        window = self._weighted_window_locked(start)
+        window = self._weighted_window_locked(start, preroll=preroll)
         if window is not None and window[0] is source:
             return True
         if not preroll:
@@ -1320,14 +1416,16 @@ class StemWorker:
             return True
         # The producer validates the disk entry before publishing its overlap.
         finalized = self._finalized_hops
-        return (finalized is not None and finalized.source is source and finalized.disk is not None
-                and finalized.disk.find(start) is not None)
+        if finalized is None or finalized.source is not source or finalized.disk is None:
+            return False
+        entry = finalized.disk.find(start)
+        return entry is not None and entry.tail_slot is not None
 
     def _replay_cache_bytes_locked(self):
         entries = tuple(self._weighted_windows.values())
         if self._opening_weighted_window is not None:
             entries += (self._opening_weighted_window,)
-        raw = sum(body.nbytes + tail.nbytes for _, _, (body, tail) in entries)
+        raw = sum(part.nbytes for _, _, weighted in entries for part in weighted if part is not None)
         raw += sum(tail.nbytes for _, tail in self._weighted_overlaps.values())
         run = self._finalized_hops
         if run is not None:
@@ -1372,8 +1470,16 @@ class StemWorker:
                     return
             elif weighted[0].nbytes + weighted[1].nbytes > spare:
                 if weighted[1].nbytes <= spare:
-                    self._remember_overlap_locked(start, source, weighted[1])
-                    return
+                    # A subsequent cue can move back into the preroll. Keep
+                    # the full window if trimming its body cost would only
+                    # release the oldest duplicate from a full compact file.
+                    disk = run.disk
+                    duplicate = (disk.find(first) if disk is not None
+                                 and len(disk.entries) >= _COMPACT_BODIES else None)
+                    if (duplicate is None or protect_next or weighted[0].nbytes > run.hops[first][1].nbytes
+                            or (first in run.tails and duplicate.tail_slot is None)):
+                        self._remember_overlap_locked(start, source, weighted[1])
+                        return
                 # With no room for even a tail, prefer a repeatable seek
                 # unless it would displace the very next playback hop.
                 if protect_next:
@@ -1442,6 +1548,13 @@ class StemWorker:
                     first = _first_contributing_window(latest.start) * HOP
                     if not first <= start <= target + HOP:
                         return
+                    # Hold the successor while filling the gap. With no
+                    # slots behind the seek, inserting it would evict
+                    # another window that playback is about to reach.
+                    if (start == target + HOP and self._retained_target is None
+                            and min(self._weighted_windows) >= first):
+                        self._retained_target = pending
+                        return
                     # A clipped seek needs the next window to fill the reserve.
                     # If it is cached, let normal admission reuse a slot behind
                     # the cursor or park the reply without breaking the suffix.
@@ -1507,16 +1620,34 @@ class StemWorker:
     def _read_finalized(self, finalized, start, source, *, overlap_only=False):
         with self._condition:
             complete = self._staged_finalized_locked(finalized, start, source) or finalized.get(start, source)
-            if complete is not None or finalized.source is not source or finalized.disk is None:
+            if complete is not None and (not overlap_only or complete[2] is not None):
                 return complete
+            if finalized.source is not source or finalized.disk is None:
+                return None
             entry = finalized.disk.find(start)
-        if entry is None:
+        if entry is None or (overlap_only and entry.tail_slot is None):
             return None
         complete = finalized.disk.read(entry, overlap_only=overlap_only)
         if complete is None:
             with self._condition:
-                finalized.disk.forget(entry)
+                finalized.disk.forget(entry, overlap_only=overlap_only)
         return complete
+
+    def _recover_overlap(self, command, finalized, source, index):
+        # A gap after a completed hop needs its predecessor's overlap.
+        # Recompute only when the saved overlap is missing or damaged.
+        start = (index - 1) * HOP
+        prior = self._read_finalized(finalized, start, source, overlap_only=True)
+        self._check(command)
+        if prior is not None:
+            return prior[2]
+        request_id, weighted, _, _ = self._weighted_for_window(
+            command, source, start, index, preroll=True, cached=None)
+        with self._condition:
+            if self._closed or self._command != command:
+                raise _Superseded
+            self._retire_inference_locked(request_id)
+        return weighted[1]
 
     def _flush_replay(self):
         write = self._deferred_replay
@@ -1542,6 +1673,14 @@ class StemWorker:
         with self._condition:
             if entry is not None and not self._closed and finalized.source is source:
                 finalized.disk.remember(entry)
+                # The first saved successor includes the opening overlap.
+                # Reclaim it for interrupted rewinds. A damaged successor
+                # goes through the same reconstruction as any other gap.
+                opening = self._opening_weighted_window
+                if (finalized.disk.compact_prefix and opening is not None
+                        and opening[2][1] is not None and finalized.disk.find(HOP) is not None):
+                    owner, request, (body, _) = opening
+                    self._opening_weighted_window = owner, request, (body, None)
             elif entry is None:
                 finalized.disk.unavailable = True
 
@@ -1574,7 +1713,7 @@ class StemWorker:
                     if self._closed or self._command != command:
                         raise _Superseded
                     self._condition.wait()
-                cached = self._weighted_window_locked(start)
+                cached = self._weighted_window_locked(start, preroll=preroll)
                 overlap_only = self._weighted_overlap_locked(start, source) if preroll else None
                 if index == target_window:
                     service_started = first_service_started
@@ -1604,6 +1743,8 @@ class StemWorker:
                 timings = {"inference_reused": True}
                 weighted = None
             else:
+                if index > target_window and previous is None:
+                    previous = self._recover_overlap(command, finalized, source, index)
                 request_id, weighted, overlap_started, timings = self._weighted_for_window(
                     command, source, start, target_window, preroll, cached)
                 overlap_tail = weighted[1]
