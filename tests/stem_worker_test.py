@@ -1766,11 +1766,12 @@ class WorkerTest(unittest.TestCase):
 
         # Corrupt the body only. The independently verified overlap still
         # contributes to a later preroll, while full-hop replay rejects it.
-        from tools.stems.worker import _REPLAY_ALIGNMENT, _REPLAY_STRIDE
+        from tools.stems.worker import _BODY_STRIDE, _REPLAY_ALIGNMENT, _REPLAY_BYTES, _TAIL_STRIDE
         entry = disk.find(wanted)
-        expected_overlap = disk.read(entry)[2]
-        slot_offset = entry.slot * _REPLAY_STRIDE
-        body_offset = slot_offset + disk._block_length(expected_overlap.nbytes)
+        expected_overlap = disk.read(entry, overlap_only=True)[2]
+        self.assertIsNotNone(expected_overlap)
+        tail_offset = _REPLAY_BYTES - (entry.tail_slot + 1) * _TAIL_STRIDE
+        body_offset = entry.slot * _BODY_STRIDE
         with memoryview(disk.buffer) as workspace:
             workspace[:_REPLAY_ALIGNMENT] = b"\xa5" * _REPLAY_ALIGNMENT
             self.assertEqual(os.pwritev(disk.fd, [workspace[:_REPLAY_ALIGNMENT]], body_offset), _REPLAY_ALIGNMENT)
@@ -1780,7 +1781,7 @@ class WorkerTest(unittest.TestCase):
         np.testing.assert_array_equal(overlap, expected_overlap)
         with memoryview(disk.buffer) as workspace:
             workspace[:_REPLAY_ALIGNMENT] = b"\x5a" * _REPLAY_ALIGNMENT
-            self.assertEqual(os.pwritev(disk.fd, [workspace[:_REPLAY_ALIGNMENT]], slot_offset), _REPLAY_ALIGNMENT)
+            self.assertEqual(os.pwritev(disk.fd, [workspace[:_REPLAY_ALIGNMENT]], tail_offset), _REPLAY_ALIGNMENT)
         self.assertIsNone(disk.read(entry, overlap_only=True))
         replay = worker.seek(frame)
         repaired = self.event(worker, "chunk", replay)
@@ -1795,6 +1796,34 @@ class WorkerTest(unittest.TestCase):
         self.assertIsNone(disk.fd)
         self.assertEqual(list(self.root.glob("*replay*")), [raw])
 
+    def test_disk_replay_reads_only_the_overlap_needed_for_a_gap(self):
+        from tools.stems.worker import _BODY_STRIDE, _FINALIZED_HOPS, _REPLAY_SLOTS, _TAIL_STRIDE
+
+        # Keep three consecutive hops on disk only. The third fails to
+        # read, so only the overlap from the second should be needed.
+        worker, backend, reference = self._check_whole_track_replay(frames=(_FINALIZED_HOPS + 4) * HOP)
+        disk = worker._finalized_hops.disk
+        failed_body = disk.find(3 * HOP).slot * _BODY_STRIDE
+        preadv = os.preadv
+        reads = []
+
+        def short_read(fd, buffers, offset):
+            if fd == disk.fd:
+                if offset == failed_body:
+                    return 0
+                if offset >= _REPLAY_SLOTS * _BODY_STRIDE:
+                    reads.append(sum(len(buffer) for buffer in buffers))
+            return preadv(fd, buffers, offset)
+
+        with patch("tools.stems.worker.os.preadv", new=short_read):
+            generation = worker.seek(HOP)
+            for expected in reference[1:]:
+                chunk = self.event(worker, "chunk", generation)
+                self.assertEqual(hashlib.sha256(chunk["samples"].tobytes()).digest(), expected)
+            self.event(worker, "complete", generation)
+        self.assertEqual(backend.calls, len(reference) + 1)
+        self.assertEqual(sum(reads), _TAIL_STRIDE)
+
     def test_whole_track_replay_uses_distinct_disk_and_memory_hops(self):
         self._check_whole_track_replay()
 
@@ -1807,14 +1836,75 @@ class WorkerTest(unittest.TestCase):
         # should leave room for hop 25 without displacing hop 1 on disk.
         self._check_whole_track_replay(seek=26 * HOP + OVERLAP + 8, skipped=12)
 
-    def _check_whole_track_replay(self, *, seek=None, skipped=0):
-        from tools.stems.worker import _FINALIZED_HOPS, _REPLAY_SLOTS
+    def test_rewind_keeps_the_last_partial_hop_in_the_overlap_space(self):
+        self._check_whole_track_replay(tail_frames=OVERLAP)
 
-        # The opening has its own slot. Fill the entire remaining capacity,
-        # with a partial final hop so the last cached sample also matters.
-        count = 1 + _REPLAY_SLOTS + _FINALIZED_HOPS
+    def test_rewind_fills_the_last_gap_and_recovers_a_missing_disk_successor(self):
+        worker, backend, reference = self._check_whole_track_replay(
+            seek=18 * HOP + 17, skipped=3, tail_frames=OVERLAP)
+
+        # The full replay can omit the tail of hop 17 while hop 18 is on
+        # disk. Losing that copy must not change the overlap on playback.
+        disk = worker._finalized_hops.disk
+        with worker._condition:
+            entry = disk.find(18 * HOP)
+            self.assertIsNotNone(entry)
+            disk.forget(entry)
+        replay = worker.seek(17 * HOP)
+        for index in range(17, len(reference)):
+            chunk = self.event(worker, "chunk", replay)
+            self.assertEqual(hashlib.sha256(chunk["samples"].tobytes()).digest(), reference[index])
+        self.event(worker, "complete", replay)
+        self.assertEqual(backend.calls, len(reference) + 2)
+
+    def test_longer_rewind_reconstructs_a_missing_compact_successor(self):
+        # Play 4:30. A full rewind fits only when adjacent disk hops
+        # share the space otherwise reserved for their overlap tails.
+        worker, backend, reference = self._check_whole_track_replay(frames=270 * RATE)
+        disk = worker._finalized_hops.disk
+        with worker._condition:
+            self.assertIsNone(disk.find(HOP).tail_slot)
+            missing = disk.find(2 * HOP)
+            self.assertIsNotNone(missing)
+            disk.forget(missing)
+        generation = worker.seek(HOP)
+        for index in range(1, len(reference)):
+            chunk = self.event(worker, "chunk", generation)
+            self.assertEqual(hashlib.sha256(chunk["samples"].tobytes()).digest(), reference[index])
+        self.event(worker, "complete", generation)
+        self.assertEqual(backend.calls, len(reference) + 2)
+
+    def test_full_rewind_recovers_a_lost_opening_overlap(self):
+        worker, backend, reference = self._check_whole_track_replay(frames=48 * HOP)
+        disk = worker._finalized_hops.disk
+        # The opening body remains pinned. Losing its saved successor
+        # requires the opening overlap again for this interior cue.
+        with worker._condition:
+            disk.forget(disk.find(HOP))
+        replay = worker.seek(HOP)
+        for expected in reference[1:]:
+            chunk = self.event(worker, "chunk", replay)
+            self.assertEqual(hashlib.sha256(chunk["samples"].tobytes()).digest(), expected)
+        self.event(worker, "complete", replay)
+        self.assertEqual(backend.calls, len(reference) + 2)
+
+    def test_rewind_keeps_the_suffix_after_overlap_preroll_at_capacity(self):
+        # The seek uses hop 14 for overlap only. It still has a weighted
+        # body while the remaining track fills the cache. Replaying that
+        # hop must leave the entire suffix available for the next rewind.
+        self._check_whole_track_replay(frames=47 * HOP + OVERLAP, seek=15 * HOP + 17)
+
+    def _check_whole_track_replay(self, *, seek=None, skipped=0, tail_frames=None, frames=None):
+        from tools.stems.worker import _FINALIZED_HOPS, _REPLAY_SLOTS, REPLAY_DISK_BYTES
+
+        # The opening has its own slot. Finish just short of the last full
+        # hop or append a short final hop in the unused overlap space.
+        if frames is None:
+            frames = (1 + _REPLAY_SLOTS + _FINALIZED_HOPS) * HOP
+            frames += tail_frames if tail_frames is not None else -13
+        count = (frames + HOP - 1) // HOP
         raw = self.root / "whole-track.f32"
-        np.resize(self.audio, (count * HOP - 13, CHANNELS)).astype("<f4").tofile(raw)
+        np.resize(self.audio, (frames, CHANNELS)).astype("<f4").tofile(raw)
         worker, backend = self.worker(max_ready=1, _finalized_replay=True, _replay_directory=self.root)
 
         def play(generation):
@@ -1849,8 +1939,11 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(play(worker.seek(0)), reference)
         self.assertEqual(backend.calls, count)
         with worker._condition:
-            self.assertLessEqual(len(disk.entries), _REPLAY_SLOTS)
+            if frames <= (1 + _REPLAY_SLOTS + _FINALIZED_HOPS) * HOP + OVERLAP:
+                self.assertLessEqual(len(disk.entries), _REPLAY_SLOTS)
+            self.assertLessEqual(os.fstat(disk.fd).st_size, REPLAY_DISK_BYTES)
             self.assertLessEqual(worker._replay_cache_bytes_locked(), _CACHE_PCM_BYTES)
+        return worker, backend, reference
 
     def test_interior_rewind_keeps_the_repeated_cue_and_archived_suffix(self):
         from tools.stems.worker import _REPLAY_SLOTS
@@ -2299,6 +2392,12 @@ class WorkerTest(unittest.TestCase):
             self.assertLessEqual(len(worker._weighted_windows), capacity)
 
     def test_cached_rewind_keeps_inflight_successor_of_first_gap_with_full_cache(self):
+        self._check_rewind_gap(0)
+
+    def test_cold_rewind_keeps_cached_suffix_after_inflight_successor(self):
+        self._check_rewind_gap(HOP)
+
+    def _check_rewind_gap(self, start):
         count = _SEEK_CACHE_WINDOWS + 3
         raw = self.root / "rewind-gap.f32"
         fixture(self.root / "rewind-gap.wav", count * HOP).astype("<f4").tofile(raw)
@@ -2321,19 +2420,23 @@ class WorkerTest(unittest.TestCase):
         forward = worker.seek(2 * HOP + OVERLAP)
         pending = self.event(worker, "started", forward)
         self.assertEqual(pending["window_start_frame"], 2 * HOP)
-        rewind = worker.seek(0)
-        opening = self.event(worker, "chunk", rewind)
-        self.assertTrue(opening["inference_reused"])
+        rewind = worker.seek(start)
+        chunks = []
+        if start == 0:
+            chunks.append(self.event(worker, "chunk", rewind))
+            self.assertTrue(chunks[0]["inference_reused"])
         backend.release(count)
-        chunks = [opening, *self.collect(worker, rewind)]
-        self.assertEqual(chunks[2]["request_id"], pending["request_id"])
+        chunks.extend(self.collect(worker, rewind))
+        self.assertEqual(chunks[2 - start // HOP]["request_id"], pending["request_id"])
         self.assertEqual(backend.calls, count)
         with worker._condition:
             self.assertLessEqual(worker._replay_cache_bytes_locked(), _CACHE_PCM_BYTES)
 
         reference, _ = self.worker(max_ready=1)
         linear = reference.load_f32(raw)
-        self.assertEqual(len(chunks), count)
+        if start:
+            self.event(reference, "chunk", linear)
+        self.assertEqual(len(chunks), count - start // HOP)
         for chunk in chunks:
             expected = self.event(reference, "chunk", linear)
             np.testing.assert_array_equal(chunk["samples"], expected["samples"])
