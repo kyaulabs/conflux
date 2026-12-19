@@ -186,8 +186,10 @@ public:
     std::uint64_t received(std::size_t channel) const { return received_[channel].load(); }
     std::uint64_t zerosAfterSignal(std::size_t channel) const { return zerosAfterSignal_[channel].load(); }
     std::uint64_t unreadableAfterSignal(std::size_t channel) const { return unreadableAfterSignal_[channel].load(); }
+    std::uint64_t clockBreaks() const { return clockBreaks_.load(); }
     bool continuousAfterSignal() const
     {
+        if (clockBreaks()) return false;
         for (std::size_t channel = 0; channel < channels_; ++channel)
             if (zerosAfterSignal(channel) || unreadableAfterSignal(channel)) return false;
         return true;
@@ -206,11 +208,15 @@ public:
         if (previous & validationActive)
             wait([this] { return !(validationState_.load(std::memory_order_acquire) & validationActive); },
                  "Private receiver validation did not finish before the route change");
+        // The previous callback has retired. A deliberate disarmed interval
+        // between routes must not count as missing audio on the new route.
+        nextPosition_.reset();
     }
     void saveOperands(const std::filesystem::path& path) const
     {
         std::ofstream output(path);
-        output << "{\"wrong_nonzero_samples\":" << wrong() << ",\"channels\":[";
+        output << "{\"wrong_nonzero_samples\":" << wrong() << ",\"receiver_clock_breaks\":" << clockBreaks()
+               << ",\"channels\":[";
         for (std::size_t channel = 0; channel < channels_; ++channel) {
             if (channel) output << ',';
             const auto bits = firstWrongBits_[channel].load(std::memory_order_acquire);
@@ -229,14 +235,22 @@ public:
         output << "]}\n";
     }
 private:
+    using Position = std::pair<std::uint32_t, std::uint64_t>;
+    static Position receiverPosition(const spa_io_clock& clock) noexcept
+    {
+        return {std::atomic_ref<const std::uint32_t>(clock.id).load(std::memory_order_relaxed),
+                std::atomic_ref<const std::uint64_t>(clock.position).load(std::memory_order_relaxed)};
+    }
     static void process(void* data, spa_io_position* position) noexcept
     {
         auto& self = *static_cast<Sink*>(data);
         if (!position || !position->clock.duration || position->clock.duration > 65536) return;
         const auto frames = std::uint32_t(position->clock.duration);
+        const auto entry = receiverPosition(position->clock);
         auto expected = validationArmed;
         const bool validate = self.validationState_.compare_exchange_strong(
             expected, validationArmed | validationActive, std::memory_order_acquire, std::memory_order_relaxed);
+        bool signal = false;
         for (std::size_t channel = 0; channel < self.channels_; ++channel) {
             auto* port = self.ports_[channel];
             auto* buffer = pw_filter_dequeue_buffer(port);
@@ -263,7 +277,7 @@ private:
                     // One immutable bounded operand per channel. Publish its
                     // metadata before bits; the receiver is the sole writer.
                     if (!self.firstWrongBits_[channel].load(std::memory_order_relaxed)) {
-                        self.firstWrongPosition_[channel].store(position->clock.position, std::memory_order_relaxed);
+                        self.firstWrongPosition_[channel].store(entry.second, std::memory_order_relaxed);
                         self.firstWrongQuantum_[channel].store(frames, std::memory_order_relaxed);
                         self.firstWrongIndex_[channel].store(frame, std::memory_order_relaxed);
                         const auto bits = (std::uint64_t(std::bit_cast<std::uint32_t>(self.expected_[channel])) << 32) |
@@ -279,6 +293,7 @@ private:
             self.zerosAfterSignal_[channel].fetch_add(zeros, std::memory_order_relaxed);
             self.received_[channel].fetch_add(nonzero, std::memory_order_release);
             if (nonzero) {
+                signal = true;
                 const auto now = std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
                 const auto previous = self.lastSignalNs_[channel].load(std::memory_order_relaxed);
@@ -288,7 +303,16 @@ private:
                 self.lastSignalNs_[channel].store(now, std::memory_order_relaxed);
             }
         }
-        if (validate) self.validationState_.fetch_and(validationArmed, std::memory_order_release);
+        if (validate) {
+            // Constant samples alone cannot expose an omitted or repeated
+            // callback. All channels share this fixed-rate graph clock.
+            if (signal || self.nextPosition_) {
+                if ((self.nextPosition_ && *self.nextPosition_ != entry) || receiverPosition(position->clock) != entry)
+                    self.clockBreaks_.fetch_add(1, std::memory_order_relaxed);
+                self.nextPosition_ = Position{entry.first, entry.second + frames};
+            }
+            self.validationState_.fetch_and(validationArmed, std::memory_order_release);
+        }
     }
     static const pw_filter_events& events()
     {
@@ -304,6 +328,8 @@ private:
         lastSignalNs_{}, maxSignalGapNs_{};
     std::array<std::atomic<std::uint64_t>, 4> firstWrongBits_{}, firstWrongPosition_{};
     std::array<std::atomic<std::uint32_t>, 4> firstWrongQuantum_{}, firstWrongIndex_{};
+    std::optional<Position> nextPosition_;
+    std::atomic<std::uint64_t> clockBreaks_{0};
     std::atomic<std::uint64_t> wrong_{0};
     static constexpr std::uint32_t validationArmed = 1, validationActive = 2;
     std::atomic<std::uint32_t> validationState_{0};
@@ -459,6 +485,8 @@ ScenarioResult runTopology(const std::filesystem::path& directory, bool twoDevic
     std::this_thread::sleep_for(20ms);
     verifyRecording(path, recorded);
     require(session.routingSnapshot().cueReady, label + ": independent cue route is ready");
+    require(!executionDeadlineGate || (master.continuousAfterSignal() && (!cue || cue->continuousAfterSignal())),
+            label + ": receiver clocks and samples remain continuous during steady recording");
     if (cue) {
         LiveSession::State observedState{};
         const auto lateDeadline = sessionStarted + 8s;
@@ -476,7 +504,20 @@ ScenarioResult runTopology(const std::filesystem::path& directory, bool twoDevic
                 throw std::runtime_error("Did not reach 5.2 seconds of rendered private playback before cue removal");
             std::this_thread::sleep_for(5ms);
         }
+        // A stopped receiver leaves its last good samples and clock intact.
+        // Require fresh stereo from both sinks after the startup deadline.
+        const std::array lastMaster{master.received(0), master.received(1)};
+        const std::array lastCue{cue->received(0), cue->received(1)};
+        wait([&] {
+            return master.received(0) > lastMaster[0] && master.received(1) > lastMaster[1] &&
+                   cue->received(0) > lastCue[0] && cue->received(1) > lastCue[1];
+        }, "Expected fresh stereo master and cue samples before cue removal");
+        cue->validateSamples(false);
+        cue->saveOperands(diagnosticDirectory / "before-removal-cue-receiver.json");
+        master.saveOperands(diagnosticDirectory / "before-removal-master-receiver.json");
         require(master.wrong() == 0 && !cue->wrong(), label + ": exact private master/cue playback continues past the startup deadline");
+        require(!executionDeadlineGate || (master.continuousAfterSignal() && cue->continuousAfterSignal()),
+                label + ": both receivers remain continuous until cue removal");
         const std::array before{master.received(0), master.received(1)};
         const std::array zerosBefore{master.zerosAfterSignal(0), master.zerosAfterSignal(1)};
         const std::array gapsBefore{master.maxSignalCallbackGapNs(0), master.maxSignalCallbackGapNs(1)};
@@ -585,7 +626,6 @@ ScenarioResult runTopology(const std::filesystem::path& directory, bool twoDevic
         require(true, label + ": cue removal fails closed and master recovers with exact advancing samples");
     }
     master.validateSamples(false);
-    if (cue) cue->validateSamples(false);
     session.stop();
     const auto final = session.stoppedState();
     require(final.outputFrame > 0 && final.sourceFrame[0] == final.outputFrame && final.sourceFrame[1] == final.outputFrame,
@@ -887,6 +927,7 @@ HandoffResult runSourceHandoff(const std::filesystem::path& directory, std::span
             "source-handoff: continuous recording drains without overflow/storage failure");
         verifyRecording(path, result.recorded);
         observe();
+        master.validateSamples(false);
         result.zeroSamples = {master.zerosAfterSignal(0), master.zerosAfterSignal(1)};
         result.maxSignalGapNs = {master.maxSignalCallbackGapNs(0), master.maxSignalCallbackGapNs(1)};
         result.wrongSamples = master.wrong();
@@ -898,8 +939,8 @@ HandoffResult runSourceHandoff(const std::filesystem::path& directory, std::span
                 std::to_string(result.wrongSamples) + ", zeros=[" + std::to_string(result.zeroSamples[0]) + "," +
                 std::to_string(result.zeroSamples[1]) + "], unreadable=[" +
                 std::to_string(master.unreadableAfterSignal(0)) + "," +
-                std::to_string(master.unreadableAfterSignal(1)) + "])");
-        master.validateSamples(false);
+                std::to_string(master.unreadableAfterSignal(1)) + "], receiver clock breaks=" +
+                std::to_string(master.clockBreaks()) + ")");
         session.stop();
         const auto final = session.stoppedState();
         result.frames = final.outputFrame; result.callbacks = final.callbacks;
@@ -1953,10 +1994,10 @@ void runLiveOwnerDetach(const std::filesystem::path& directory, bool awaitInstal
         }
         // Deliberately do not collect completion. Immediate detach may race
         // installation; both branches must preserve all three exact owners.
-        wrong = master.wrong(); zeros = {master.zerosAfterSignal(0), master.zerosAfterSignal(1)};
-        require(!wrong && (!executionDeadlineGate || (!zeros[0] && !zeros[1])),
-                label + ": nonzero receiver samples exact and zero gate follows execution mode");
         master.validateSamples(false); // Expected output stop is outside the receiver gate.
+        wrong = master.wrong(); zeros = {master.zerosAfterSignal(0), master.zerosAfterSignal(1)};
+        require(!wrong && (!executionDeadlineGate || master.continuousAfterSignal()),
+                label + ": steady receiver samples exact and delivery gate follows execution mode");
         auto stopped = session.stopAndTakePlaybacks();
         returned = true;
         state = session.stoppedState();
@@ -2016,10 +2057,10 @@ void runLiveOwnerDetach(const std::filesystem::path& directory, bool awaitInstal
                     recorder->acceptedFrames() >= beforeResumeRecording + 2048 &&
                     master.received(0) >= resumeReceived[0] + 1024 && master.received(1) >= resumeReceived[1] + 1024;
             }, "Rebuilt owner and retained writer did not resume steady frames");
-            wrong = master.wrong(); zeros = {master.zerosAfterSignal(0), master.zerosAfterSignal(1)};
-            require(!wrong && (!executionDeadlineGate || (!zeros[0] && !zeros[1])),
-                    label + ": rebuilt steady receiver windows preserve exact values and the selected zero gate");
             master.validateSamples(false);
+            wrong = master.wrong(); zeros = {master.zerosAfterSignal(0), master.zerosAfterSignal(1)};
+            require(!wrong && (!executionDeadlineGate || master.continuousAfterSignal()),
+                    label + ": rebuilt steady receiver windows preserve exact values and the selected delivery gate");
             rebuiltOwners = rebuilt.stopAndTakePlaybacks();
             resumed = rebuilt.stoppedState();
             require(rebuiltOwners.active[0].get() == oldIdentity && rebuiltOwners.active[1].get() == peerIdentity &&
@@ -2314,7 +2355,7 @@ void runAvailabilityChange(const std::filesystem::path& directory, RouteReportin
     require(unavailableChannels(session.routingSnapshot(), cue.name()) == 0 && session.routingSnapshot().cueReady,
         "Changing the active parameter to another available route keeps cue active");
     const auto before=recorder.acceptedFrames();
-    const auto beforeMaster=master.received(0);
+    const std::array beforeMaster{master.received(0), master.received(1)};
     device.set(true,false,1);
     try {
         wait([&] { return unavailableChannels(session.routingSnapshot(), cue.name()) == 2; },
@@ -2331,7 +2372,8 @@ void runAvailabilityChange(const std::filesystem::path& directory, RouteReportin
                             std::pair{currentPair.right,routing.cue->right}}) {
         require(conflux::audio::samePortIdentity(pair.first,pair.second), "Cue port keeps its exact global ID and serial");
     }
-    require(recorder.acceptedFrames()>before+4096 && master.received(0)>beforeMaster+4096 && master.wrong()==0,
+    require(recorder.acceptedFrames() > before + 4096 && master.received(0) > beforeMaster[0] + 4096 &&
+            master.received(1) > beforeMaster[1] + 4096 && master.wrong() == 0,
         "Master and recorder keep receiving samples during cue route loss");
     require(!unavailable.cueReady && unavailable.cueStatus == CueRouteStatus::MissingEndpoint,
         "A device availability change without port removal mutes both cue links");
@@ -2352,11 +2394,22 @@ void runAvailabilityChange(const std::filesystem::path& directory, RouteReportin
     // while disarmed so that only gaps in the restored stream count here.
     const std::array zerosBefore{cue.zerosAfterSignal(0), cue.zerosAfterSignal(1)};
     const std::array unreadableBefore{cue.unreadableAfterSignal(0), cue.unreadableAfterSignal(1)};
+    const auto breaksBefore = cue.clockBreaks();
+    const std::array masterAtRestore{master.received(0), master.received(1)};
     cue.validateSamples(true);
-    wait([&] { return cue.received(0) > silenceAt[0] + 4096 && cue.received(1) > silenceAt[1] + 4096; },
-        "Reselection did not restore usable stereo cue PCM");
+    wait([&] {
+        return cue.received(0) > silenceAt[0] + 4096 && cue.received(1) > silenceAt[1] + 4096 &&
+               master.received(0) > masterAtRestore[0] + 4096 && master.received(1) > masterAtRestore[1] + 4096;
+    }, "Expected fresh stereo master and cue PCM after reselection");
     cue.validateSamples(false);
+    master.validateSamples(false);
+    master.saveOperands(diagnosticDirectory / (file.stem().string() + "-master-receiver.json"));
+    cue.saveOperands(diagnosticDirectory / (file.stem().string() + "-cue-receiver.json"));
     require(cue.wrong()==0 && master.wrong()==0, "Restored cue and continuing master nonzero samples are exact");
+    require(!executionDeadlineGate || master.continuousAfterSignal(),
+        "Master receiver remains continuous through cue loss and reselection");
+    const auto breaks = cue.clockBreaks() - breaksBefore;
+    require(!executionDeadlineGate || !breaks, "Restored cue receiver clock breaks " + std::to_string(breaks));
     for (std::size_t channel = 0; channel < 2; ++channel) {
         const auto zeros = cue.zerosAfterSignal(channel) - zerosBefore[channel];
         const auto unreadable = cue.unreadableAfterSignal(channel) - unreadableBefore[channel];
