@@ -351,6 +351,9 @@ std::unique_ptr<PreparedTempoSource> PreparedPlayback::makeLiveTempoSource()
         [](void* context) noexcept {
             auto& owner = *static_cast<PreparedPlayback*>(context);
             owner.live_->setActive(owner.live_->tempoRenderActive.load(std::memory_order_relaxed));
+        }, false, false,
+        [](const void* context, std::uint64_t generation) noexcept {
+            return !static_cast<const PreparedPlayback*>(context)->live_->tempoReserveReady(generation);
         }});
 }
 
@@ -1127,32 +1130,43 @@ AudioReadResult PreparedPlayback::readUnmixedLive(std::uint64_t generation, std:
         const bool prefilling = live_->demand.waitSerial &&
             live_->tempoPrefillGeneration.load(std::memory_order_relaxed) == live_->tempoInputGeneration &&
             live_->tempoPrefillWait.load(std::memory_order_relaxed) == live_->demand.waitSerial;
-        // An ungranted reserve belongs to its original seek target. A repeat
-        // at the same target can reuse it. A different target owns a new wait.
-        const bool newReserve = prefilling && frame != live_->demand.cursor &&
-            live_->grant.load(std::memory_order_acquire) < live_->demand.waitSerial;
         const auto previousOpeningEnd = live_->tempoOpeningReplayEnd;
         const bool pendingSuffix = previousOpeningEnd && live_->demand.waitSerial &&
             live_->demand.cursor == previousOpeningEnd;
         // The empty history at a pending suffix has no cached lead-in.
         // A direct seek there must qualify for the normal reserve.
-        const bool retained = !newReserve && live_->tempoHistoryValid &&
+        const bool retained = live_->tempoHistoryValid &&
             frame >= live_->tempoHistoryFirst && frame <= live_->tempoHistoryEnd &&
             !(pendingSuffix && frame == previousOpeningEnd);
-        live_->tempoOpeningReplayEnd = 0;
-        if (retained) {
-            if (prefilling) live_->tempoPrefillGeneration.store(generation, std::memory_order_release);
+        const auto openingEnd = live_->tempoOpeningEnd.load(std::memory_order_acquire);
+        const bool openingSuffix = frame < openingEnd && openingEnd - frame >= liveReserveFrames;
+        // The opening and retained inputs may meet even after the bank
+        // has consumed the suffix. Never bridge a hole or an ungranted wait.
+        const bool joined = !retained && !live_->demand.waitSerial && live_->tempoHistoryValid &&
+            frame < openingEnd && live_->tempoHistoryFirst <= openingEnd &&
+            live_->tempoHistoryEnd >= Recovery::requiredEnd(openingEnd, frames_, openingSuffix);
+        live_->tempoOpeningReplayEnd = joined ? openingEnd : 0;
+        if (retained || joined) {
+            if (prefilling) {
+                // The retained samples are contiguous with the bank. A moved
+                // target still needs its own grant, even if the old one raced us.
+                if (frame != live_->demand.cursor) {
+                    if (!live_->closeGate()) return {0,true};
+                    live_->demand.cursor = frame;
+                    live_->publishDemand();
+                    live_->tempoPrefillWait.store(live_->demand.waitSerial, std::memory_order_relaxed);
+                }
+                live_->tempoPrefillGeneration.store(generation, std::memory_order_release);
+            }
         } else {
             auto resume = frame;
             // Keep the primed bank on first activation at its current cursor.
             if (live_->tempoInputGeneration || frame != live_->demand.cursor) {
-                const auto openingEnd = live_->tempoOpeningEnd.load(std::memory_order_acquire);
                 if (frame < openingEnd) {
                     live_->tempoOpeningReplayEnd = openingEnd;
                     resume = openingEnd;
                 }
                 if (resume < frames_) {
-                    const bool openingSuffix = resume - frame >= liveReserveFrames;
                     if (pendingSuffix && resume == previousOpeningEnd && bank_->canRebindAt(resume)) {
                         // Reuse the untouched raw suffix. If the cached lead-in
                         // changed, a new wait prevents an old grant from opening it.
@@ -1161,10 +1175,12 @@ AudioReadResult PreparedPlayback::readUnmixedLive(std::uint64_t generation, std:
                             live_->publishDemand();
                         }
                     } else {
-                        // A forward jump into the cached opening needs the raw
-                        // bank at the end of the opening, not at the seek point.
-                        const bool forward = frame > live_->demand.cursor;
-                        if (newReserve || (resume != frame && !forward) || !retainBufferedLiveInput(resume))
+                        // Even on a rewind, the cached opening can carry the
+                        // playhead forward to a suffix still in the raw bank.
+                        // During prefill the demand stays at the seek target
+                        // while the bank advances to the end of input history.
+                        const auto cursor = prefilling ? live_->tempoHistoryEnd : live_->demand.cursor;
+                        if (!retainBufferedLiveInput(cursor, resume, openingSuffix))
                             seekLiveInput(resume, openingSuffix);
                     }
                     if (resume == frame && live_->demand.waitSerial && !live_->code()) {
@@ -1249,22 +1265,22 @@ void PreparedPlayback::seekLive(std::uint64_t frame, bool retainBuffered) noexce
             primeError_.store(tempoSource_->errorCode() ? tempoSource_->errorCode() : EIO, std::memory_order_relaxed);
         return;
     }
-    if (retainBuffered && retainBufferedLiveInput(frame)) return;
+    if (retainBuffered && retainBufferedLiveInput(live_->demand.cursor, frame)) return;
     livePrimeEpoch_ = 0;
     seekLiveInput(frame);
 }
 
-bool PreparedPlayback::retainBufferedLiveInput(std::uint64_t frame) noexcept
+bool PreparedPlayback::retainBufferedLiveInput(std::uint64_t cursor, std::uint64_t frame,
+                                                bool openingSuffix) noexcept
 {
     if (live_->code() || live_->stopping.load(std::memory_order_relaxed) ||
-        !bank_->canRebindAt(live_->demand.cursor)) return false;
+        !bank_->canRebindAt(cursor)) return false;
     const auto bufferedEnd = live_->buffer.advanceToBufferedFrame(frame);
     if (!bufferedEnd || !bank_->advanceInputCursor(frame)) return false;
     live_->demand.cursor = frame;
-    const auto neededEnd = frame + std::min(liveReserveFrames, frames_ - frame);
-    if (bufferedEnd >= neededEnd) {
+    if (bufferedEnd >= Recovery::requiredEnd(frame, frames_, false)) {
         (void)live_->openGate();
-    } else if (live_->closeGate()) {
+    } else if (live_->closeGate(openingSuffix)) {
         // The old epoch can top up this reserve from its existing
         // output boundary once the skipped slots become available.
         live_->publishDemand();

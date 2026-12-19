@@ -91,11 +91,11 @@ AudioReadResult read(AudioSource source, double& cursor, std::span<float> output
 }
 void cachedOpeningPlaysWhileTheLiveSuffixIsBlocked()
 {
-    // Reach EOF past both the opening reserve and the recent-history window.
+    // Leave a one-frame gap between the opening and the retained history at EOF.
     // Longer tracks add DSP work without exercising a different replay path.
-    constexpr auto sourceFrames = PreparedPlayback::liveReserveFrames + PreparedPlayback::liveTempoHistoryFrames;
+    constexpr auto sourceFrames = PreparedPlayback::liveReserveFrames + PreparedPlayback::liveTempoHistoryFrames + 1;
+    constexpr auto suffixLead = 4 * LiveStemBuffer::blockFrames;
     const auto openDeck = [&](std::uint64_t id, const std::shared_ptr<Control>& control) {
-        control->allowance.store(sourceFrames);
         auto owner = PreparedPlayback::makeLive(id, sourceFrames, producer(control, sourceFrames));
         require(owner->prime(0, std::chrono::seconds(4)), "Opening replay fixture did not prime");
         const auto source = owner->sourceRef();
@@ -105,9 +105,10 @@ void cachedOpeningPlaysWhileTheLiveSuffixIsBlocked()
         source.setRenderActive(source.context, true);
         return owner;
     };
-    const auto capture = [&](AudioSource source, Control& control, bool replay) {
+    const auto capture = [&](AudioSource source, Control& control, bool replay, std::uint64_t keptEpoch = 0) {
         constexpr std::size_t protectedFrames = 4 * 48000;
-        constexpr auto suffixLead = 4 * LiveStemBuffer::blockFrames;
+        // The producer allowance is relative to the start of the current request.
+        const auto partial = keptEpoch ? PreparedPlayback::liveReserveFrames + suffixLead : suffixLead;
         // The opening's time-stretched output is shorter than its raw frame
         // count at +6%. Require enough audio to cross into the first packets.
         constexpr auto handoffFrames = PreparedPlayback::liveReserveFrames * 100 / 106 + 8192;
@@ -123,18 +124,20 @@ void cachedOpeningPlaysWhileTheLiveSuffixIsBlocked()
                     "Opening replay lost its exact source clock");
             cursor = result.nominalPosition;
             pcm.insert(pcm.end(), block.begin(), block.begin() + result.frames * 2);
+            require(!keptEpoch || control.epoch.load() == keptEpoch,
+                    "Early replay discarded the buffered suffix and restarted the producer");
             if (replay && !control.allowance.load() && pcm.size() / 2 >= protectedFrames) {
                 require(control.target.load() == PreparedPlayback::liveReserveFrames,
                         "Opening replay did not start the live suffix at the cache boundary");
                 control.allowance.store(suffixLead);
             }
-            if (replay && control.allowance.load() == suffixLead && pcm.size() / 2 >= handoffFrames)
+            if (replay && control.allowance.load() == partial && pcm.size() / 2 >= handoffFrames)
                 control.allowance.store(sourceFrames);
             if (result.finished) break;
             if (result.frames) deadline = Clock::now() + std::chrono::seconds(8);
             require(Clock::now() < deadline, !replay ? "Opening first pass stopped making progress" :
                 !control.allowance.load() ? "Opening replay could not play four seconds with the suffix blocked" :
-                control.allowance.load() == suffixLead ? "Opening replay held ready suffix PCM until the full reserve" :
+                control.allowance.load() == partial ? "Opening replay held ready suffix PCM until the full reserve" :
                 "Opening replay did not finish after releasing the suffix");
             if (!result.frames) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -143,6 +146,7 @@ void cachedOpeningPlaysWhileTheLiveSuffixIsBlocked()
     };
 
     auto control = std::make_shared<Control>();
+    control->allowance.store(sourceFrames);
     auto owner = openDeck(5013, control);
     const auto source = owner->sourceRef();
     const auto openingEpoch = control->epoch.load();
@@ -150,10 +154,10 @@ void cachedOpeningPlaysWhileTheLiveSuffixIsBlocked()
             "Opening replay Master Tempo rejected");
     const auto original = capture(source, *control, false);
     require(control->epoch.load() == openingEpoch, "Opening Master Tempo discarded the primed bank");
-    const auto checkReplay = [&](AudioSource replaySource, Control& state) {
-        state.allowance.store(0);
+    const auto checkReplay = [&](AudioSource replaySource, Control& state, std::uint64_t keptEpoch = 0) {
+        if (!keptEpoch) state.allowance.store(0);
         replaySource.discontinuity(replaySource.context, 0);
-        const auto replayed = capture(replaySource, state, true);
+        const auto replayed = capture(replaySource, state, true, keptEpoch);
         require(original.size() == replayed.size() &&
                     !std::memcmp(original.data(), replayed.data(), original.size() * sizeof(float)),
                 "Opening replay changed the rendered stem solo");
@@ -163,6 +167,7 @@ void cachedOpeningPlaysWhileTheLiveSuffixIsBlocked()
     require(control->exited.load(), "Opening replay producer did not retire");
 
     auto unityControl = std::make_shared<Control>();
+    unityControl->allowance.store(PreparedPlayback::liveReserveFrames + suffixLead);
     auto unityOwner = openDeck(5014, unityControl);
     const auto unitySource = unityOwner->sourceRef();
     const auto primedEpoch = unityControl->epoch.load();
@@ -179,7 +184,8 @@ void cachedOpeningPlaysWhileTheLiveSuffixIsBlocked()
     read(unitySource, cursor, block);
     require(cursor > rawCursor && unityControl->epoch.load() == primedEpoch,
             "Master Tempo activation discarded the available unity stem input");
-    checkReplay(unitySource, *unityControl);
+    await([&] { return unityControl->published.load() == unityControl->allowance.load(); });
+    checkReplay(unitySource, *unityControl, primedEpoch);
     unityOwner->stop();
     require(unityControl->exited.load(), "Unity-to-tempo replay producer did not retire");
 }
@@ -261,6 +267,9 @@ void liveControls()
         for (std::size_t leaf = 0; leaf < 4; ++leaf) expected += double(sample(leaf, recent + f, c)) * gains[leaf];
         require(output[f * 2 + c] == float(expected), "Wrapped raw history returned stale or reordered PCM");
     }
+    // Consume the suffix beyond retained history so a rewind really needs new input.
+    while (cursor <= PreparedPlayback::liveReserveFrames + PreparedPlayback::liveTempoHistoryFrames)
+        read(source, cursor, output);
     source.discontinuity(source.context, 0); cursor = 0;
     read(source, cursor, output);
     // Cached audio can reach playback before the producer observes its new request.
@@ -284,7 +293,7 @@ void liveControls()
 void openingTempoEditRetainsPendingSuffix()
 {
     constexpr auto reserve = PreparedPlayback::liveReserveFrames;
-    constexpr auto sourceFrames = reserve + PreparedPlayback::liveTempoHistoryFrames;
+    constexpr auto sourceFrames = reserve + PreparedPlayback::liveTempoHistoryFrames + 1;
     constexpr auto replayStart = reserve / 4;
     constexpr auto partial = 2 * LiveStemBuffer::blockFrames;
     auto control = std::make_shared<Control>();
@@ -375,8 +384,8 @@ void repeatedProcessedSeekKeepsItsPendingGeneration()
 {
     constexpr auto reserve = PreparedPlayback::liveReserveFrames;
     constexpr auto target = reserve + 18000;
-    constexpr auto replacement = target + 8192;
     constexpr auto partial = 2 * LiveStemBuffer::blockFrames;
+    constexpr auto replacement = target + partial + 1; // Outside the pending raw range.
     auto control = std::make_shared<Control>();
     control->allowance.store(reserve);
     auto owner = PreparedPlayback::makeLive(5092, extent, producer(control));
@@ -453,10 +462,12 @@ void repeatedProcessedSeekKeepsItsPendingGeneration()
 
 void coldSeekRetainsItsAudibleReserve()
 {
-    constexpr auto target = PreparedPlayback::liveReserveFrames + 18000;
     constexpr auto replacement = extent - PreparedPlayback::liveReserveFrames + 123;
     constexpr auto required = PreparedPlayback::liveReserveFrames;
-    const auto collect = [&](bool fragmented) {
+    constexpr auto partial = PreparedPlayback::liveTempoHistoryFrames + 2 * LiveStemBuffer::blockFrames;
+    static_assert(replacement - partial > required);
+    const auto collect = [&](std::uint64_t advance) {
+        const auto target = replacement - advance;
         auto control = std::make_shared<Control>();
         control->allowance.store(required);
         auto owner = PreparedPlayback::makeLive(5091, extent, producer(control));
@@ -470,10 +481,10 @@ void coldSeekRetainsItsAudibleReserve()
             await([&] { return control->target.load() == frame; });
         };
         std::array<float, 512> output{};
-        if (fragmented) {
-            control->allowance.store(required / 2);
+        if (advance) {
+            control->allowance.store(partial);
             seek(target);
-            await([&] { return control->published.load() == target + required / 2; });
+            await([&] { return control->published.load() == target + partial; });
             const auto assertMuted = [&](std::uint64_t frame) {
                 const auto muted = source.read(source.context, frame, output);
                 require(!muted.failed && !muted.frames && muted.positionValid && muted.nominalPosition == double(frame),
@@ -484,20 +495,21 @@ void coldSeekRetainsItsAudibleReserve()
             source.setRenderActive(source.context, true);
             source.discontinuity(source.context, target);
             assertMuted(target);
-            // A new position inside the pending raw range needs its own reserve.
-            // The original seek must not grant the new target.
-            seek(target + 4096);
-            assertMuted(target + 4096);
-        }
-        // The replacement is within one reserve of EOF. It can open when
-        // the exact remaining frames arrive, including the one-frame tail.
-        control->allowance.store(fragmented ? extent - replacement - 1 : extent);
-        seek(replacement);
-        if (fragmented) {
-            await([&] { return control->published.load() == extent - 1; });
-            const auto muted = source.read(source.context, replacement, output);
-            require(!muted.failed && !muted.frames && muted.positionValid && muted.nominalPosition == double(replacement),
-                    "An obsolete seek or a partial tail opened the replacement reserve");
+            // Moving inside this partial reserve needs a new wait at the new
+            // position, but the original producer can still supply the tail.
+            const auto epoch = control->epoch.load();
+            source.discontinuity(source.context, replacement);
+            const auto start = control->observations.load();
+            await([&] {
+                assertMuted(replacement);
+                require(control->epoch.load() == epoch, "Retargeting a pending seek restarted the producer");
+                return control->observations.load() >= start + 32;
+            });
+            // Enough for the old target, one frame short at the replacement.
+            control->allowance.store(extent - target - 1);
+            await([&] { return control->epoch.load() != epoch || control->published.load() == extent - 1; });
+            require(control->epoch.load() == epoch, "Retargeting a pending seek restarted the producer");
+            assertMuted(replacement);
             // A restarted session must wait for the same reserve as the
             // render callback, even when processed audio is already queued.
             source.setRenderActive(source.context, false);
@@ -507,7 +519,11 @@ void coldSeekRetainsItsAudibleReserve()
             control->allowance.store(extent);
             require(owner->resumeForSession(double(replacement), std::chrono::seconds(4), {}) && !owner->errorCode(),
                     "A completed reserve could not resume the paused session");
+            require(control->epoch.load() == epoch, "Session resume restarted the pending producer");
             source.setRenderActive(source.context, true);
+        } else {
+            control->allowance.store(extent);
+            seek(replacement);
         }
         double cursor = replacement;
         std::vector<float> pcm;
@@ -518,9 +534,11 @@ void coldSeekRetainsItsAudibleReserve()
         require(cursor > replacement, "Released seek did not advance from its target");
         return pcm;
     };
-    const auto continuous = collect(false);
-    const auto fragmented = collect(true);
-    require(!fragmented.empty() && fragmented == continuous, "Cold seek changed PCM after releasing its reserve");
+    const auto continuous = collect(0);
+    // Exercise the DSP input history and the raw frames ahead of that history.
+    require(!continuous.empty() && collect(LiveStemBuffer::blockFrames) == continuous &&
+                collect(partial - 777) == continuous && collect(partial) == continuous,
+            "Retargeted seek changed PCM after releasing its reserve");
 }
 void bufferedForwardSeekKeepsTheProcessedReserve()
 {
@@ -576,11 +594,14 @@ void bufferedForwardSeekKeepsTheProcessedReserve()
             "Buffered seek mixed different Master Tempo audio than the fresh worker at the same position");
 }
 
-void forwardSeekIntoOpeningKeepsBufferedSuffix()
+void seekIntoOpeningKeepsBufferedSuffix()
 {
-    constexpr auto sourceFrames = PreparedPlayback::liveReserveFrames + 6 * LiveStemBuffer::blockFrames;
+    // Exactly adjacent at EOF. The opening and raw history cover the whole source.
+    constexpr auto sourceFrames = PreparedPlayback::liveReserveFrames + PreparedPlayback::liveTempoHistoryFrames;
     constexpr auto target = PreparedPlayback::liveReserveFrames - 22017;
-    const auto collect = [&](bool buffered) {
+    enum class Start { Cold, Forward, Rewind };
+    const auto collect = [&](Start mode) {
+        const bool buffered = mode != Start::Cold;
         const auto start = buffered ? 0 : target;
         auto control = std::make_shared<Control>();
         auto owner = PreparedPlayback::makeLive(5093, sourceFrames, producer(control, sourceFrames));
@@ -591,7 +612,25 @@ void forwardSeekIntoOpeningKeepsBufferedSuffix()
                 "Opening seek fixture rejected Master Tempo");
         std::array<float, 2048> output{};
         double cursor = start;
-        if (buffered) read(source, cursor, output);
+        if (mode == Start::Forward) {
+            // Free enough ring slots to publish the whole suffix before the jump.
+            while (cursor < PreparedPlayback::liveTempoHistoryFrames) read(source, cursor, output);
+        }
+        if (mode == Start::Rewind) {
+            // Bound stalls between blocks, as the first pass processes the full track.
+            bool finished = false;
+            while (!finished) {
+                await([&] {
+                    const auto result = source.read(source.context, std::uint64_t(cursor), output);
+                    require(!result.failed && result.positionValid && result.nominalPosition >= cursor,
+                            "Cannot play opening seek fixture to EOF");
+                    cursor = result.nominalPosition;
+                    finished = result.finished;
+                    return result.frames || finished;
+                });
+            }
+            require(cursor == sourceFrames, "Rewind fixture stopped short of EOF");
+        }
         await([&] { return control->published.load() == sourceFrames; });
         const auto epoch = control->epoch.load();
         if (buffered) {
@@ -613,7 +652,9 @@ void forwardSeekIntoOpeningKeepsBufferedSuffix()
         require(cursor == sourceFrames && !pcm.empty(), "Opening seek failed to play through EOF");
         return pcm;
     };
-    require(collect(false) == collect(true), "Opening seek changed audio across the buffered suffix");
+    const auto cold = collect(Start::Cold);
+    require(collect(Start::Forward) == cold, "Forward seek changed audio across the buffered suffix");
+    require(collect(Start::Rewind) == cold, "Rewind changed audio across the retained suffix");
 }
 
 void renderCommands()
@@ -1138,7 +1179,7 @@ int main(int argc, char** argv)
         }
         if (argc == 2 && std::string_view(argv[1]) == "--buffered-forward-seek") {
             bufferedForwardSeekKeepsTheProcessedReserve();
-            forwardSeekIntoOpeningKeepsBufferedSuffix();
+            seekIntoOpeningKeepsBufferedSuffix();
             return 0;
         }
         require(argc == 1, "Unknown live tempo test case");
@@ -1149,7 +1190,7 @@ int main(int argc, char** argv)
         repeatedProcessedSeekKeepsItsPendingGeneration();
         coldSeekRetainsItsAudibleReserve();
         bufferedForwardSeekKeepsTheProcessedReserve();
-        forwardSeekIntoOpeningKeepsBufferedSuffix();
+        seekIntoOpeningKeepsBufferedSuffix();
         renderCommands();
         preservesConfiguredRecovery();
         recoveryAtSelectedTempo();

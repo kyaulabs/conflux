@@ -13,6 +13,16 @@ LiveRecoveryPolicy::LiveRecoveryPolicy(std::uint64_t totalFrames) : totalFrames_
     if (!totalFrames) throw std::invalid_argument("Recovery requires exact nonempty geometry");
 }
 
+std::uint64_t LiveRecoveryPolicy::requiredEnd(std::uint64_t cursor, std::uint64_t totalFrames,
+                                              bool openingSuffix) noexcept
+{
+    // The cached opening has already primed Master Tempo. A short head start
+    // lets it process the contiguous suffix while the producer keeps filling it.
+    constexpr std::uint64_t openingSuffixFrames = 4 * LiveStemBuffer::blockFrames;
+    const auto reserve = openingSuffix ? openingSuffixFrames : reserveFrames;
+    return cursor + std::min(reserve, totalFrames - cursor);
+}
+
 LiveRecoveryPolicy::Decision LiveRecoveryPolicy::update(
     Demand demand, Coverage coverage, Clock::time_point now) noexcept
 {
@@ -21,12 +31,8 @@ LiveRecoveryPolicy::Decision LiveRecoveryPolicy::update(
         armedToken_ = 0;
         return {};
     }
-    // The cached opening has already primed Master Tempo. A short head start
-    // lets it process the contiguous suffix while the producer keeps filling it.
-    constexpr std::uint64_t openingSuffixFrames = 4 * LiveStemBuffer::blockFrames;
-    const auto reserve = demand.openingSuffix ? openingSuffixFrames : reserveFrames;
-    const auto requiredEnd = demand.cursor + std::min(reserve, totalFrames_ - demand.cursor);
-    const bool ready = coverage.epoch == demand.epoch && coverage.end >= requiredEnd;
+    const bool ready = coverage.epoch == demand.epoch &&
+        coverage.end >= requiredEnd(demand.cursor, totalFrames_, demand.openingSuffix);
     if (!demand.active) {
         armedToken_ = 0;
         return ready ? Decision{Decision::Kind::Grant, demand.token, demand.waitSerial} : Decision{};

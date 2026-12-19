@@ -40,7 +40,7 @@ public:
     PreparedTempoSource(std::span<const int> fds, std::uint64_t frames);
 
     // Borrow one/four aligned, raw, interleaved stereo leaves from a live input.
-    // Both callbacks run ONLY on this source's non-RT worker. They must return
+    // All callbacks run only on this source's non-RT worker. They must return
     // promptly; missing data is a zero-frame prefix, never inserted silence or
     // EOF. Every reported sample must be written and finite. The provider owns
     // its input cursor: a new nonzero generation starts at the requested frame;
@@ -63,6 +63,8 @@ public:
         // Approved recovery only. A full-range request publishes one immutable
         // processed period after warm-up and repeats it without worker reads.
         bool cacheLoop = false;
+        // A seek can prefill DSP before its raw playback reserve is granted.
+        bool (*reservePending)(const void*, std::uint64_t generation) noexcept = nullptr;
     };
     explicit PreparedTempoSource(StreamInput input);
     ~PreparedTempoSource();

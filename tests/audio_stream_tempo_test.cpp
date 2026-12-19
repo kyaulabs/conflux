@@ -178,20 +178,28 @@ void preparedStartup()
     require(!source.peekPrepared() && !input.wrongThread.load(),
             "Prepared startup borrowed stopped PCM or performed input on the render owner");
 }
-// A full queue must retain useful audio time even when R3 retrieves small
-// fragments. Freeze only the worker after prefill; consume 100 ms in ordinary
-// callback-sized reads, without allowing scheduling to refill the reserve.
-// Fully available input arrives in legal short reads, as at packet boundaries.
-void preparedDspReserve()
+// A full queue must retain useful audio time even when DSP returns small
+// fragments. Interrupt the input during startup, then freeze the worker
+// after prefill and consume the full reserve in callback-sized reads.
+void preparedDspReserve(bool keyLock)
 {
-    Input input; input.available.store(input.frames); input.maximumRead = 37;
-    PreparedTempoSource source(input.descriptor());
+    constexpr auto protectedFrames = PreparedTempoSource::slotCount * PreparedTempoSource::blockFrames;
+    Input input; input.available.store(protectedFrames); input.maximumRead = 37;
+    auto stream = input.descriptor();
+    stream.reservePending = [](const void* context, std::uint64_t) noexcept {
+        const auto& provider = *static_cast<const Input*>(context);
+        return provider.available.load() < provider.frames;
+    };
+    PreparedTempoSource source(stream);
     struct Resume { Input& input; ~Resume() { input.pauseWorker.store(false); } } resume{input};
-    require(source.request(0, 6., true), "Processed reserve request rejected");
+    require(source.request(0, 6., keyLock), "Processed reserve request rejected");
+    await([&] { return input.emptyReads.load() >= 3 || source.peekPrepared(); });
+    require(!source.peekPrepared() && source.nominalPosition() == 0.,
+            "An interrupted input qualified a short processed reserve");
+    input.available.store(input.frames);
     (void)preparedNext(source);
     input.pauseWorker.store(true);
     await([&] { return input.workerPaused.load(); });
-    constexpr std::size_t protectedFrames = 4800;
     std::size_t consumed = 0;
     while (consumed < protectedFrames) {
         const auto wanted = std::min<std::size_t>(256, protectedFrames-consumed);
@@ -199,7 +207,7 @@ void preparedDspReserve()
         while (copied < wanted) {
             const auto view = source.peekPrepared();
             require(bool(view) && view.frames && !view.errorCode && !view.terminal,
-                    "Full processed queue exhausted before 100 ms without worker refill");
+                    "An input gap left a partial startup block in the processed reserve");
             const auto count = std::min(wanted-copied, view.frames);
             for (std::size_t leaf=0; leaf<view.leafCount; ++leaf)
                 for (float value : view.leaves[leaf].first(count*2))
@@ -750,7 +758,8 @@ void dspReference()
 }
 int main()
 {
-    try { rawStemInput(); preparedStartup(); preparedDspReserve(); liveDspSteadyReserve(); readyPrefixAtLowReserve(0); readyPrefixAtLowReserve(1); readyPrefixAtLowReserve(2); preparedTerminal(); gaps(); outputRevisionAcrossGap(); seekAndCancel(); malformed(); finalPcmAndEofPublishedTogether(); boundedPrefetch(); dspReference(); immutableLoopReference(); completeRecoverySurvivesPausedWorker();
+    try { rawStemInput(); preparedStartup(); preparedDspReserve(true); preparedDspReserve(false);
+        liveDspSteadyReserve(); readyPrefixAtLowReserve(0); readyPrefixAtLowReserve(1); readyPrefixAtLowReserve(2); preparedTerminal(); gaps(); outputRevisionAcrossGap(); seekAndCancel(); malformed(); finalPcmAndEofPublishedTogether(); boundedPrefetch(); dspReference(); immutableLoopReference(); completeRecoverySurvivesPausedWorker();
         std::cout << "Streaming tempo gap, source-clock, generation, failure and real DSP checks passed\n"; return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
