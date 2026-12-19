@@ -734,9 +734,12 @@ private:
                             // Empty input is a temporary gap. Pending DSP output
                             // was still allowed to drain above; no EOF or source
                             // advance is synthesized while awaiting a raw prefix.
-                            // Expose the actual valid prefix before waiting for
-                            // more input; packing must not strand a short tail.
-                            if (!publishPartial()) continue;
+                            // While the seek gate is closed, keep packing this
+                            // slot instead of counting a fragment as a full block.
+                            // A playing deck still needs every available prefix.
+                            const bool waiting = stream_.reservePending &&
+                                stream_.reservePending(stream_.context, generation);
+                            if (!waiting && !publishPartial()) continue;
                             std::this_thread::sleep_for(std::chrono::milliseconds(2));
                             continue;
                         }

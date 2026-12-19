@@ -33,6 +33,10 @@ public:
         std::uint64_t token = 0, waitSerial = 0;
     };
 
+    // The same contiguous extent is required from already retained audio.
+    static std::uint64_t requiredEnd(std::uint64_t cursor, std::uint64_t totalFrames,
+                                     bool openingSuffix) noexcept;
+
     // Fixed positive exact output geometry, validated by the owner.
     explicit LiveRecoveryPolicy(std::uint64_t totalFrames);
     // Only the producer calls update, with a coherent validated demand matching
