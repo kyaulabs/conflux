@@ -1335,15 +1335,21 @@ private slots:
         ui_->window->contentItem()->polish(); ui_->window->update();
         QTRY_VERIFY(polished.count() > 0);
 
-        QStringList candidates{"libraryOpen", "audioSettingsOpen", "themeToggle",
-                               "masterGain", "cueGain", "crossfader"};
+        QStringList candidates{"libraryOpen", "audioSettingsOpen", "themeToggle"};
         for (int deck = 0; deck < 2; ++deck) {
             const auto prefix = QString("deck%1").arg(deck);
-            for (const auto* suffix : {"Browse", "BpmReference", "Cue", "Play", "Seek", "Jog",
-                                      "Tempo", "MasterTempo", "TempoReset", "LoopIn", "LoopOut",
-                                      "LoopToggle", "Gain", "CueSelect", "EqHI", "EqMID", "EqLOW"})
+            candidates << prefix + "Browse" << prefix + "HotCueDelete";
+            for (int pad = 0; pad < 8; ++pad) candidates << prefix + "HotCue" + QString::number(pad);
+            for (int stem = 0; stem < 4; ++stem)
+                candidates << prefix + "Stem" + QString::number(stem) + "Gain";
+            for (const auto* suffix : {"LoopIn", "LoopOut", "LoopToggle", "NextVocalEntry", "Cue", "Play", "Seek", "Jog",
+                                       "BpmReference", "Tempo", "MasterTempo", "TempoReset", "Gain"})
                 candidates.append(prefix + QString::fromLatin1(suffix));
         }
+        for (int deck = 0; deck < 2; ++deck)
+            for (const auto* suffix : {"EqHI", "EqMID", "EqLOW", "CueSelect"})
+                candidates << QString("deck%1").arg(deck) + QString::fromLatin1(suffix);
+        candidates << "masterGain" << "cueGain" << "crossfader" << "controlStatusOpen";
         for (const auto& name : candidates)
             QVERIFY2(ui_->item(name.toUtf8().constData()), qPrintable(name));
         const auto ownsFocus = [](QQuickItem* control, QQuickItem* focus) {
@@ -1353,8 +1359,13 @@ private slots:
         };
         QString failure;
         const auto walk = [&](QQuickItem* start, bool backwards) {
-            // Item order is deliberately unspecified. Require a bounded cycle,
-            // reachable enabled controls, and no hidden/disabled focus trap.
+            QStringList expected;
+            for (const auto& name : candidates) {
+                auto* control = ui_->item(name.toUtf8().constData());
+                if (control->isVisible() && control->isEnabled()) expected.append(name);
+            }
+            if (backwards) std::reverse(expected.begin(), expected.end());
+            std::rotate(expected.begin(), std::find(expected.begin(), expected.end(), start->objectName()), expected.end());
             QList<QQuickItem*> visited;
             QStringList reached;
             for (int step = 0; step < 128; ++step) {
@@ -1368,12 +1379,9 @@ private slots:
                         failure = "Keyboard traversal repeated before returning to its start";
                         return false;
                     }
-                    for (const auto& name : candidates) {
-                        auto* control = ui_->item(name.toUtf8().constData());
-                        if (control && control->isVisible() && control->isEnabled() && !reached.contains(name)) {
-                            failure = "Keyboard traversal missed " + name;
-                            return false;
-                        }
+                    if (reached != expected) {
+                        failure = "Expected " + expected.join(" > ") + "\nReached " + reached.join(" > ");
+                        return false;
                     }
                     return true;
                 }
@@ -1391,7 +1399,7 @@ private slots:
             failure = "Keyboard traversal exceeded its128-step bound";
             return false;
         };
-        for (int phase = 0; phase < 3; ++phase) {
+        for (int phase = 0; phase < 4; ++phase) {
             if (phase == 1) {
                 auto tempo = UiEndpoint::tempoState(true);
                 tempo["active"] = true; tempo["percent"] = 1.0;
@@ -1399,13 +1407,19 @@ private slots:
                 QTRY_VERIFY(ui_->item("deck0TempoReset")->isEnabled());
                 QTRY_VERIFY(ui_->item("deck1TempoReset")->isEnabled());
             } else if (phase == 2) {
+                ui_->endpoint.setOverviewStem(1, "drums");
+                ui_->endpoint.snapshotDeck(1, {{"nextVocalEntrySeconds", 3.5}});
+                QTRY_VERIFY(ui_->item("deck1NextVocalEntry")->isEnabled());
+                QVERIFY(ui_->item("deck1Stem0Gain")->isVisible());
+                QVERIFY(!ui_->item("deck1HotCue0")->isVisible());
+            } else if (phase == 3) {
                 ui_->endpoint.setReplacing(0, true);
                 for (const auto* name : {"deck0Play", "deck0Cue", "deck0Seek", "deck0Jog", "deck0Tempo", "deck0Gain"})
                     QTRY_VERIFY(!ui_->item(name)->isEnabled());
                 QVERIFY(ui_->item("deck1Play")->isEnabled());
                 QVERIFY(ui_->item("crossfader")->isEnabled());
             }
-            auto* start = ui_->item(phase == 2 ? "deck1Play" : "deck0Play");
+            auto* start = ui_->item(phase == 3 ? "deck1Play" : "deck0Play");
             start->forceActiveFocus();
             QTRY_VERIFY(start->hasActiveFocus());
             QVERIFY2(walk(start, false), qPrintable(failure));

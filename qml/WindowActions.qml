@@ -6,8 +6,10 @@ import "../brand/integration/qtquick" as Brand
 Row {
     id: controls
     required property var targetWindow
+    readonly property Item lastButton: buttons.itemAt(buttons.count - 1)
     spacing: 2
     Repeater {
+        id: buttons
         model: ["Minimize", "Maximize", "Close"]
         Button {
             required property string modelData

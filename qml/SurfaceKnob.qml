@@ -5,6 +5,7 @@ import "../brand/integration/qtquick" as Brand
 
 Item {
     id: root
+    readonly property Item tabTarget: dial
     property string caption: ""
     property color captionColor: Brand.ConfluxTheme.muted
     property string accessibleName: caption
