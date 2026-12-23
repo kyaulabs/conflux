@@ -6,6 +6,16 @@ import "../brand/integration/qtquick" as Brand
 
 Item {
     id: surface
+    function tabOrder() {
+        const items = [browseButton.tabTarget, loadButton.tabTarget, recoveryButton.tabTarget, deleteButton.tabTarget]
+        for (let i = 0; i < hotCuePads.count; ++i)
+            items.push(hotCuePads.itemAt(i).tabTarget)
+        for (let i = 0; i < stemSliders.count; ++i)
+            items.push(stemSliders.itemAt(i))
+        return items.concat([loopInButton.tabTarget, loopOutButton.tabTarget, loopToggleButton.tabTarget,
+                             vocalCue.tabTarget, cue.tabTarget, playButton.tabTarget, seek, jog, bpmReference,
+                             tempo, masterTempoButton.tabTarget, resetButton.tabTarget])
+    }
     readonly property bool atTrackEnd: Boolean(deck.loaded) && deck.durationSeconds > 0
         && deck.positionSeconds >= deck.durationSeconds && !deck.sourceReadError && !deck.buffering
         && !deck.cuePreview && !loop.active && !residentHold.active && !scratchState.active
@@ -799,6 +809,7 @@ Item {
         width: surface.sideWidth
         spacing: 7
         DeckButton {
+            id: browseButton
             focusColor: surface.deckColor
             anchors.horizontalCenter: parent.horizontalCenter
             width: 54
@@ -813,6 +824,7 @@ Item {
         }
         Label { anchors.horizontalCenter: parent.horizontalCenter; text: "BROWSE"; font.family: Brand.ConfluxTheme.displayFont; font.pixelSize: Brand.ConfluxTheme.textPixels(11); color: Brand.ConfluxTheme.text }
         DeckButton {
+            id: loadButton
             focusColor: surface.deckColor
             width: parent.width
             height: 44
@@ -821,6 +833,7 @@ Item {
             onClicked: surface.browseRequested(surface.deckIndex)
         }
         DeckButton {
+            id: recoveryButton
             focusColor: surface.deckColor
             width: parent.width
             height: 34
@@ -912,6 +925,7 @@ Item {
         visible: Boolean(surface.deck.loaded) && Boolean(surface.deck.stemBank)
         spacing: 5
         Repeater {
+            id: stemSliders
             model: ["DRUMS", "BASS", "OTHER", "VOCALS"]
             Slider {
                 id: stemLevel
@@ -1024,6 +1038,7 @@ Item {
         }
     }
     DeckButton {
+        id: deleteButton
         focusColor: surface.deckColor
         x: surface.width - surface.edge - width
         y: surface.hotCueTop - 22
@@ -1046,6 +1061,7 @@ Item {
         visible: !Boolean(surface.deck.stemBank)
         spacing: 5
         Repeater {
+            id: hotCuePads
             model: 8
             DeckButton {
                 focusColor: surface.deckColor
@@ -1087,6 +1103,7 @@ Item {
         y: surface.loopTop
         spacing: 5
         DeckButton {
+            id: loopInButton
             focusColor: surface.deckColor
             width: 44; height: 36; text: "IN"
             buttonObjectName: "deck" + surface.deckIndex + "LoopIn"
@@ -1101,6 +1118,7 @@ Item {
             onPressed: surface.controller.loopIn(surface.deckIndex)
         }
         DeckButton {
+            id: loopOutButton
             focusColor: surface.deckColor
             width: 44; height: 36; text: "OUT"
             buttonObjectName: "deck" + surface.deckIndex + "LoopOut"
@@ -1117,6 +1135,7 @@ Item {
             onPressed: surface.controller.loopOut(surface.deckIndex)
         }
         DeckButton {
+            id: loopToggleButton
             focusColor: surface.deckColor
             width: 62; height: 36; text: "RELOOP"
             displayText: surface.loop.active ? "EXIT" : "RELOOP"
@@ -1180,6 +1199,7 @@ Item {
         Accessible.name: surface.deckName + " " + text
     }
     DeckButton {
+        id: masterTempoButton
         focusColor: surface.deckColor
         x: surface.width - surface.edge - 66
         y: surface.loopTop
@@ -1546,6 +1566,7 @@ Item {
             onCanceled: releaseCue()
         }
         DeckButton {
+            id: playButton
             focusColor: surface.deckColor
             width: 56
             height: 56
@@ -1721,6 +1742,7 @@ Item {
             Accessible.name: surface.deckName + " tempo " + text
         }
         DeckButton {
+            id: resetButton
             focusColor: surface.deckColor
             x: 0
             y: parent.height - 44

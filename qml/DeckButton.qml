@@ -6,6 +6,7 @@ import "../brand/integration/qtquick" as Brand
 
 Item {
     id: control
+    readonly property Item tabTarget: face
     property string text: ""
     property string displayText: text
     property string buttonObjectName: ""

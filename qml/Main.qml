@@ -291,11 +291,20 @@ ApplicationWindow {
                     ? "Dark theme is active. Switch to light theme."
                     : "Light theme is active. Switch to dark theme."
             }
-            WindowActions { targetWindow: window }
+            WindowActions { id: windowActions; targetWindow: window }
         }
 
         RowLayout {
             id: performance
+            // Visual order puts the mixer between the decks. Finish each deck
+            // first. Qt supplies reverse links and skips hidden or disabled items.
+            Component.onCompleted: {
+                const mix = mixer.tabOrder()
+                const order = [windowActions.lastButton].concat(deckASurface.tabOrder(), mix.gains[0],
+                    deckBSurface.tabOrder(), mix.gains[1], mix.controls, statusButton)
+                for (let i = 1; i < order.length; ++i)
+                    order[i - 1].KeyNavigation.tab = order[i]
+            }
             Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 10
@@ -309,6 +318,7 @@ ApplicationWindow {
                 onBrowseRequested: function(deck) { window.browse(deck) }
             }
             MixerSurface {
+                id: mixer
                 controller: deckController
                 Layout.preferredWidth: Math.min(400, Math.max(320, window.width * 0.235))
                 Layout.fillHeight: true

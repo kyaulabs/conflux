@@ -6,6 +6,17 @@ import "../brand/integration/qtquick" as Brand
 
 Rectangle {
     id: root
+    function tabOrder() {
+        const strips = []
+        for (let i = 0; i < channels.count; ++i) {
+            const strip = channels.itemAt(i)
+            if (strip.audioDeck >= 0)
+                strips[strip.audioDeck] = strip
+        }
+        return { gains: strips.map(strip => strip.gainControl),
+                 controls: strips[0].tabOrder().concat(strips[1].tabOrder(),
+                              [masterLevelKnob.tabTarget, cueLevelKnob.tabTarget, crossfader]) }
+    }
     required property var controller
     implicitWidth: 360
     implicitHeight: 670
@@ -77,6 +88,7 @@ Rectangle {
             spacing: 5
 
             Repeater {
+                id: channels
                 model: [
                     { name: "C", channel: 1, audioDeck: -1 },
                     { name: "A", channel: 2, audioDeck: 0 },
@@ -85,6 +97,13 @@ Rectangle {
                 ]
                 delegate: Rectangle {
                     id: strip
+                    readonly property Item gainControl: levelFader
+                    function tabOrder() {
+                        const items = []
+                        for (let i = 0; i < knobs.count; ++i)
+                            items.push(knobs.itemAt(i).tabTarget)
+                        return items.concat([headphoneCue])
+                    }
                     required property var modelData
                     readonly property int audioDeck: modelData.audioDeck
                     readonly property var deck: audioDeck >= 0 ? root.controller.decks[audioDeck] : null
@@ -129,6 +148,7 @@ Rectangle {
                         }
 
                         Repeater {
+                            id: knobs
                             model: ["TRIM", "HI", "MID", "LOW", "COLOR"]
                             SurfaceKnob {
                                 id: eqKnob
