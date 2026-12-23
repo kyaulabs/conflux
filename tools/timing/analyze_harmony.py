@@ -20,7 +20,7 @@ import sys
 RATE, CHANNELS, MAX_FRAMES = 48000, 2, 33554432
 WINDOW, FFT, HOP = 192000, 32768, 16384
 MAX_OUTPUT = 128*1024
-RECIPE = "local-chroma-krumhansl-v7"
+RECIPE = "local-chroma-krumhansl-v8"
 # C-relative semitone order. These are raw profile weights, not probabilities.
 MAJOR = (6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88)
 MINOR = (6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17)
@@ -205,14 +205,20 @@ def window_result(raw,first,end):
     if len(samples)<FFT:return result
     if not np.any(np.ptp(samples,axis=0)):
         result['reason']='silence';return result
-    # Edge padding cannot turn a sub-FFT excerpt into a key estimate.
-    # Keep internal rests and quiet samples on either channel in the span.
-    if not samples[0].any() or not samples[-1].any():
-        signal = np.logical_or(samples[:, 0], samples[:, 1])
+    # Constant padding can have a different DC offset on each channel.
+    # Only consider a nonzero edge as a baseline if it repeats. Preserve
+    # quiet changes on either channel and rests between the first and last.
+    for edge, neighbor in ((0, 1), (-1, -2)):
+        baseline = samples[edge]
+        if baseline.any() and not np.array_equal(baseline, samples[neighbor]):
+            continue
+        signal = (samples[:, 0] != baseline[0]) | (samples[:, 1] != baseline[1])
         span = len(signal) - signal.argmax() - signal[::-1].argmax()
         if span < FFT:
             result['reason'] = 'short-active-span'
             return result
+        if np.array_equal(samples[0], samples[-1]):
+            break
     hann=np.hanning(FFT)
     frequencies=np.fft.rfftfreq(FFT,1/RATE)
     selected=peak_band(frequencies, 55)

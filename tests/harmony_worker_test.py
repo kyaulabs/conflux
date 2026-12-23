@@ -275,14 +275,27 @@ class HarmonyWorkerTest(unittest.TestCase):
         chord[-240:] *= fade[::-1]
         clip = np.column_stack((chord, .7 * chord)).astype('<f4')
         self.assertEqual(records(clip)[1][0]['reason'], 'short')
+        # The recorder's zero level may differ between the two channels.
         for offset in (0, (h.WINDOW - length) // 2, h.WINDOW - length):
-            with self.subTest(offset=offset):
-                pcm = np.full((h.WINDOW, 2), -0., dtype='<f4')
-                pcm[offset:offset + length] = clip
-                _, (row,), _ = records(pcm)
-                self.assertEqual((row['first_frame'], row['end_frame']), (0, h.WINDOW))
-                self.assertEqual((row['status'], row['reason']), ('Unknown', 'short-active-span'))
-                self.assertEqual(row['candidates'], [])
+            for bias in ((0., 0.), (2**-15, -2**-15), (0., .002)):
+                with self.subTest(offset=offset, bias=bias):
+                    pcm = np.zeros((h.WINDOW, 2), dtype='<f4')
+                    pcm[offset:offset + length] = clip
+                    pcm += bias
+                    _, (row,), _ = records(pcm)
+                    self.assertEqual((row['first_frame'], row['end_frame']), (0, h.WINDOW))
+                    self.assertEqual((row['status'], row['reason']), ('Unknown', 'short-active-span'))
+                    self.assertEqual(row['candidates'], [])
+
+    def test_constant_padding_preserves_exact_fft_of_quiet_stereo_audio(self):
+        # Only one channel changes at each boundary, with a long rest between.
+        bias = np.array([.002, -.001], dtype='<f4')
+        pcm = np.tile(bias, (h.WINDOW, 1))
+        pcm[100, 0] = np.nextafter(bias[0], np.float32(1))
+        pcm[100 + h.FFT - 1, 1] = np.nextafter(bias[1], np.float32(1))
+        self.assertNotEqual(records(pcm)[1][0]['reason'], 'short-active-span')
+        pcm[100, 0] = bias[0]
+        self.assertEqual(records(pcm)[1][0]['reason'], 'short-active-span')
 
     def test_active_span_includes_both_channels_and_internal_rests(self):
         # Exactly one FFT from first to last sample. Neither channel alone
