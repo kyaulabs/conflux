@@ -3263,7 +3263,14 @@ factory.assert_not_called()
 
     def test_native_protocol_rejects_faults_and_times_out(self):
         # Exercise the actual process transport without a native model/GPU.
-        for mode in ["timeout", "invalid", "truncated", "shape", "eof"]:
+        bad_results = {"wrong-id": {"id": 2}, "bool-id": {"id": True}, "float-id": {"id": 1.0},
+                       "shape": {"frames": 1}, "float-frames": {"frames": float(WINDOW)},
+                       "float-stems": {"stems": float(len(STEMS))}}
+        faults = {"timeout": (TimeoutError, "timed out"),
+                  "invalid": (json.JSONDecodeError, ".*"),
+                  "truncated": (RuntimeError, "output size mismatch"),
+                  "eof": (RuntimeError, "closed its output")}
+        for mode in [*faults, *bad_results]:
             executable = self.root / f"runtime-{mode}"
             script = f'''#!{sys.executable}
 import json, sys, time
@@ -3274,16 +3281,21 @@ if mode == "timeout": time.sleep(5)
 elif mode == "invalid": print("not json", flush=True)
 elif mode == "eof": sys.exit(1)
 else:
-    open(line["output"], "wb").write(b"bad")
-    print(json.dumps({{"event":"result","id":line["id"],"frames":1 if mode == "shape" else 343980,"stems":4}}), flush=True)
+    with open(line["output"], "wb") as output:
+        output.truncate(3 if mode == "truncated" else {len(STEMS) * WINDOW * CHANNELS * 4})
+    reply = {{"event":"result","id":line["id"],"frames":{WINDOW},"stems":{len(STEMS)}}}
+    reply.update({bad_results.get(mode, {})!r})
+    print(json.dumps(reply), flush=True)
 '''
             executable.write_text(script)
             executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
             native = NativeRuntime(executable, self.model, "cpu", 1, 2)
             try:
                 native.start()
-                native.timeout = 0.2
-                with self.assertRaises((RuntimeError, TimeoutError, json.JSONDecodeError)):
+                if mode == "timeout":
+                    native.timeout = 0.2
+                error, reason = faults.get(mode, (RuntimeError, "unexpected native stem result"))
+                with self.subTest(mode=mode), self.assertRaisesRegex(error, reason):
                     native.infer(np.zeros((WINDOW, 2), dtype=np.float32), 1)
             finally:
                 native.close()
