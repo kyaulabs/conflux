@@ -29,6 +29,12 @@ All code changes happen through pull requests and are the best way to propose ch
 6. Make sure your code lints.
 7. Issue the pull request!
 
+The Build workflow runs when you open, reopen or update a pull request, including
+a draft. A new commit cancels an older run on the same PR. Documentation-only
+changes outside the release process can skip the Linux and coverage jobs.
+If the base branch advances, update the PR before merging to test the combined
+changes. You can also run Build manually on a branch for a full check.
+
 ## Reporting Bugs / Feature Requests
 
 We use Github issues to track public bugs and feature requests. Report a bug/feature by [opening a new issue](/../../issues); it is that easy!
