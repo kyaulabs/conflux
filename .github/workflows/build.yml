@@ -1,7 +1,7 @@
 name: Build
 on:
   push:
-    branches-ignore: [main]
+    branches: [develop]
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -14,8 +14,15 @@ on:
 permissions:
   contents: read
 
+# A release can call Build from a closed PR. Give it and manual runs unique groups.
+concurrency:
+  group: conflux-build-${{ !inputs.ref && (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   linux:
+    needs: release-tools
+    if: needs.release-tools.outputs.skip_native != 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -80,6 +87,8 @@ jobs:
           bash .github/scripts/verify-private-dsp.sh "$RUNNER_TEMP/conflux-private-dsp"
 
   coverage:
+    needs: release-tools
+    if: needs.release-tools.outputs.skip_native != 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -105,6 +114,11 @@ jobs:
 
   release-tools:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip_native: ${{ steps.scope.outputs.docs_only || steps.integration.outputs.verified }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -112,6 +126,33 @@ jobs:
           ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Identify documentation-only changes
+        id: scope
+        if: github.event_name == 'pull_request' && github.base_ref != 'main' && !inputs.ref
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Compare the whole PR. Unavailable history must leave both build jobs enabled.
+          if [[ -n "$BASE_SHA" ]] && git diff --quiet --no-renames "$BASE_SHA...HEAD" -- . \
+              ':(exclude,glob)docs/**/*.md' ':(exclude)README.md' ':(exclude)CONTRIBUTING.md' \
+              ':(exclude)CODE_OF_CONDUCT.md' ':(exclude)SECURITY.md' ':(exclude)AGENTS.md'; then
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check whether the PR already verified the merged tree
+        id: integration
+        if: github.event_name == 'push' && !inputs.ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A concurrent merge can change the combined tree after the PR build.
+          # Run both jobs if the parents, contents or previous result are uncertain.
+          if git merge-base --is-ancestor HEAD^1 HEAD^2 && git diff --quiet HEAD^2 HEAD; then
+            head=$(git rev-parse HEAD^2)
+            if result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?event=pull_request&head_sha=$head&per_page=1" \
+                --jq '.workflow_runs[0].conclusion') && [[ "$result" == success ]]; then
+              echo "verified=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2
         with:
           tool: git-cliff@2.14.2
