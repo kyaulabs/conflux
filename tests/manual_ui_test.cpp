@@ -6463,7 +6463,10 @@ private slots:
         QCOMPARE(input->property("text").toString(), QStringLiteral("128.0"));
         QVERIFY(input->setProperty("text", QStringLiteral("131.5")));
         QTRY_VERIFY(button->isEnabled());
-        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(button));
+        auto* reopened = QAccessible::queryAccessibleInterface(button);
+        QVERIFY(reopened && reopened->actionInterface());
+        QCOMPARE(reopened->text(QAccessible::Name), button->property("text").toString());
+        reopened->actionInterface()->doAction(press);
         QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
         verifyCueCall(before, clear ? "bpmAutomatic" : "bpmOverride", 0);
         if (!clear) QCOMPARE(ui_->endpoint.calls.last().toMap()["value"].toDouble(), 131.5);

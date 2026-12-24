@@ -1834,6 +1834,10 @@ Item {
                     width: (bpmInput.width - 8) / 2
                     height: 44
                     text: "Apply"
+                    Accessible.name: text
+                    function accessiblePressAction() {
+                        if (enabled && !pressed) clicked()
+                    }
                     enabled: bpmEditor.canSubmit && bpmInput.acceptableInput
                     onClicked: bpmEditor.applyReference()
                 }
@@ -1842,6 +1846,10 @@ Item {
                     width: (bpmInput.width - 8) / 2
                     height: 44
                     text: "Use automatic"
+                    Accessible.name: text
+                    function accessiblePressAction() {
+                        if (enabled && !pressed) clicked()
+                    }
                     enabled: bpmEditor.canSubmit && Boolean(surface.bpmState.manual)
                     onClicked: {
                         if (!enabled)
