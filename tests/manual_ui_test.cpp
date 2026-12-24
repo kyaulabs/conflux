@@ -6420,6 +6420,58 @@ private slots:
         }
     }
 
+    void dismissedBpmEditorRejectsRetainedActions_data()
+    {
+        QTest::addColumn<bool>("clear");
+        QTest::newRow("apply") << false;
+        QTest::newRow("automatic") << true;
+    }
+
+    void dismissedBpmEditorRejectsRetainedActions()
+    {
+        QFETCH(bool, clear);
+        ui_->endpoint.loadState(0);
+        auto manual = UiEndpoint::bpmState(128);
+        manual["manual"] = true;
+        ui_->endpoint.snapshotBpm(0, manual);
+        auto* reference = ui_->item("deck0BpmReference");
+        QVERIFY(reference);
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(reference));
+        auto* editor = ui_->object("deck0BpmEditor");
+        QVERIFY(editor);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        auto* input = ui_->item("deck0BpmInput");
+        auto* button = ui_->item(clear ? "deck0BpmAutomatic" : "deck0BpmApply");
+        QVERIFY(input && button && input->setProperty("text", QStringLiteral("137.4")));
+        QTRY_VERIFY(button->isEnabled());
+        auto* accessible = QAccessible::queryAccessibleInterface(button);
+        QVERIFY(accessible && accessible->actionInterface());
+        const auto id = QAccessible::uniqueId(accessible);
+        const auto press = QAccessibleActionInterface::pressAction();
+        const auto before = ui_->endpoint.calls.size();
+        QTest::keyClick(ui_->window, Qt::Key_Escape);
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        if (auto* retained = QAccessible::accessibleInterface(id); retained && retained->actionInterface())
+            retained->actionInterface()->doAction(press);
+        // An already queued activation can also reach the handler after Escape.
+        QVERIFY(QMetaObject::invokeMethod(clear ? button : input, clear ? "clicked" : "accepted", Qt::DirectConnection));
+        QCoreApplication::processEvents();
+        QCOMPARE(ui_->endpoint.calls.size(), before);
+
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(reference));
+        QTRY_VERIFY(editor->property("opened").toBool());
+        QCOMPARE(input->property("text").toString(), QStringLiteral("128.0"));
+        QVERIFY(input->setProperty("text", QStringLiteral("131.5")));
+        QTRY_VERIFY(button->isEnabled());
+        auto* reopened = QAccessible::queryAccessibleInterface(button);
+        QVERIFY(reopened && reopened->actionInterface());
+        QCOMPARE(reopened->text(QAccessible::Name), button->property("text").toString());
+        reopened->actionInterface()->doAction(press);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
+        verifyCueCall(before, clear ? "bpmAutomatic" : "bpmOverride", 0);
+        if (!clear) QCOMPARE(ui_->endpoint.calls.last().toMap()["value"].toDouble(), 131.5);
+    }
+
     void bpmEditorDoesNotTransferDraftAcrossAtomicSourceReplacement()
     {
         for (int deck = 0; deck < 2; ++deck) {
@@ -7591,6 +7643,37 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
         QCOMPARE(ui_->endpoint.calls[0].toMap()["action"].toString(), QString("refreshRouting"));
     }
 
+    void closedAudioSettingsRejectRetainedActions_data()
+    {
+        QTest::addColumn<QByteArray>("control");
+        for (const auto* name : {"audioRoutingRefresh", "audioRoutingApply", "recordingStart", "recordingStop"})
+            QTest::newRow(name) << QByteArray(name);
+    }
+
+    void closedAudioSettingsRejectRetainedActions()
+    {
+        QFETCH(QByteArray, control);
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.setReady(true);
+        QVERIFY(ui_->openAudioSettings());
+        auto* path = ui_->item("recordingPath");
+        QVERIFY(path && path->setProperty("text", QStringLiteral("/tmp/test.wav")));
+        if (control == "recordingStop") ui_->endpoint.setRecording("Recording", true);
+        auto* button = ui_->item(control.constData());
+        QTRY_VERIFY(button && button->isEnabled());
+        auto* accessible = QAccessible::queryAccessibleInterface(button);
+        QVERIFY(accessible && accessible->actionInterface());
+        const auto id = QAccessible::uniqueId(accessible);
+        QVERIFY(ui_->closeAudioSettings());
+        ui_->endpoint.calls.clear();
+        if (auto* retained = QAccessible::accessibleInterface(id); retained && retained->actionInterface())
+            retained->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
+        QCoreApplication::processEvents();
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(button, "clicked", Qt::DirectConnection));
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+    }
+
     void audioSettingsRejectIncompleteOrDuplicatePairsAndRouteKeys()
     {
         ui_->endpoint.loadState(0);
@@ -8078,6 +8161,8 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
         auto* start = ui_->item("libraryRecoveryStart");
         auto* end = ui_->item("libraryRecoveryEnd");
         auto* consent = ui_->item("libraryRecoveryConsent");
+        auto* remove = ui_->item("libraryRecoveryRemove");
+        QVERIFY(remove);
         auto* approve = ui_->item("libraryRecoveryApprove");
         QVERIFY(dialog && start && end && consent && approve);
         QTRY_VERIFY(dialog->property("visible").toBool());
@@ -8094,6 +8179,8 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
         approve->forceActiveFocus(); QTRY_VERIFY(approve->hasActiveFocus());
         QTest::keyClick(ui_->window, Qt::Key_Space);
         QTRY_VERIFY(!dialog->property("visible").toBool());
+        // A stale Remove after approval must leave the accepted range intact.
+        QVERIFY(QMetaObject::invokeMethod(remove, "clicked", Qt::DirectConnection));
         QVERIFY(ui_->endpoint.calls.isEmpty());
         QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(ui_->item("deck0Load")));
         QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
@@ -8111,8 +8198,13 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
         QTest::keyClick(ui_->window, Qt::Key_A, Qt::ControlModifier);
         QTest::keyClick(ui_->window, Qt::Key_Backspace); end->setProperty("text", "2.8");
         QTRY_VERIFY(!consent->property("checked").toBool() && !approve->isEnabled());
+        // A late click after Escape must not approve the edited range.
+        consent->forceActiveFocus();
+        QTest::keyClick(ui_->window, Qt::Key_Space);
+        QTRY_VERIFY(approve->isEnabled());
         QTest::keyClick(ui_->window, Qt::Key_Escape);
         QTRY_VERIFY(!dialog->property("visible").toBool());
+        QVERIFY(QMetaObject::invokeMethod(approve, "clicked", Qt::DirectConnection));
         QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(ui_->item("deck0Load")));
         QTRY_COMPARE(ui_->endpoint.calls.size(), 2);
         QCOMPARE(ui_->endpoint.calls.last().toMap()["action"].toString(), QString("libraryStemLoad"));
@@ -8184,6 +8276,20 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
         hold["outputSession"] = "9007199254740998";
         ui_->endpoint.snapshotDeck(0, {{"residentHold", hold}});
         QTRY_VERIFY(!dialog->property("visible").toBool());
+        // An old button must never use the replacement session's ticket.
+        for (auto* button : {exit, cancel, arm}) {
+            if (button == arm) {
+                hold["active"] = false;
+                hold["status"] = "Cancelled";
+                ui_->endpoint.snapshotDeck(0, {{"residentHold", hold}});
+            }
+            auto* action = QAccessible::queryAccessibleInterface(button);
+            QVERIFY(action && action->actionInterface());
+            action->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
+            QVERIFY(QMetaObject::invokeMethod(button, "clicked", Qt::DirectConnection));
+        }
+        QCoreApplication::processEvents();
+        QCOMPARE(ui_->endpoint.calls.size(), 3);
         QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(open));
         QTRY_VERIFY(dialog->property("visible").toBool());
         hold["rangeId"] = "18446744073709551614";

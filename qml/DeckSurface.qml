@@ -857,6 +857,7 @@ Item {
         title: surface.deckName + " stem recovery"
         onVisibleChanged: if (visible && !surface.residentHold.configured) close()
         contentItem: Column {
+            enabled: residentHoldDialog.opened
             spacing: 12
             Label {
                 objectName: "deck" + surface.deckIndex + "RecoveryStatus"
@@ -879,7 +880,7 @@ Item {
                 text: surface.deck.playing ? "ENABLE RECOVERY" : "ENABLE FOR NEXT PLAY"
                 enabled: surface.canControl && Boolean(surface.residentHold.configured) && !surface.residentHold.active
                          && surface.residentHold.status !== "Pending"
-                onClicked: surface.controller.authorizeResidentHold(surface.deckIndex, surface.sourceId,
+                onClicked: if (enabled) surface.controller.authorizeResidentHold(surface.deckIndex, surface.sourceId,
                     String(surface.residentHold.outputSession), String(surface.residentHold.rangeId),
                     String(surface.residentHold.sourceGeneration), String(surface.residentHold.transportRevision))
                 Accessible.name: text + " for " + surface.deckName
@@ -889,7 +890,7 @@ Item {
                 text: "RESUME WHEN STEMS ARE READY"
                 enabled: surface.canControl && Boolean(surface.residentHold.active) && !surface.residentHold.exitPending
                          && !surface.residentHold.errorCode
-                onClicked: surface.controller.exitResidentHold(surface.deckIndex, surface.sourceId,
+                onClicked: if (enabled) surface.controller.exitResidentHold(surface.deckIndex, surface.sourceId,
                     String(surface.residentHold.outputSession), String(surface.residentHold.rangeId),
                     String(surface.residentHold.sourceGeneration), String(surface.residentHold.transportRevision))
                 Accessible.name: "Return " + surface.deckName + " from the held position when stems are ready, at the end of this loop"
@@ -901,7 +902,7 @@ Item {
                 objectName: "deck" + surface.deckIndex + "RecoveryCancel"
                 text: "TURN RECOVERY OFF"
                 enabled: surface.canControl && Boolean(surface.residentHold.configured)
-                onClicked: surface.controller.cancelResidentHold(surface.deckIndex, surface.sourceId,
+                onClicked: if (enabled) surface.controller.cancelResidentHold(surface.deckIndex, surface.sourceId,
                     String(surface.residentHold.outputSession), String(surface.residentHold.rangeId),
                     String(surface.residentHold.sourceGeneration), String(surface.residentHold.transportRevision))
                 Accessible.name: "Turn stem recovery off for " + surface.deckName
@@ -1781,6 +1782,7 @@ Item {
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         property string openedSourceId: ""
         readonly property bool sameSource: openedSourceId === surface.sourceId
+        readonly property bool canSubmit: opened && surface.canEditBpm && sameSource
         function openForSource() {
             if (!surface.canEditBpm)
                 return
@@ -1793,7 +1795,7 @@ Item {
             bpmInput.selectAll()
         }
         function applyReference() {
-            if (!surface.canEditBpm || !sameSource || !bpmInput.acceptableInput)
+            if (!canSubmit || !bpmInput.acceptableInput)
                 return
             const bpm = Number(bpmInput.text)
             if (!Number.isFinite(bpm) || bpm < 20 || bpm > 400)
@@ -1832,7 +1834,11 @@ Item {
                     width: (bpmInput.width - 8) / 2
                     height: 44
                     text: "Apply"
-                    enabled: surface.canEditBpm && bpmEditor.sameSource && bpmInput.acceptableInput
+                    Accessible.name: text
+                    function accessiblePressAction() {
+                        if (enabled && !pressed) clicked()
+                    }
+                    enabled: bpmEditor.canSubmit && bpmInput.acceptableInput
                     onClicked: bpmEditor.applyReference()
                 }
                 Button {
@@ -1840,9 +1846,13 @@ Item {
                     width: (bpmInput.width - 8) / 2
                     height: 44
                     text: "Use automatic"
-                    enabled: surface.canEditBpm && bpmEditor.sameSource && Boolean(surface.bpmState.manual)
+                    Accessible.name: text
+                    function accessiblePressAction() {
+                        if (enabled && !pressed) clicked()
+                    }
+                    enabled: bpmEditor.canSubmit && Boolean(surface.bpmState.manual)
                     onClicked: {
-                        if (!surface.canEditBpm || !bpmEditor.sameSource)
+                        if (!enabled)
                             return
                         if (surface.controller.clearBpmOverride(surface.deckIndex))
                             bpmEditor.close()
