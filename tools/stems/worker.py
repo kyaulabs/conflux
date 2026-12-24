@@ -277,8 +277,10 @@ class NativeRuntime:
                 and type(result["id"]) is int and not output_path.exists()):
             self._idle = True
             raise _InferenceCancelled
-        if (result.get("event") != "result" or result.get("id") != request_id
-                or result.get("frames") != WINDOW or result.get("stems") != len(STEMS)):
+        # JSON true and 1.0 compare equal to request 1 in Python.
+        if (result.get("event") != "result"
+                or any(type(result.get(key)) is not int for key in ("id", "frames", "stems"))
+                or result["id"] != request_id or result["frames"] != WINDOW or result["stems"] != len(STEMS)):
             raise RuntimeError(f"unexpected native stem result: {result}")
         expected = len(STEMS) * WINDOW * CHANNELS
         if output_path.stat().st_size != expected * 4:
