@@ -32,8 +32,9 @@ All code changes happen through pull requests and are the best way to propose ch
 The Build workflow runs when you open, reopen or update a pull request, including
 a draft. A new commit cancels an older run on the same PR. Documentation-only
 changes outside the release process can skip the Linux and coverage jobs.
-If the base branch advances, update the PR before merging to test the combined
-changes. You can also run Build manually on a branch for a full check.
+On `develop`, Build checks the merge parents, file contents and PR result.
+It repeats the full tests if the base advanced, the contents changed or the PR
+result cannot be confirmed. Run Build manually on a branch for a full check.
 
 ## Reporting Bugs / Feature Requests
 
