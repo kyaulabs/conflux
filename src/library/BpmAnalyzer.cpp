@@ -606,9 +606,13 @@ bool sustainedSwing(const std::vector<BpmBeat>& beats, std::size_t interval) noe
         if (i > 1 && std::abs(double(gap) - (first[i - 1].frame - first[i - 2].frame)) < 2 * tick)
             return false;
     }
-    const auto [shortest, longest] = spanBounds(first, 2 * side + 1, 1);
+    // One displaced beat can widen a steady, ties-to-even clock at
+    // either edge. Require support in two disjoint sets of beats.
+    const auto [shortLeft, longLeft] = spanBounds(first, side, 1);
+    const auto [shortRight, longRight] = spanBounds(first + side + 1, side, 1);
     const auto [shortPair, longPair] = spanBounds(first, 2 * side + 1, 2);
-    return longest - shortest > 2 * tick && longPair - shortPair <= tick;
+    return longLeft - shortLeft > 2 * tick && longRight - shortRight > 2 * tick &&
+           longPair - shortPair <= tick;
 }
 
 double steadyLocalPeriod(const std::vector<BpmBeat>& beats, std::size_t interval, double adjacent,

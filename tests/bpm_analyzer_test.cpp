@@ -1176,6 +1176,24 @@ private slots:
         QCOMPARE(after->bpm, 3000. / 39.);
     }
 
+    void localTempoKeepsSteadyRoundingTiesAroundOneDisplacedBeat()
+    {
+        // A 120 BPM clock on half ticks rounds to even at alternating
+        // 26 and 24 tick gaps. Only beat 36 is a tick early.
+        library::BpmEstimate estimate;
+        estimate.analysisFrames = 2000000;
+        for (unsigned i = 0; i < 74; ++i)
+            estimate.beats.push_back({(4U + 25U * i + i % 2U) * 960U});
+        estimate.beats[36].frame -= 960U;
+
+        const library::BpmTiming timing(estimate);
+        for (const auto i : {23U, 24U, 47U, 48U}) {
+            const auto interval = timing.at(estimate.beats[i].frame);
+            QVERIFY(interval);
+            QCOMPARE(interval->bpm, 120.);
+        }
+    }
+
     void localTempoKeepsMeasuredIntervalAtTempoChangeOrUnmeasuredGap()
     {
         library::BpmEstimate estimate;
