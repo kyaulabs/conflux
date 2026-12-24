@@ -287,15 +287,32 @@ class HarmonyWorkerTest(unittest.TestCase):
                     self.assertEqual((row['status'], row['reason']), ('Unknown', 'short-active-span'))
                     self.assertEqual(row['candidates'], [])
 
+    def test_short_chord_between_different_recording_levels(self):
+        clip = cadence(3, minor=True)[:h.RATE // 5]
+        first = (h.WINDOW - len(clip)) // 2
+        for left, right in (((0., 0.), (.001, 0.)),
+                            ((2**-15, 0.), (0., -2**-15))):
+            with self.subTest(left=left, right=right):
+                pcm = np.empty((h.WINDOW, 2), dtype='<f4')
+                pcm[:first] = left
+                pcm[first:first + len(clip)] = clip
+                pcm[first + len(clip):] = right
+                _, (row,), _ = records(pcm)
+                self.assertEqual((row['status'], row['reason']), ('Unknown', 'short-active-span'))
+                self.assertEqual(row['candidates'], [])
+
     def test_constant_padding_preserves_exact_fft_of_quiet_stereo_audio(self):
         # Only one channel changes at each boundary, with a long rest between.
         bias = np.array([.002, -.001], dtype='<f4')
-        pcm = np.tile(bias, (h.WINDOW, 1))
-        pcm[100, 0] = np.nextafter(bias[0], np.float32(1))
-        pcm[100 + h.FFT - 1, 1] = np.nextafter(bias[1], np.float32(1))
-        self.assertNotEqual(records(pcm)[1][0]['reason'], 'short-active-span')
-        pcm[100, 0] = bias[0]
-        self.assertEqual(records(pcm)[1][0]['reason'], 'short-active-span')
+        for trailing in (bias, (0., -.002)):
+            with self.subTest(trailing=trailing):
+                pcm = np.tile(bias, (h.WINDOW, 1))
+                pcm[100 + h.FFT:] = trailing
+                pcm[100, 0] = np.nextafter(bias[0], np.float32(1))
+                pcm[100 + h.FFT - 1, 1] = np.nextafter(bias[1], np.float32(1))
+                self.assertNotEqual(records(pcm)[1][0]['reason'], 'short-active-span')
+                pcm[100, 0] = bias[0]
+                self.assertEqual(records(pcm)[1][0]['reason'], 'short-active-span')
 
     def test_active_span_includes_both_channels_and_internal_rests(self):
         # Exactly one FFT from first to last sample. Neither channel alone
