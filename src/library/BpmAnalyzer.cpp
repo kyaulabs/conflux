@@ -591,6 +591,26 @@ std::pair<std::uint32_t, std::uint32_t> spanBounds(const BpmBeat* first, std::si
     return {shortest, longest};
 }
 
+// A short run of long-short pairs can exactly fit a steady period at
+// opposite rounding limits. Check for a wider swing on the same pulse.
+bool sustainedSwing(const std::vector<BpmBeat>& beats, std::size_t interval) noexcept
+{
+    constexpr std::size_t side = 12;
+    constexpr std::uint32_t tick = 48000U / 50U;
+    if (interval < side || interval + side + 1 >= beats.size()) return false;
+    const auto* first = beats.data() + interval - side;
+    for (std::size_t i = 1; i <= 2 * side + 1; ++i) {
+        const auto gap = first[i].frame - first[i - 1].frame;
+        if (first[i].unmeasuredBefore || gap % tick ||
+            gap < minimumTempoPeriod || gap > maximumTempoPeriod) return false;
+        if (i > 1 && std::abs(double(gap) - (first[i - 1].frame - first[i - 2].frame)) < 2 * tick)
+            return false;
+    }
+    const auto [shortest, longest] = spanBounds(first, 2 * side + 1, 1);
+    const auto [shortPair, longPair] = spanBounds(first, 2 * side + 1, 2);
+    return longest - shortest > 2 * tick && longPair - shortPair <= tick;
+}
+
 double steadyLocalPeriod(const std::vector<BpmBeat>& beats, std::size_t interval, double adjacent,
                          std::size_t maxIntervals = 10) noexcept
 {
@@ -630,6 +650,7 @@ double steadyLocalPeriod(const std::vector<BpmBeat>& beats, std::size_t interval
         // Touching bounds identify one shared period, as in the worker.
         if (high < low) return adjacent;
     }
+    if (low == high && sustainedSwing(beats, interval)) return adjacent;
     const auto middle = (low + high) / 2.;
     if (high - low <= .01 * middle) return middle;
 
