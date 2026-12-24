@@ -380,7 +380,10 @@ if(CONFLUX_BUILD_UI)
         target_compile_options(conflux-live-stem-bridge-test PRIVATE -Wall -Wextra -Wpedantic)
         add_test(NAME live-stem-bridge COMMAND conflux-live-stem-bridge-test)
         set_tests_properties(live-stem-bridge PROPERTIES TIMEOUT 180)
-        qt_add_executable(conflux-preparation-controller-check tools/experiments/preparation_controller_check.cpp)
+        qt_add_executable(conflux-preparation-controller-check tools/experiments/preparation_controller_check.cpp
+            tools/experiments/CuePublication.cpp)
+        target_link_options(conflux-preparation-controller-check PRIVATE
+            -Wl,--wrap=pw_filter_new_simple -Wl,--wrap=pw_filter_add_port -Wl,--wrap=pw_filter_queue_buffer)
         target_link_libraries(conflux-preparation-controller-check PRIVATE conflux-ui Qt6::Core
             Qt6::Concurrent PkgConfig::PipeWire Threads::Threads)
         target_compile_options(conflux-preparation-controller-check PRIVATE -Wall -Wextra -Wpedantic)
