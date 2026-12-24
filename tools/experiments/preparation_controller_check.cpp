@@ -286,8 +286,12 @@ private:
             self.remaining_.fill(self.validationFrames_);
             self.traceSize_.fill(0);
             self.nextValidatedFrame_.fill(std::nullopt);
+            self.previousClock_.reset();
         }
         self.wasArmed_ = armed;
+        // Positions on different driver clocks are unrelated, even when
+        // the new driver happens to start at the expected next frame.
+        const bool driverChanged = self.previousClock_ && self.previousClock_->id != entryClock.id;
         std::array<std::uint64_t, 2> received{}, processed{};
         for (std::size_t channel = 0; channel < self.ports_.size(); ++channel) {
             auto* port = self.ports_[channel];
@@ -308,7 +312,7 @@ private:
             }
             if (checked && bounded) {
                 auto& next = self.nextValidatedFrame_[channel];
-                if (next && graphFrame != *next) {
+                if (next && !driverChanged && graphFrame != *next) {
                     self.clockBreaks_[channel].fetch_add(1, std::memory_order_relaxed);
                     if (graphFrame > *next)
                         self.missingGraphFrames_[channel].fetch_add(graphFrame - *next, std::memory_order_relaxed);
@@ -355,13 +359,15 @@ private:
                 self.mismatch_.end = returnClock;
                 self.mismatchReady_.store(true, std::memory_order_release);
             }
-            if (measuredBoundedBlock && returnClock != entryClock) {
+            if (measuredBoundedBlock && (driverChanged || returnClock != entryClock)) {
                 if (!self.clockChangeReady_.load(std::memory_order_relaxed)) {
-                    self.firstClockChange_ = {entryClock, returnClock};
+                    if (driverChanged) self.firstClockChange_ = {*self.previousClock_, entryClock};
+                    else self.firstClockChange_ = {entryClock, returnClock};
                     self.clockChangeReady_.store(true, std::memory_order_release);
                 }
                 self.receiverClockChanges_.fetch_add(1, std::memory_order_relaxed);
             }
+            if (measuredBoundedBlock) self.previousClock_ = returnClock;
         }
         // Counts acknowledge both channels' completed sample/error checks.
         // Disarming is observed only after any previously armed work finishes.
@@ -384,6 +390,7 @@ private:
     // At most one callback marker per checked sample, even at quantum 1.
     std::array<std::array<char, 2 * cueProbeFrames>, 2> trace_{};
     std::array<std::size_t, 2> traceSize_{};
+    std::optional<ReceiverClock> previousClock_;
     std::array<std::optional<std::uint64_t>, 2> nextValidatedFrame_{};
     std::array<std::atomic<std::uint64_t>, 2> clockBreaks_{}, missingGraphFrames_{};
     bool wasArmed_ = false;
