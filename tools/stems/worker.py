@@ -1486,6 +1486,11 @@ class StemWorker:
                 # unless it would displace the very next playback hop.
                 if protect_next:
                     return
+        if playback_start == start + HOP and run is not None and run.contains(start, source):
+            # The replay body survived a missing successor. Keep only the
+            # rebuilt overlap so a duplicate body cannot evict the suffix.
+            self._remember_overlap_locked(start, source, weighted[1])
+            return
         self._weighted_overlaps.pop(start, None)
         if start == 0:
             # Cached playback resumes within this first model window. Keep
@@ -1639,6 +1644,10 @@ class StemWorker:
         # A gap after a completed hop needs its predecessor's overlap.
         # Recompute only when the saved overlap is missing or damaged.
         start = (index - 1) * HOP
+        with self._condition:
+            overlap = self._weighted_overlap_locked(start, source)
+        if overlap is not None:
+            return overlap
         prior = self._read_finalized(finalized, start, source, overlap_only=True)
         self._check(command)
         if prior is not None:

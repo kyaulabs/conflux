@@ -1879,6 +1879,34 @@ class WorkerTest(unittest.TestCase):
         self.event(worker, "complete", generation)
         self.assertEqual(backend.calls, len(reference) + 2)
 
+    def test_rewind_reuses_rebuilt_overlap_while_successor_is_pending(self):
+        worker, backend, reference = self._check_whole_track_replay(frames=270 * RATE)
+        disk = worker._finalized_hops.disk
+        with worker._condition:
+            self.assertIsNone(disk.find(HOP).tail_slot)
+            disk.forget(disk.find(2 * HOP))
+
+        # Rebuild the missing overlap, then rewind one hop while the
+        # successor is still running. Its predecessor's body is on disk.
+        calls = backend.calls
+        backend.blocked = True
+        backend.release()
+        worker.seek(2 * HOP)
+        self.assertTrue(backend.wait_call(calls + 2))
+        generation = worker.seek(HOP)
+        first = self.event(worker, "chunk", generation)
+        self.assertEqual(hashlib.sha256(first["samples"].tobytes()).digest(), reference[1])
+        backend.blocked = False
+        backend.release()
+
+        for expected in reference[2:]:
+            chunk = self.event(worker, "chunk", generation)
+            self.assertEqual(hashlib.sha256(chunk["samples"].tobytes()).digest(), expected)
+        self.event(worker, "complete", generation)
+        self.assertEqual(backend.calls, calls + 2)
+        with worker._condition:
+            self.assertLessEqual(worker._replay_cache_bytes_locked(), _CACHE_PCM_BYTES)
+
     def test_full_rewind_recovers_a_lost_opening_overlap(self):
         worker, backend, reference = self._check_whole_track_replay(frames=48 * HOP)
         disk = worker._finalized_hops.disk
