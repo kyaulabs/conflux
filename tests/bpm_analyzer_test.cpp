@@ -1148,6 +1148,52 @@ private slots:
         }
     }
 
+    void localTempoChecksSwingBeyondAShortRoundingTie()
+    {
+        // At 77 BPM with 4% swing, ten gaps alternate between 40 and
+        // 38 ticks. The surrounding 41 and 37 rule out a steady 39.
+        library::BpmEstimate estimate;
+        estimate.analysisFrames = 2000000;
+        for (unsigned i = 0; i < 50; ++i) {
+            const auto ticks = (i + (i % 2 ? .04 : 0.)) * 3000. / 77.;
+            estimate.beats.push_back({std::uint32_t(std::round(ticks)) * 960U});
+        }
+        const library::BpmTiming timing(estimate);
+        for (const auto i : {32U, 33U}) {
+            const auto first = estimate.beats[i].frame;
+            const auto end = estimate.beats[i + 1].frame;
+            const auto interval = timing.at(first);
+            const auto direct = library::localTempoAt(estimate, end - 1);
+            QVERIFY(interval && direct);
+            QCOMPARE(interval->bpm, 2880000. / (end - first));
+            QCOMPARE(direct->bpm, interval->bpm);
+        }
+
+        // Evidence across a break cannot disambiguate the short run.
+        estimate.beats[25].unmeasuredBefore = true;
+        const auto after = library::localTempoAt(estimate, estimate.beats[32].frame);
+        QVERIFY(after);
+        QCOMPARE(after->bpm, 3000. / 39.);
+    }
+
+    void localTempoKeepsSteadyRoundingTiesAroundOneDisplacedBeat()
+    {
+        // A 120 BPM clock on half ticks rounds to even at alternating
+        // 26 and 24 tick gaps. Only beat 36 is a tick early.
+        library::BpmEstimate estimate;
+        estimate.analysisFrames = 2000000;
+        for (unsigned i = 0; i < 74; ++i)
+            estimate.beats.push_back({(4U + 25U * i + i % 2U) * 960U});
+        estimate.beats[36].frame -= 960U;
+
+        const library::BpmTiming timing(estimate);
+        for (const auto i : {23U, 24U, 47U, 48U}) {
+            const auto interval = timing.at(estimate.beats[i].frame);
+            QVERIFY(interval);
+            QCOMPARE(interval->bpm, 120.);
+        }
+    }
+
     void localTempoKeepsMeasuredIntervalAtTempoChangeOrUnmeasuredGap()
     {
         library::BpmEstimate estimate;
