@@ -429,3 +429,12 @@ if(CONFLUX_BUILD_UI)
         DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/conflux/fonts)
 endif()
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/conflux)
+
+# Coverage instruments the Python subprocesses in both suites. Allow for
+# repeated interpreter startup without changing individual request deadlines.
+if(BUILD_TESTING AND CMAKE_CXX_FLAGS MATCHES "(^| )--coverage( |$)")
+    set_tests_properties(stem-worker PROPERTIES TIMEOUT 180)
+    if(TEST prepared-track-store)
+        set_tests_properties(prepared-track-store PROPERTIES TIMEOUT 180)
+    endif()
+endif()
