@@ -6420,6 +6420,55 @@ private slots:
         }
     }
 
+    void dismissedBpmEditorRejectsRetainedActions_data()
+    {
+        QTest::addColumn<bool>("clear");
+        QTest::newRow("apply") << false;
+        QTest::newRow("automatic") << true;
+    }
+
+    void dismissedBpmEditorRejectsRetainedActions()
+    {
+        QFETCH(bool, clear);
+        ui_->endpoint.loadState(0);
+        auto manual = UiEndpoint::bpmState(128);
+        manual["manual"] = true;
+        ui_->endpoint.snapshotBpm(0, manual);
+        auto* reference = ui_->item("deck0BpmReference");
+        QVERIFY(reference);
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(reference));
+        auto* editor = ui_->object("deck0BpmEditor");
+        QVERIFY(editor);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        auto* input = ui_->item("deck0BpmInput");
+        auto* button = ui_->item(clear ? "deck0BpmAutomatic" : "deck0BpmApply");
+        QVERIFY(input && button && input->setProperty("text", QStringLiteral("137.4")));
+        QTRY_VERIFY(button->isEnabled());
+        auto* accessible = QAccessible::queryAccessibleInterface(button);
+        QVERIFY(accessible && accessible->actionInterface());
+        const auto id = QAccessible::uniqueId(accessible);
+        const auto press = QAccessibleActionInterface::pressAction();
+        const auto before = ui_->endpoint.calls.size();
+        QTest::keyClick(ui_->window, Qt::Key_Escape);
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        if (auto* retained = QAccessible::accessibleInterface(id); retained && retained->actionInterface())
+            retained->actionInterface()->doAction(press);
+        // An already queued activation can also reach the handler after Escape.
+        QVERIFY(QMetaObject::invokeMethod(clear ? button : input, clear ? "clicked" : "accepted", Qt::DirectConnection));
+        QCoreApplication::processEvents();
+        QCOMPARE(ui_->endpoint.calls.size(), before);
+
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(reference));
+        QTRY_VERIFY(editor->property("opened").toBool());
+        QCOMPARE(input->property("text").toString(), QStringLiteral("128.0"));
+        QVERIFY(input->setProperty("text", QStringLiteral("131.5")));
+        QTRY_VERIFY(button->isEnabled());
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(button));
+        QTRY_COMPARE(ui_->endpoint.calls.size(), before + 1);
+        verifyCueCall(before, clear ? "bpmAutomatic" : "bpmOverride", 0);
+        if (!clear) QCOMPARE(ui_->endpoint.calls.last().toMap()["value"].toDouble(), 131.5);
+    }
+
     void bpmEditorDoesNotTransferDraftAcrossAtomicSourceReplacement()
     {
         for (int deck = 0; deck < 2; ++deck) {

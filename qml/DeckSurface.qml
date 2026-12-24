@@ -1781,6 +1781,7 @@ Item {
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         property string openedSourceId: ""
         readonly property bool sameSource: openedSourceId === surface.sourceId
+        readonly property bool canSubmit: opened && surface.canEditBpm && sameSource
         function openForSource() {
             if (!surface.canEditBpm)
                 return
@@ -1793,7 +1794,7 @@ Item {
             bpmInput.selectAll()
         }
         function applyReference() {
-            if (!surface.canEditBpm || !sameSource || !bpmInput.acceptableInput)
+            if (!canSubmit || !bpmInput.acceptableInput)
                 return
             const bpm = Number(bpmInput.text)
             if (!Number.isFinite(bpm) || bpm < 20 || bpm > 400)
@@ -1832,7 +1833,7 @@ Item {
                     width: (bpmInput.width - 8) / 2
                     height: 44
                     text: "Apply"
-                    enabled: surface.canEditBpm && bpmEditor.sameSource && bpmInput.acceptableInput
+                    enabled: bpmEditor.canSubmit && bpmInput.acceptableInput
                     onClicked: bpmEditor.applyReference()
                 }
                 Button {
@@ -1840,9 +1841,9 @@ Item {
                     width: (bpmInput.width - 8) / 2
                     height: 44
                     text: "Use automatic"
-                    enabled: surface.canEditBpm && bpmEditor.sameSource && Boolean(surface.bpmState.manual)
+                    enabled: bpmEditor.canSubmit && Boolean(surface.bpmState.manual)
                     onClicked: {
-                        if (!surface.canEditBpm || !bpmEditor.sameSource)
+                        if (!enabled)
                             return
                         if (surface.controller.clearBpmOverride(surface.deckIndex))
                             bpmEditor.close()
