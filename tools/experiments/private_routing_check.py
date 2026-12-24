@@ -244,6 +244,14 @@ context.modules = [
                         os.killpg(daemon.pid, signal.SIGKILL)
                         daemon.wait(timeout=5)
                 result["daemon_reaped"] = daemon.poll() is not None
+    # CI retains stdout, while the private graph and its reports are disposable.
+    # Collect the peer counters after cleanup without replacing the original error.
+    if args.resident_takeover_case and not result["passed"]:
+        receiver = output / f"resident-takeover-{args.resident_takeover_case}-receiver.json"
+        try:
+            result["peer_receiver"] = json.loads(receiver.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            result["peer_receiver_error"] = type(error).__name__
     (output / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result, indent=2))
     return 0 if result["passed"] else 1
