@@ -651,6 +651,7 @@ ApplicationWindow {
                 }
             }
             footer: DialogButtonBox {
+                enabled: recoveryRangeDialog.opened
                 Button {
                     objectName: "libraryRecoveryApprove"
                     text: "USE RANGE"
@@ -662,7 +663,11 @@ ApplicationWindow {
                     objectName: "libraryRecoveryRemove"
                     text: "REMOVE RANGE"
                     DialogButtonBox.buttonRole: DialogButtonBox.ResetRole
-                    onClicked: { library.clearRecoveryApproval(); recoveryRangeDialog.close() }
+                    onClicked: {
+                        if (!enabled) return
+                        library.clearRecoveryApproval()
+                        recoveryRangeDialog.close()
+                    }
                     Accessible.name: "Remove recovery range approval"
                 }
                 Button {
@@ -671,7 +676,7 @@ ApplicationWindow {
                 }
             }
             onAccepted: {
-                if (!validRange || !recoveryConsent.checked) return
+                if (!opened || !validRange || !recoveryConsent.checked) return
                 library.recoverySourceId = editingSourceId
                 library.recoveryInSeconds = startSeconds
                 library.recoveryOutSeconds = endSeconds
@@ -1414,6 +1419,7 @@ ApplicationWindow {
             border.color: Brand.ConfluxTheme.divider
         }
         ColumnLayout {
+            enabled: audioSettings.opened
             anchors.fill: parent
             spacing: 14
             RowLayout {
@@ -1548,7 +1554,7 @@ ApplicationWindow {
                             text: "REFRESH"
                             Layout.minimumHeight: 44
                             enabled: !deckController.busy
-                            onClicked: deckController.refreshAudioRouting()
+                            onClicked: if (enabled) deckController.refreshAudioRouting()
                             Accessible.name: "Refresh playback ports"
                         }
                         Button {
@@ -1556,9 +1562,12 @@ ApplicationWindow {
                             text: "APPLY OUTPUTS"
                             Layout.minimumHeight: 44
                             enabled: !deckController.busy && audioSettings.routingValidationMessage.length === 0
-                            onClicked: deckController.configureAudioRouting(audioSettings.masterLeft, audioSettings.masterRight,
-                                                                           audioSettings.cueLeft, audioSettings.cueRight,
-                                                                           deckController.recording.active)
+                            onClicked: {
+                                if (enabled)
+                                    deckController.configureAudioRouting(audioSettings.masterLeft, audioSettings.masterRight,
+                                                                         audioSettings.cueLeft, audioSettings.cueRight,
+                                                                         deckController.recording.active)
+                            }
                             Accessible.name: "Apply master and headphone cue outputs"
                         }
                     }
@@ -1623,7 +1632,7 @@ ApplicationWindow {
                             enabled: deckController.outputReady && !deckController.busy && !deckController.recording.active
                                      && (recordingPath.text.trim().startsWith("/") || recordingPath.text.trim().startsWith("file:///"))
                                      && recordingPath.text.trim().toLowerCase().endsWith(".wav")
-                            onClicked: deckController.startRecording(window.localUrl(recordingPath.text))
+                            onClicked: if (enabled) deckController.startRecording(window.localUrl(recordingPath.text))
                             Accessible.name: "Start stereo master recording to a new file"
                         }
                         Button {
@@ -1632,7 +1641,7 @@ ApplicationWindow {
                             Layout.minimumHeight: 44
                             enabled: deckController.recording.active && deckController.recording.status !== "Stopping"
                                      && deckController.recording.status !== "Finalizing"
-                            onClicked: deckController.stopRecording()
+                            onClicked: if (enabled) deckController.stopRecording()
                             Accessible.name: "Stop and finalize stereo recording"
                         }
                     }

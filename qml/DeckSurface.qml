@@ -857,6 +857,7 @@ Item {
         title: surface.deckName + " stem recovery"
         onVisibleChanged: if (visible && !surface.residentHold.configured) close()
         contentItem: Column {
+            enabled: residentHoldDialog.opened
             spacing: 12
             Label {
                 objectName: "deck" + surface.deckIndex + "RecoveryStatus"
@@ -879,7 +880,7 @@ Item {
                 text: surface.deck.playing ? "ENABLE RECOVERY" : "ENABLE FOR NEXT PLAY"
                 enabled: surface.canControl && Boolean(surface.residentHold.configured) && !surface.residentHold.active
                          && surface.residentHold.status !== "Pending"
-                onClicked: surface.controller.authorizeResidentHold(surface.deckIndex, surface.sourceId,
+                onClicked: if (enabled) surface.controller.authorizeResidentHold(surface.deckIndex, surface.sourceId,
                     String(surface.residentHold.outputSession), String(surface.residentHold.rangeId),
                     String(surface.residentHold.sourceGeneration), String(surface.residentHold.transportRevision))
                 Accessible.name: text + " for " + surface.deckName
@@ -889,7 +890,7 @@ Item {
                 text: "RESUME WHEN STEMS ARE READY"
                 enabled: surface.canControl && Boolean(surface.residentHold.active) && !surface.residentHold.exitPending
                          && !surface.residentHold.errorCode
-                onClicked: surface.controller.exitResidentHold(surface.deckIndex, surface.sourceId,
+                onClicked: if (enabled) surface.controller.exitResidentHold(surface.deckIndex, surface.sourceId,
                     String(surface.residentHold.outputSession), String(surface.residentHold.rangeId),
                     String(surface.residentHold.sourceGeneration), String(surface.residentHold.transportRevision))
                 Accessible.name: "Return " + surface.deckName + " from the held position when stems are ready, at the end of this loop"
@@ -901,7 +902,7 @@ Item {
                 objectName: "deck" + surface.deckIndex + "RecoveryCancel"
                 text: "TURN RECOVERY OFF"
                 enabled: surface.canControl && Boolean(surface.residentHold.configured)
-                onClicked: surface.controller.cancelResidentHold(surface.deckIndex, surface.sourceId,
+                onClicked: if (enabled) surface.controller.cancelResidentHold(surface.deckIndex, surface.sourceId,
                     String(surface.residentHold.outputSession), String(surface.residentHold.rangeId),
                     String(surface.residentHold.sourceGeneration), String(surface.residentHold.transportRevision))
                 Accessible.name: "Turn stem recovery off for " + surface.deckName
