@@ -27,6 +27,7 @@
 #include <QtConcurrent/QtConcurrentRun>
 #include <QtEndian>
 
+#include "CuePublication.hpp"
 #include "PipeWireInputSamples.hpp"
 #include <pipewire/filter.h>
 #include <pipewire/pipewire.h>
@@ -137,7 +138,10 @@ void writeFixture(const QString& path, qint16 left, qint16 right, std::uint32_t 
         throw std::runtime_error("Cannot finish private PCM fixture");
 }
 
-constexpr std::uint64_t cueProbeFrames = 1024;
+using conflux::experiments::cueProbeFrames;
+using conflux::experiments::GraphClock;
+using conflux::experiments::readClock;
+using conflux::experiments::observeCuePublications;
 
 class Sink {
 public:
@@ -216,6 +220,9 @@ public:
             {"mapped_bytes", qint64(mismatch_.maxsize)},
             {"chunk_bytes", qint64(mismatch_.size)}, {"chunk_offset", qint64(mismatch_.offset)},
             {"chunk_stride", mismatch_.stride}, {"chunk_flags", mismatch_.flags}};
+        if (validationFrames_ == cueProbeFrames)
+            detail["sender"] = conflux::experiments::cuePublications(
+                mismatch_.start, mismatch_.frames, mismatch_.frame, mismatch_.checkedFrames, expected, tolerance_);
         if (mismatch_.readable) {
             detail["first_value"] = QString::number(mismatch_.first, 'g', 9);
             detail["last_value"] = QString::number(mismatch_.last, 'g', 9);
@@ -238,22 +245,7 @@ private:
         if (started_) { pw_thread_loop_unlock(loop_); pw_thread_loop_stop(loop_); }
         pw_thread_loop_destroy(loop_); loop_ = nullptr; started_ = false;
     }
-    struct ReceiverClock {
-        std::uint32_t id = 0;
-        std::uint64_t position = 0, nsec = 0;
-        bool operator==(const ReceiverClock&) const noexcept = default;
-    };
-    static ReceiverClock readClock(const spa_io_clock& clock) noexcept
-    {
-        return {std::atomic_ref<const std::uint32_t>(clock.id).load(std::memory_order_relaxed),
-                std::atomic_ref<const std::uint64_t>(clock.position).load(std::memory_order_relaxed),
-                std::atomic_ref<const std::uint64_t>(clock.nsec).load(std::memory_order_relaxed)};
-    }
-    static QJsonObject clockJson(const ReceiverClock& clock)
-    {
-        return {{"driver_id", qint64(clock.id)}, {"graph_position", qint64(clock.position)}, {"graph_nsec", qint64(clock.nsec)}};
-    }
-    void stageMismatch(bool& pending, ReceiverClock start, const spa_io_clock& clock,
+    void stageMismatch(bool& pending, GraphClock start, const spa_io_clock& clock,
                        std::size_t channel, std::uint32_t frame, std::uint32_t frames,
                        std::uint32_t checked, bool bufferPresent, const spa_data* plane,
                        const float* samples, float sample) noexcept
@@ -390,17 +382,17 @@ private:
     // At most one callback marker per checked sample, even at quantum 1.
     std::array<std::array<char, 2 * cueProbeFrames>, 2> trace_{};
     std::array<std::size_t, 2> traceSize_{};
-    std::optional<ReceiverClock> previousClock_;
+    std::optional<GraphClock> previousClock_;
     std::array<std::optional<std::uint64_t>, 2> nextValidatedFrame_{};
     std::array<std::atomic<std::uint64_t>, 2> clockBreaks_{}, missingGraphFrames_{};
     bool wasArmed_ = false;
     std::array<void*, 2> ports_{};
     std::array<std::atomic<std::uint64_t>, 2> received_{}, processed_{};
-    std::array<ReceiverClock, 2> firstClockChange_{};
+    std::array<GraphClock, 2> firstClockChange_{};
     std::atomic<bool> clockChangeReady_{false};
     std::atomic<std::uint64_t> receiverClockChanges_{0};
     struct Mismatch {
-        ReceiverClock start, observed, end;
+        GraphClock start, observed, end;
         std::uint64_t checked = 0;
         std::uint32_t channel = 0, frame = 0, frames = 0, checkedFrames = 0;
         std::uint32_t maxsize = 0, size = 0, offset = 0;
@@ -1410,7 +1402,12 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
                 controller.completedSessions() == sessions, "Source handoff preserves channel EQ and the advancing muted peer/globals");
         controller.setDeckGain(0, .5); controller.setCueSelected(0, true); controller.setPlaying(0, true);
         await([&] { const auto s = controller.audioState(); return s.playing[0] && s.deckGain[0] == .5F && s.cueSelected[0]; }, "Replaced EQ A did not restart");
-        settle();
+        // Start before settling so the first checked block may already be in flight.
+        auto settleCue = [&] {
+            observeCuePublications(true);
+            settle();
+        };
+        settleCue();
         auto checkCue = [&] {
             const auto left = cue.received(0), right = cue.received(1);
             const auto wrongBefore = cue.wrong(), zerosBefore = cue.zeros();
@@ -1435,6 +1432,7 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
             // a clock advance while the receiver checked its samples.
             const auto clockChanges = cue.receiverClockChanges() - clockChangesBefore;
             const bool continuous = !breaksLeft && !breaksRight && !clockChanges;
+            observeCuePublications(false);
             QJsonArray checks = detail["cue_checks"].toArray();
             checks.append(QJsonObject{{"received_left_before", qint64(left)}, {"received_right_before", qint64(right)},
                 {"received_left_after", qint64(cue.received(0))}, {"received_right_after", qint64(cue.received(1))},
@@ -1493,7 +1491,7 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
         detail["rebuild_cue_ready_output_frame"] = qint64(controller.audioState().outputFrame);
         detail["rebuild_cue_ready_processed_left"] = qint64(cue.processed(0));
         detail["rebuild_cue_ready_processed_right"] = qint64(cue.processed(1));
-        settle();
+        settleCue();
         detail["rebuild_settled_output_frame"] = qint64(controller.audioState().outputFrame);
         detail["rebuild_settled_processed_left"] = qint64(cue.processed(0));
         detail["rebuild_settled_processed_right"] = qint64(cue.processed(1));
@@ -1523,7 +1521,7 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
         }, "Resuming the same cue endpoint did not restore readiness without routing changes");
         require(controller.completedSessions() == sessions + 1 && controller.recording()["path"].toString() == boostPath,
                 "Cue suspension and resume retain the active session and recording");
-        settle();
+        settleCue();
         checkCue();
         detail["cue_suspend_resume_verified"] = true;
         detail["boost_rebuild_recording"] = finishRecording(boostPath, prefix, float(boost * .125), true);
@@ -1542,13 +1540,14 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
         // Keep its cumulative mismatch latch; never clear a failed positive probe.
         controller.setCueGain(0.);
         await([&] { return controller.audioState().cueGain == 0.F; }, "Silent cue target was not acknowledged");
-        settle();
+        settleCue();
         const auto negativeLeft = cue.received(0), negativeRight = cue.received(1);
         cue.validate(true);
         await([&] { return cue.received(0) >= negativeLeft + cueProbeFrames &&
                           cue.received(1) >= negativeRight + cueProbeFrames; }, "Negative cue probe did not complete");
         cue.validate(false);
         await([&] { return !cue.observingValidation(); }, "Negative cue probe did not acknowledge disarm");
+        observeCuePublications(false);
         require(cue.received(0) == negativeLeft + cueProbeFrames && cue.received(1) == negativeRight + cueProbeFrames &&
                 cue.wrong() == 2 * cueProbeFrames && cue.zeros() == 2 * cueProbeFrames && !cue.firstMismatch().isEmpty(),
                 "Bounded cue probe rejects every intentionally silent sample on both channels");
@@ -1583,6 +1582,7 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
     } catch (const std::exception& error) {
         detail["passed"] = false; detail["error"] = error.what();
         detail["recording_at_failure"] = QJsonObject::fromVariantMap(controller.recording());
+        observeCuePublications(false);
         detail["cue_at_failure"] = QJsonObject{{"wrong", qint64(cue.wrong())},
             {"zeros", qint64(cue.zeros())}, {"first_mismatch", cue.firstMismatch()}};
         const auto state = controller.audioState();
@@ -1601,6 +1601,7 @@ void runEqController(const std::filesystem::path& output, const QString& a, cons
             addStoppedTiming(detail, controller);
             (void)save(detailPath, detail);
         } catch (...) {} // Preserve the original failure and sample evidence if timing collection fails.
+        observations["eq_controller"] = detail;
         throw;
     }
 }
