@@ -3,6 +3,8 @@
 """Optional CPU runtime for CONFLUX's local stem worker."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from hashlib import sha256
 import json
 import os
@@ -87,7 +89,8 @@ def pack_model(graph, weights, package):
 
 
 class AudioTransform:
-    def __init__(self, np):
+    def __init__(self, np, restore_pool=None):
+        self.restore_pool = restore_pool
         self.np = np
         self.epsilon = np.float32(1e-5)
         self.window = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(FFT) / FFT)).astype(np.float32)
@@ -157,49 +160,65 @@ class AudioTransform:
                 or freq.dtype != np.float32 or time.dtype != np.float32
                 or not np.isfinite(freq).all() or not np.isfinite(time).all()):
             raise ValueError("unexpected or nonfinite model output")
-        freq_mean, freq_std, time_mean, time_std = norm
         freq = freq.reshape(4, 2, 2, BINS, LANES)
         time = time.reshape(4, 2, FRAMES)
         output = np.empty((4, FRAMES, 2), dtype=np.float32)
-        # The FFT scratch is retired once graph_inputs has copied both inputs.
-        bins = self.spectrum
-        bins[..., -1] = 0
-        inverse = self.windowed
         accumulation = np.empty((2, TOTAL), dtype=np.float32)
-        time_pair = self.reflected[:, :FRAMES]
-        # Pack the transposed components before scaling. The float view
-        # covers both parts of each complex bin and leaves Nyquist at zero.
-        block = bins[..., :BINS]
-        packed = block.view(np.float32)
         for index, real_imag in enumerate(freq):
-            np.copyto(block.real, real_imag[:, 0].transpose(0, 2, 1))
-            np.copyto(block.imag, real_imag[:, 1].transpose(0, 2, 1))
-            np.multiply(packed, freq_std, out=packed)
-            np.add(packed, freq_mean, out=packed)
-            np.fft.irfft(bins, n=FFT, axis=-1, norm="ortho", out=inverse)
-            np.multiply(inverse, self.window, out=inverse)
-            accumulation.fill(0)
-            # Each four-frame sum retains ascending frame order. A block's
-            # offset-three contribution starts earliest, followed by two through zero.
-            for phase in reversed(range(FFT // HOP)):
-                start = (2 + phase) * HOP
-                # The final two lane-phase positions are represented by padding
-                # in stock, with only the output crop passing back to the player.
-                end = start + LANES * HOP
-                contribution = inverse[..., phase * HOP:(phase + 1) * HOP]
-                destination = accumulation[:, start:end].reshape(2, LANES, HOP)
-                np.add(destination, contribution, out=destination)
-            restored = accumulation[:, CROP]
-            np.divide(restored, self.weights, out=restored)
-            np.multiply(time[index], time_std, out=time_pair)
-            np.add(time_pair, time_mean, out=time_pair)
-            np.add(restored, time_pair, out=restored)
-            output[index] = restored.T
+            args = real_imag, time[index], norm, accumulation, output[index]
+            if self.restore_pool is None:
+                self._restore(slice(None), *args)
+            else:
+                # Only the caller consumes cancellation tokens. Both channels
+                # must leave the borrowed model and FFT buffers before reuse.
+                right = self.restore_pool.submit(self._restore, slice(1, 2), *args)
+                try:
+                    self._restore(slice(0, 1), *args)
+                finally:
+                    right.result()
             if cancelled is not None and cancelled():
                 return None
         if not np.isfinite(output).all():
             raise ValueError("nonfinite restored PCM")
         return output
+
+    def _restore(self, channels, freq, time, norm, accumulation, output):
+        np = self.np
+        freq_mean, freq_std, time_mean, time_std = norm
+        real_imag = freq[channels]
+        accumulation = accumulation[channels]
+        # The FFT scratch is retired once graph_inputs has copied both inputs.
+        bins = self.spectrum[channels]
+        bins[..., -1] = 0
+        inverse = self.windowed[channels]
+        time_pair = self.reflected[channels, :FRAMES]
+        # Pack the transposed components before scaling. The float view
+        # covers both parts of each complex bin and leaves Nyquist at zero.
+        block = bins[..., :BINS]
+        packed = block.view(np.float32)
+        np.copyto(block.real, real_imag[:, 0].transpose(0, 2, 1))
+        np.copyto(block.imag, real_imag[:, 1].transpose(0, 2, 1))
+        np.multiply(packed, freq_std, out=packed)
+        np.add(packed, freq_mean, out=packed)
+        np.fft.irfft(bins, n=FFT, axis=-1, norm="ortho", out=inverse)
+        np.multiply(inverse, self.window, out=inverse)
+        accumulation.fill(0)
+        # Each four-frame sum retains ascending frame order. A block's
+        # offset-three contribution starts earliest, followed by two through zero.
+        for phase in reversed(range(FFT // HOP)):
+            start = (2 + phase) * HOP
+            # The final two lane-phase positions are represented by padding
+            # in stock, with only the output crop passing back to the player.
+            end = start + LANES * HOP
+            contribution = inverse[..., phase * HOP:(phase + 1) * HOP]
+            destination = accumulation[:, start:end].reshape(-1, LANES, HOP)
+            np.add(destination, contribution, out=destination)
+        restored = accumulation[:, CROP]
+        np.divide(restored, self.weights, out=restored)
+        np.multiply(time[channels], time_std, out=time_pair)
+        np.add(time_pair, time_mean, out=time_pair)
+        np.add(restored, time_pair, out=restored)
+        output[:, channels] = restored.T
 
 
 def send(**row):
@@ -381,18 +400,19 @@ def serve(model, threads, cache):
     outputs = {tuple(port.shape): port for port in compiled.outputs}
     if set(outputs) != {FREQ_SHAPE, TIME_SHAPE}:
         raise ValueError("OpenVINO stem graph returned unexpected output shapes")
-    transform = AudioTransform(np)
     cancellable = None
     if (descriptor := os.environ.get("CONFLUX_OPENVINO_CANCEL_FD")) is not None:
         cancel_fd = int(descriptor)
         if cancel_fd < 3 or not stat.S_ISFIFO(os.fstat(cancel_fd).st_mode) or os.get_blocking(cancel_fd):
             raise ValueError("invalid OpenVINO cancellation pipe")
         cancellable = compiled.create_infer_request(), cancel_fd
-    send(event="ready", backend="cpu", threads=threads, sample_rate=RATE, segment_frames=FRAMES, channels=2,
-         stems=SOURCES, revision=runtime_revision(ov.get_version(), np.__version__),
-         weight_storage="native", fence_wait_mode="blocking", pid=os.getpid())
-    while (request := read_request(sys.stdin.buffer)) is not None:
-        infer(transform, compiled, outputs, request, cancellable)
+    with ThreadPoolExecutor(max_workers=1) if threads > 1 else nullcontext() as pool:
+        transform = AudioTransform(np, pool)
+        send(event="ready", backend="cpu", threads=threads, sample_rate=RATE, segment_frames=FRAMES, channels=2,
+             stems=SOURCES, revision=runtime_revision(ov.get_version(), np.__version__),
+             weight_storage="native", fence_wait_mode="blocking", pid=os.getpid())
+        while (request := read_request(sys.stdin.buffer)) is not None:
+            infer(transform, compiled, outputs, request, cancellable)
 
 
 def main():
