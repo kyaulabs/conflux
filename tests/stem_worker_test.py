@@ -3129,6 +3129,22 @@ class WorkerTest(unittest.TestCase):
         self.assertFalse(worker._thread.is_alive())
         self.assertTrue(fake.closed)
 
+    def test_completion_cannot_pass_audio_awaiting_a_free_slot(self):
+        worker, _ = self.worker(max_ready=1)
+        worker.load(self.path, start_frame=2 * HOP)
+        with worker._condition:
+            self.assertTrue(worker._condition.wait_for(
+                lambda: any(e["event"] == "complete" for e in worker._events), timeout=4))
+        events = []
+        while (event := worker.poll(allow_chunk=False)) is not None:
+            events.append(event["event"])
+        self.assertIn("started", events)
+        self.assertNotIn("complete", events)
+        self.assertEqual(worker.statistics()["ready_count"], 1)
+        chunk = worker.poll()
+        self.assertEqual((chunk["event"], chunk["frame_start"], chunk["frames"]), ("chunk", 2 * HOP, 137))
+        self.assertEqual(worker.poll()["event"], "complete")
+
     def test_queued_and_already_polled_chunks_become_stale_on_cancel(self):
         worker, _ = self.worker()
         generation = worker.load(self.path)
