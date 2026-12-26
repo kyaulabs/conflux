@@ -38,10 +38,19 @@ ApplicationWindow {
         property string sourceId: ""
         signal submitted()
 
-        // A second input can change the target while this press is held.
+        // Dragging outside clears pressed, but the gesture still owns the action
+        // even if a target change has invalidated its eventual click.
+        property bool pressPending: false
         property bool requestValid: false
-        onPressed: requestValid = true
-        onCanceled: requestValid = false
+        onPressed: {
+            pressPending = true
+            requestValid = true
+        }
+        onReleased: pressPending = false
+        onCanceled: {
+            pressPending = false
+            requestValid = false
+        }
         onEnabledChanged: if (!enabled) requestValid = false
         onSourceIdChanged: requestValid = false
         onClicked: {
@@ -50,7 +59,7 @@ ApplicationWindow {
             submit()
         }
         function submit() {
-            if (enabled && !pressed) submitted()
+            if (enabled && !pressPending) submitted()
         }
         function accessiblePressAction() { submit() }
     }
@@ -1617,7 +1626,7 @@ ApplicationWindow {
                             onClicked: if (enabled) deckController.refreshAudioRouting()
                             Accessible.name: "Refresh playback ports"
                         }
-                        Button {
+                        TargetButton {
                             id: applyOutputs
                             objectName: "audioRoutingApply"
                             text: "APPLY OUTPUTS"
@@ -1626,12 +1635,8 @@ ApplicationWindow {
 
                             // A device change or recording completion can redirect a held Apply.
                             // Compare port keys, since playback updates also refresh the lists.
-                            property bool requestValid: false
                             readonly property string implicitLeft: audioSettings.implicitMaster[0] ?? ""
                             readonly property string implicitRight: audioSettings.implicitMaster[1] ?? ""
-                            onPressed: requestValid = true
-                            onCanceled: requestValid = false
-                            onEnabledChanged: if (!enabled) requestValid = false
                             onImplicitLeftChanged: requestValid = false
                             onImplicitRightChanged: requestValid = false
                             Connections {
@@ -1642,20 +1647,9 @@ ApplicationWindow {
                                 function onCueRightChanged() { applyOutputs.requestValid = false }
                                 function onPreserveMasterChanged() { applyOutputs.requestValid = false }
                             }
-                            onClicked: {
-                                if (!requestValid) return
-                                requestValid = false
-                                apply()
-                            }
-                            function accessiblePressAction() {
-                                if (!pressed) apply()
-                            }
-                            function apply() {
-                                if (enabled)
-                                    deckController.configureAudioRouting(audioSettings.masterLeft, audioSettings.masterRight,
-                                                                         audioSettings.cueLeft, audioSettings.cueRight,
-                                                                         audioSettings.preserveMaster)
-                            }
+                            onSubmitted: deckController.configureAudioRouting(
+                                audioSettings.masterLeft, audioSettings.masterRight,
+                                audioSettings.cueLeft, audioSettings.cueRight, audioSettings.preserveMaster)
                             Accessible.name: "Apply master and headphone cue outputs"
                         }
                     }

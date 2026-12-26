@@ -3149,6 +3149,8 @@ private slots:
         QTest::newRow("recall-source") << false << QString("source");
         QTest::newRow("save-reload") << true << QString("reload");
         QTest::newRow("recall-reload") << false << QString("reload");
+        QTest::newRow("recall-outside") << false << QString("outside");
+        QTest::newRow("recall-outside-reload") << false << QString("outside-reload");
         QTest::newRow("save-peer") << true << QString("peer");
         QTest::newRow("recall-peer") << false << QString("peer");
     }
@@ -3179,30 +3181,50 @@ private slots:
             QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
         }
         QTRY_VERIFY(button->property("pressed").toBool());
+        const bool outside = change.startsWith("outside");
+        if (outside) {
+            QTest::mouseMove(ui_->window, point - QPoint(int(button->width() / 2) + 6, 0));
+            QTRY_VERIFY(!button->property("pressed").toBool());
+        }
         if (change == "cue")
             ui_->endpoint.snapshotDeck(deck, {{"cueSeconds", 2.}});
         else if (change == "saved")
             ui_->endpoint.snapshotDeck(deck, {{"savedCue", UiEndpoint::savedCueState(true, true, "96000", 2.)}});
         else if (change == "source")
             ui_->endpoint.setSourceId(deck, QString(64, QLatin1Char('b')));
-        else if (change == "reload")
+        else if (change == "reload" || change == "outside-reload")
             ui_->endpoint.snapshotDeck(deck, {{"sourceGeneration", qulonglong(2)}});
         else {
             ui_->endpoint.snapshotDeck(1 - deck, {{"sourceGeneration", qulonglong(2)}, {"cueSeconds", 2.}});
             ui_->endpoint.snapshotDeck(deck, {{"positionSeconds", 3.}});
         }
         QCoreApplication::processEvents();
+        if (outside) {
+            auto* accessible = QAccessible::queryAccessibleInterface(button);
+            QVERIFY(accessible && accessible->actionInterface());
+            accessible->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
+            QVERIFY(ui_->endpoint.calls.isEmpty());
+            QTest::mouseMove(ui_->window, point);
+            QTRY_VERIFY(button->property("pressed").toBool());
+        }
         if (save)
             QTest::keyRelease(ui_->window, Qt::Key_Space);
         else
             QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
         const QVariantMap expected{{"action", save ? "saveDeckCue" : "recallDeckCue"}, {"deck", deck}};
-        if (change != "peer") {
+        if (change != "peer" && change != "outside") {
             QVERIFY(ui_->endpoint.calls.isEmpty());
             QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
         }
         QCOMPARE(ui_->endpoint.calls.size(), 1);
         QCOMPARE(ui_->endpoint.calls.front().toMap(), expected);
+        if (outside) {
+            auto* accessible = QAccessible::queryAccessibleInterface(button);
+            QVERIFY(accessible && accessible->actionInterface());
+            accessible->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
+            QCOMPARE(ui_->endpoint.calls.size(), 2);
+            QCOMPARE(ui_->endpoint.calls.back().toMap(), expected);
+        }
     }
 
     void savedDeckCueRoutesIndependentlyOfLibrarySelection()
@@ -8171,21 +8193,28 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
         ui_->endpoint.calls.clear();
         auto* apply = ui_->item("audioRoutingApply");
         QVERIFY(apply && apply->isEnabled());
-        const auto held = ui_->center(apply);
+        // Cross the button edge without dragging the settings drawer.
+        const auto held = apply->mapToScene(QPointF(2, apply->height() / 2)).toPoint();
         QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, held);
         QVERIFY(apply->property("pressed").toBool());
         ui_->endpoint.setDefaultMasterPorts({"port3", "port4"});
         if (finalize) ui_->endpoint.setRecording("Complete", false);
         ui_->endpoint.snapshotDeck(0, {{"positionSeconds", 3.0}});
         QVERIFY(apply->isEnabled());
+        QTest::mouseMove(ui_->window, held - QPoint(4, 0));
+        QTRY_VERIFY(!apply->property("pressed").toBool());
+        auto* accessible = QAccessible::queryAccessibleInterface(apply);
+        QVERIFY(accessible && accessible->actionInterface());
+        accessible->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QTest::mouseMove(ui_->window, held);
+        QTRY_VERIFY(apply->property("pressed").toBool());
         QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, held);
         const bool pinned = recording && !finalize;
         QCOMPARE(ui_->endpoint.calls.size(), pinned ? 1 : 0);
 
         if (!pinned) {
             // A new, deliberate activation can apply the new default.
-            auto* accessible = QAccessible::queryAccessibleInterface(apply);
-            QVERIFY(accessible && accessible->actionInterface());
             accessible->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
         }
         QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
