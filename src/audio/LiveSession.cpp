@@ -44,13 +44,14 @@ bool callbackExpired(const spa_io_clock& current, const CallbackTiming::DriverCl
     // A new graph cycle can reuse the driver's sample position.
     static_assert(std::atomic_ref<const std::uint32_t>::is_always_lock_free);
     static_assert(std::atomic_ref<const std::uint64_t>::is_always_lock_free);
-    const bool newPosition =
+    const bool clockChanged =
         std::atomic_ref<const std::uint32_t>(current.id).load(std::memory_order_relaxed) != original.id ||
-        std::atomic_ref<const std::uint64_t>(current.position).load(std::memory_order_relaxed) != original.position;
+        std::atomic_ref<const std::uint64_t>(current.position).load(std::memory_order_relaxed) != original.position ||
+        std::atomic_ref<const std::uint64_t>(current.nsec).load(std::memory_order_relaxed) != original.nsec;
 #ifdef SPA_IO_CLOCK_FLAG_XRUN_RECOVER
-    return newPosition || std::atomic_ref<const std::uint32_t>(current.cycle).load(std::memory_order_relaxed) != original.cycle;
+    return clockChanged || std::atomic_ref<const std::uint32_t>(current.cycle).load(std::memory_order_relaxed) != original.cycle;
 #else
-    return newPosition;
+    return clockChanged;
 #endif
 }
 
