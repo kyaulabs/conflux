@@ -253,12 +253,57 @@ def expand_pointwise_channels(model, ops):
     model.validate_nodes_and_infer_types()
 
 
+def split_gate_inputs(model, ops):
+    # Split on channels before the affine transform, so scaling and bias
+    # can run with the gate. For small filters split the constants instead
+    # of materializing and copying a double-width convolution result.
+    for split in model.get_ordered_ops():
+        if split.get_type_name() != "Split" or split.get_output_size() != 2:
+            continue
+        values, axis = split.input_values()
+        add = values.get_node()
+        if (axis.get_node().get_type_name() != "Constant" or axis.get_node().data.item() != 1
+                or add.get_type_name() != "Add"):
+            continue
+        value, bias = add.input_values()
+        shape = tuple(value.shape)
+        if (len(shape) not in (3, 4) or shape[1] not in (96, 192, 384, 768)
+                or tuple(bias.shape) != (1, shape[1]) + (1,) * (len(shape) - 2)):
+            continue
+        producer = value.get_node()
+        if producer.get_type_name() == "Multiply":
+            source, scale = producer.input_values()
+            if len(shape) != 3 or tuple(source.shape) != shape or scale.shape != bias.shape:
+                continue
+            parts = ops.split(source, axis, 2)
+            scales = ops.split(scale, axis, 2)
+            halves = [ops.multiply(parts.output(i), scales.output(i)) for i in range(2)]
+        elif producer.get_type_name() == "Convolution":
+            source, weights = producer.input_values()
+            if (tuple(weights.shape)[2:] not in ((1,), (3,), (1, 1))
+                    or weights.shape[0] != 2 * weights.shape[1]
+                    or str(producer.get_attributes()["auto_pad"]).lower() != "explicit"):
+                continue
+            kernels = ops.split(weights, 0, 2)
+            halves = [ops.convolution(source, kernels.output(i), producer.get_strides(),
+                                      producer.get_pads_begin(), producer.get_pads_end(),
+                                      producer.get_dilations())
+                      for i in range(2)]
+        else:
+            continue
+        offsets = ops.split(bias, axis, 2)
+        for i, output in enumerate(split.outputs()):
+            output.replace(ops.add(halves[i], offsets.output(i)).output(0))
+    model.validate_nodes_and_infer_types()
+
+
 def compile_cpu(ov, package, threads, cache):
     graph, weights = model_bytes(package, runtime=ov)
     core = ov.Core()
     model = core.read_model(graph, weights)
     fold_frequency_bins(model, ov.opset13)
     expand_pointwise_channels(model, ov.opset13)
+    split_gate_inputs(model, ov.opset13)
     settings = {"INFERENCE_NUM_THREADS": threads, "NUM_STREAMS": 1,
                 "INFERENCE_PRECISION_HINT": "f32", "PERFORMANCE_HINT": "LATENCY"}
     if cache:
