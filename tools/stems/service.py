@@ -200,7 +200,8 @@ class _Session:
         self.runtime_ready = None
         self.runtime_revision = runtime_revision
         self.runtime_generation = self.retired_fault = 0
-        self.first_frame = self.next_frame = 0
+        self.next_frame = 0
+        self.can_preroll = False
         self.leases = [None, None]
 
     def verify_signatures(self):
@@ -237,7 +238,8 @@ class _Session:
                           else self.worker.seek(frame))
             self._new_generation(generation)
             self.loaded = self.active = True
-            self.first_frame = self.next_frame = frame
+            self.next_frame = frame
+            self.can_preroll = True
             self.source_ready = self.completed = False
             accepted.update(generation=generation, frame=frame)
         elif kind == "cancel":
@@ -392,7 +394,7 @@ class _Session:
             timings["inference_reused"] = True
         if "preroll_request_id" in event:
             predecessor = event["preroll_request_id"]
-            if (not timings.get("inference_reused") or self.next_frame != self.first_frame
+            if (not timings.get("inference_reused") or not self.can_preroll
                     or self.next_frame < HOP or self.next_frame % HOP >= OVERLAP
                     or not _integer(predecessor, 1) or predecessor == event["request_id"]):
                 raise RuntimeError("invalid cached stem preroll request")
@@ -429,6 +431,8 @@ class _Session:
                   "worker_ready_at": event["ready_at"], "published_at": time.monotonic(), **timings}
         self.wire.emit(packet)
         self.next_frame += count
+        # Only replay can omit the tail needed by the following hop.
+        self.can_preroll = timings.get("inference_reused", False)
 
 
 def serve_f32(source_f32, directory, runtime, model, *, backend="vulkan", threads=2,

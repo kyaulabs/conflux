@@ -669,23 +669,25 @@ def summarize_live_observations(path, native):
             if reused and (row["inference_reused"] is not True or not row["hop_service_present"]
                            or "overlap_ms" not in row or any(key in row for key in phase_names if key != "overlap_ms")):
                 raise RuntimeError("Invalid cached stem timing")
-            # A cached target can still wait for a fresh predecessor before
-            # the first lease of an overlap seek can be reconstructed.
+            # A cached hop can need a fresh predecessor at a seek or after
+            # a replay body whose saved successor is no longer available.
             window, offset = divmod(row["input_first"], STEM_HOP_FRAMES)
             predecessor_frame = (window - 1) * STEM_HOP_FRAMES
-            first_overlap = (reused and first_lease and epoch["validated_contiguous"] and
-                             window > 0 and offset < STEM_OVERLAP_FRAMES)
+            after_replay = (not first_lease and phase_hops[-1]["epoch"] == row["epoch"]
+                            and phase_hops[-1].get("inference_reused"))
+            can_preroll = (reused and (first_lease or after_replay) and epoch["validated_contiguous"]
+                             and window > 0 and offset < STEM_OVERLAP_FRAMES)
             preroll_request = None
             if "preroll_request_id" in row:
                 preroll_request = row["preroll_request_id"]
-                if (not first_overlap or type(preroll_request) is not int or not 0 < preroll_request < 2**53
+                if (not can_preroll or type(preroll_request) is not int or not 0 < preroll_request < 2**53
                         or preroll_request == row["request_id"]):
                     raise RuntimeError("Invalid cached stem preroll request")
                 predecessor = request_starts.get(preroll_request)
                 if predecessor and (predecessor["input_first"] != predecessor_frame
                         or predecessor["observed_ns"] > row["observed_ns"]):
                     raise RuntimeError("Cached stem preroll timing disagrees with its request")
-            elif first_overlap:
+            elif can_preroll:
                 # Older evidence only recorded starts for the current seek.
                 preroll = preroll_starts.get((row["epoch"], predecessor_frame))
                 if preroll and accepted_at[row["generation"]] <= preroll["observed_ns"] <= row["observed_ns"]:

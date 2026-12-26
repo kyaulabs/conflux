@@ -1879,6 +1879,32 @@ class WorkerTest(unittest.TestCase):
         self.event(worker, "complete", generation)
         self.assertEqual(backend.calls, len(reference) + 2)
 
+    def test_rewind_binds_rebuilt_overlap_to_cached_successor(self):
+        raw = self.root / "clipped-successor.f32"
+        np.resize(self.audio, (2 * HOP + OVERLAP + 137, CHANNELS)).astype("<f4").tofile(raw)
+        worker, backend = self.worker(max_ready=1, _finalized_replay=True)
+        reference = self.collect(worker, worker.load_f32(raw))
+
+        # Model a lost replay body. Its predecessor no longer has a tail.
+        with worker._condition:
+            replay = worker._finalized_hops
+            self.assertNotIn(HOP, replay.tails)
+            del replay.hops[2 * HOP]
+        # A late cue caches the weighted target without its missing overlap.
+        clipped, = self.collect(worker, worker.seek(2 * HOP + OVERLAP))
+        generation = worker.seek(HOP)
+        first = self.event(worker, "chunk", generation)
+        self.assertNotIn("preroll_request_id", first)
+        rebuilt = self.event(worker, "started", generation)
+        self.assertTrue(rebuilt["preroll"])
+        self.assertEqual(rebuilt["window_start_frame"], HOP)
+        last, = self.collect(worker, generation)
+        self.assertEqual(backend.calls, 5)
+        np.testing.assert_array_equal(last["samples"], reference[2]["samples"])
+        self.assertTrue(last["inference_reused"])
+        self.assertEqual(last["request_id"], clipped["request_id"])
+        self.assertEqual(last["preroll_request_id"], rebuilt["request_id"])
+
     def test_rewind_reuses_rebuilt_overlap_while_successor_is_pending(self):
         worker, backend, reference = self._check_whole_track_replay(frames=270 * RATE)
         disk = worker._finalized_hops.disk

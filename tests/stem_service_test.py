@@ -392,6 +392,31 @@ class ServiceTest(unittest.TestCase):
                     harness.event("accepted", identifier=harness.ack(chunk))
                     harness.close_clean()
 
+    def test_cached_preroll_after_replay_requires_cached_predecessor(self):
+        for replay in (True, False):
+            with self.subTest(replay=replay):
+                def mutate(event):
+                    if event["event"] == "chunk" and (replay or event["frame_start"]):
+                        event.update(inference_reused=True, overlap_ms=.25)
+                        event.pop("request_ms")
+                        if event["frame_start"]:
+                            event["preroll_request_id"] = 3
+
+                harness = Harness(self, frames=HOP + 17,
+                                  configure=lambda worker: setattr(worker, "mutate", mutate)).start()
+                harness.event("ready")
+                harness.event("accepted", identifier=harness.send("load", frame=0))
+                first = harness.event("chunk")
+                self.assertNotIn("preroll_request_id", first)
+                if replay:
+                    last = harness.event("chunk")
+                    self.assertEqual(last["preroll_request_id"], 3)
+                    for chunk in (first, last):
+                        harness.event("accepted", identifier=harness.ack(chunk))
+                    harness.close_clean()
+                else:
+                    self.assertIn("invalid cached stem preroll request", str(harness.finish(error=True)))
+
     def test_cached_preroll_request_is_bound_to_first_overlap_lease(self):
         for frame, predecessor, valid in ((HOP + 17, 2, True),
                                           (HOP + 17, 1, False),
@@ -1989,7 +2014,7 @@ for line in sys.stdin:
 
 class PhaseObservationAnalysisTest(unittest.TestCase):
     def summary(self, phases, terminal_records=(), *, hour_request=None, mode="live-stems-hour",
-                preroll=False, first_frame=0):
+                preroll=False, first_frame=0, previous=None):
         from tools.experiments.run_manual_playback_soak import summarize_live_observations
 
         setup = {"input_frames": first_frame + 17, "output_frames": 19, "factory_entry_ns": 1,
@@ -1998,22 +2023,30 @@ class PhaseObservationAnalysisTest(unittest.TestCase):
                   "observation_counters": {"producer_finished": True, "dropped": 0, "invalid_clock_reads": 0,
                                            "retained": 4, "attempted": 4}}
         rows = [{"type": "setup", "context": setup}]
-        kinds = (2, 3, 4, 5)
+        kinds = [2, 3, 4]
+        start = first_frame
+        if previous is not None:
+            start -= HOP
+            kinds.append(5)
         if hour_request is not None:
             native["mode"] = mode
-            kinds = (2, 3, 4, 11, 5)
+            kinds.append(11)
+        kinds.append(5)
         for ordinal, kind in enumerate(kinds, 1):
             row = {"type": "record", "kind": kind, "ordinal": ordinal, "observed_ns": ordinal * 100,
-                   "epoch": 11, "generation": 1, "command_id": 7, "input_first": first_frame, "input_frames": 0,
+                   "epoch": 11, "generation": 1, "command_id": 7, "input_first": start, "input_frames": 0,
                    "output_first": 0, "output_frames": 0, "telemetry_dropped_present": False}
             if kind == 11:
                 row.update(request_id=hour_request, input_first=0 if preroll else first_frame,
                            worker_preroll=preroll, worker_started_seconds=1000.)
             if kind == 5:
-                row.update(input_frames=17, final=True, lease_sequence=1, request_id=42,
-                           validated_ns=ordinal * 100 + 50,
+                final = ordinal == len(kinds)
+                row.update(input_first=first_frame if final else start, input_frames=17 if final else HOP,
+                           final=final, lease_sequence=2 if final and previous is not None else 1,
+                           request_id=42 if final else 41, validated_ns=ordinal * 100 + 50,
                            worker_ready_seconds=1000.25, service_published_seconds=1000.375,
-                           hop_service_present=True, hop_service_ms=125.0, **phases)
+                           hop_service_present=True, hop_service_ms=125.0 if final else 1.,
+                           **(phases if final else previous))
             rows.append(row)
         for fields in terminal_records:
             ordinal = len(rows)
@@ -2094,6 +2127,23 @@ class PhaseObservationAnalysisTest(unittest.TestCase):
                 self.assertEqual(result["inference_dependent_service_hops"]["count"], int(matched))
                 hop = result["chunk_phases"]["hops"][0]
                 self.assertEqual(hop.get("matching_preroll_request_id"), 43 if matched else None)
+
+    def test_replay_gap_counts_only_the_hop_waiting_for_overlap(self):
+        cached = {"inference_reused": True, "overlap_ms": .25}
+        rebuilt = cached | {"preroll_request_id": 43}
+        for phases, starts, expected in ((rebuilt, {}, 1), (cached, {"hour_request": 43, "preroll": True}, 1),
+                                          (cached, {}, 0)):
+            with self.subTest(phases=phases, starts=starts):
+                result = self.summary(phases, ({},), first_frame=HOP, previous=cached, **starts)
+                self.assertEqual(result["service_hops"]["count"], 2)
+                self.assertEqual(result["inferred_service_hops"]["count"], 0)
+                dependent = result["inference_dependent_service_hops"]
+                self.assertEqual(dependent["count"], expected)
+                if expected:
+                    self.assertEqual(dependent["nearest_rank_p99_ms"], 125.)
+                    self.assertEqual(result["chunk_phases"]["hops"][1]["matching_preroll_request_id"], 43)
+        with self.assertRaisesRegex(RuntimeError, "Invalid cached stem preroll request"):
+            self.summary(rebuilt, first_frame=HOP, previous={})
 
     def test_cached_target_binds_predecessor_without_current_generation_start(self):
         cached = {"inference_reused": True, "overlap_ms": .25, "preroll_request_id": 43}

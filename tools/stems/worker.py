@@ -1651,18 +1651,18 @@ class StemWorker:
         with self._condition:
             overlap = self._weighted_overlap_locked(start, source)
         if overlap is not None:
-            return overlap
+            return overlap, None
         prior = self._read_finalized(finalized, start, source, overlap_only=True)
         self._check(command)
         if prior is not None:
-            return prior[2]
+            return prior[2], None
         request_id, weighted, _, _ = self._weighted_for_window(
             command, source, start, index, preroll=True, cached=None)
         with self._condition:
             if self._closed or self._command != command:
                 raise _Superseded
             self._retire_inference_locked(request_id)
-        return weighted[1]
+        return weighted[1], request_id
 
     def _flush_replay(self):
         write = self._deferred_replay
@@ -1759,7 +1759,7 @@ class StemWorker:
                 weighted = None
             else:
                 if index > target_window and previous is None:
-                    previous = self._recover_overlap(command, finalized, source, index)
+                    previous, preroll_request = self._recover_overlap(command, finalized, source, index)
                 request_id, weighted, overlap_started, timings = self._weighted_for_window(
                     command, source, start, target_window, preroll, cached)
                 overlap_tail = weighted[1]
@@ -1815,10 +1815,11 @@ class StemWorker:
                      "overlap_ms": (ready - overlap_started) * 1000,
                      "hop_service_ms": (ready - service_started) * 1000,
                      "control_latency_ms": (ready - command.issued) * 1000}
-            # The cached target may depend on a predecessor that started
-            # under another generation. Carry its identity with this lease.
-            if index == target_window and preroll_request is not None and timings.get("inference_reused"):
+            # An initial seek or a gap in replay can require fresh overlap
+            # even when the target is cached. Charge only this hop.
+            if preroll_request is not None and timings.get("inference_reused"):
                 event["preroll_request_id"] = preroll_request
+            preroll_request = None
             with self._condition:
                 if self._closed or self._command != command:
                     raise _Superseded
