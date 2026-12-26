@@ -2390,6 +2390,67 @@ private slots:
         QVERIFY(ui_->endpoint.calls.isEmpty());
     }
 
+    void heldLibraryLoadCancelsOnChange_data()
+    {
+        QTest::addColumn<int>("deck");
+        QTest::addColumn<bool>("changeMode");
+        QTest::newRow("load-a-then-select-another-track") << 0 << false;
+        QTest::newRow("load-b-then-enable-stems") << 1 << true;
+    }
+
+    void heldLibraryLoadCancelsOnChange()
+    {
+        QFETCH(int, deck);
+        QFETCH(bool, changeMode);
+        const QString first(64, 'a'), second(64, 'b');
+        ui_->endpoint.setStemsAvailable(true);
+        ui_->endpoint.setLibrary({
+            QVariantMap{{"id", first}, {"name", "First"}, {"path", "/first.wav"},
+                        {"durationSeconds", 90.0}, {"available", true}},
+            QVariantMap{{"id", second}, {"name", "Second"}, {"path", "/second.wav"},
+                        {"durationSeconds", 60.0}, {"available", true}}});
+        QVERIFY(ui_->openLibrary(deck));
+        QTRY_VERIFY(ui_->item("libraryTrack0") && ui_->item("libraryTrack1"));
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(ui_->item("libraryTrack0")));
+        auto* load = ui_->item(deck ? "deck1Load" : "deck0Load");
+        auto* change = ui_->item(changeMode ? "libraryPreparedStems" : "libraryTrack1");
+        QVERIFY(load && change && change->isVisible() && load->isEnabled());
+        auto* path = ui_->item(deck ? "deck1Path" : "deck0Path");
+        QVERIFY(path);
+        QTRY_COMPARE(path->property("text").toString(), QString("/first.wav"));
+        const auto held = ui_->center(load);
+        auto touch = QTest::touchEvent(ui_->window, touchDevice_.get(), false);
+        touchActive_ = true;
+        touch.press(0, held, ui_->window).commit();
+        QTRY_VERIFY(load->property("pressed").toBool());
+        auto* accessible = QAccessible::queryAccessibleInterface(change);
+        QVERIFY(accessible && accessible->actionInterface());
+        auto* actions = accessible->actionInterface();
+        const auto action = changeMode ? QAccessibleActionInterface::toggleAction()
+                                       : QAccessibleActionInterface::pressAction();
+        QVERIFY(actions->actionNames().contains(action));
+        actions->doAction(action);
+        if (changeMode) {
+            QTRY_VERIFY(change->property("checked").toBool());
+        } else {
+            QTRY_COMPARE(path->property("text").toString(), QString("/second.wav"));
+        }
+        touch.release(0, held, ui_->window).commit();
+        touchActive_ = false;
+        QTRY_VERIFY(!load->property("pressed").toBool());
+        QCOMPARE(ui_->endpoint.calls.size(), 0);
+
+        // An ordinary playback update on the peer must not invalidate a fresh press.
+        QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(load));
+        ui_->endpoint.snapshotDeck(1 - deck, {{"positionSeconds", 3.0}});
+        QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(load));
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        const auto call = ui_->endpoint.calls.first().toMap();
+        QCOMPARE(call["deck"].toInt(), deck);
+        QCOMPARE(call["id"].toString(), changeMode ? first : second);
+        QCOMPARE(call["action"].toString(), changeMode ? QString("libraryStemLoad") : QString("libraryLoad"));
+    }
+
     void librarySelectionLoadsByIdAndEditingRestoresRawPath()
     {
         const QString id(64, QLatin1Char('a'));

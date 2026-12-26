@@ -550,17 +550,46 @@ ApplicationWindow {
             if (amplitude === 0) return "−∞ dBFS (silence)"
             return (20 * Math.log(amplitude) / Math.LN10).toFixed(2) + " dBFS"
         }
-        function load(deck) {
-            const stems = deckController.stemsAvailable && stemPreparation.checked
-            if (selectedId.length > 0) {
-                if (stems && recoveryApproved && recoverySourceId === selectedId)
-                    deckController.loadLibraryStemTrackWithRecoveryRange(deck, selectedId, recoveryInSeconds, recoveryOutSeconds)
-                else if (stems) deckController.loadLibraryStemTrack(deck, selectedId)
-                else deckController.loadLibraryTrack(deck, selectedId)
-            } else {
-                const url = window.localUrl(deck === 0 ? sourceA.text : sourceB.text)
-                if (stems) deckController.loadStemDeck(deck, url)
-                else deckController.loadDeck(deck, url)
+        component DeckLoadButton: Button {
+            required property int deckIndex
+            required property string sourcePath
+            readonly property string sourceId: library.selectedId
+            readonly property bool stems: deckController.stemsAvailable && stemPreparation.checked
+            readonly property bool withRange: stems && library.recoveryApproved
+                                              && library.recoverySourceId === sourceId
+            readonly property real rangeStart: withRange ? library.recoveryInSeconds : 0
+            readonly property real rangeEnd: withRange ? library.recoveryOutSeconds : 0
+            enabled: library.canLoad(sourcePath)
+            Layout.minimumWidth: 116
+            Layout.minimumHeight: 44
+
+            // Another input can change the load request before this button is released.
+            property bool requestValid: false
+            onPressed: requestValid = true
+            onCanceled: requestValid = false
+            onEnabledChanged: if (!enabled) requestValid = false
+            onSourcePathChanged: requestValid = false
+            onSourceIdChanged: requestValid = false
+            onStemsChanged: requestValid = false
+            onWithRangeChanged: requestValid = false
+            onRangeStartChanged: requestValid = false
+            onRangeEndChanged: requestValid = false
+            onClicked: if (requestValid) load()
+            function accessiblePressAction() {
+                if (!pressed) load()
+            }
+            function load() {
+                if (!enabled) return
+                if (sourceId.length > 0) {
+                    if (withRange)
+                        deckController.loadLibraryStemTrackWithRecoveryRange(deckIndex, sourceId, rangeStart, rangeEnd)
+                    else if (stems) deckController.loadLibraryStemTrack(deckIndex, sourceId)
+                    else deckController.loadLibraryTrack(deckIndex, sourceId)
+                } else {
+                    const url = window.localUrl(sourcePath)
+                    if (stems) deckController.loadStemDeck(deckIndex, url)
+                    else deckController.loadDeck(deckIndex, url)
+                }
             }
         }
         Dialog {
@@ -821,7 +850,7 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             Layout.minimumHeight: 44
                             onTextEdited: { library.cancelFileBrowse(); library.selectedId = "" }
-                            onAccepted: if (loadA.enabled) library.load(0)
+                            onAccepted: loadA.load()
                             Accessible.name: "Deck A local audio path"
                         }
                         Button {
@@ -844,17 +873,12 @@ ApplicationWindow {
                             Accessible.name: "Add Deck A path to local library"
                             Accessible.description: "Save this track in the library without loading a deck."
                         }
-                        Button {
+                        DeckLoadButton {
                             id: loadA
+                            deckIndex: 0
+                            sourcePath: sourceA.text
                             objectName: "deck0Load"
                             text: "LOAD A"
-                            enabled: library.canLoad(sourceA.text)
-                            Layout.minimumWidth: 116
-                            Layout.minimumHeight: 44
-                            onClicked: library.load(0)
-                            function accessiblePressAction() {
-                                if (enabled && !pressed) clicked()
-                            }
                             Accessible.name: "Load Deck A"
                         }
                     }
@@ -877,7 +901,7 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             Layout.minimumHeight: 44
                             onTextEdited: { library.cancelFileBrowse(); library.selectedId = "" }
-                            onAccepted: if (loadB.enabled) library.load(1)
+                            onAccepted: loadB.load()
                             Accessible.name: "Deck B local audio path"
                         }
                         Button {
@@ -900,17 +924,12 @@ ApplicationWindow {
                             Accessible.name: "Add Deck B path to local library"
                             Accessible.description: "Save this track in the library without loading a deck."
                         }
-                        Button {
+                        DeckLoadButton {
                             id: loadB
+                            deckIndex: 1
+                            sourcePath: sourceB.text
                             objectName: "deck1Load"
                             text: "LOAD B"
-                            enabled: library.canLoad(sourceB.text)
-                            Layout.minimumWidth: 116
-                            Layout.minimumHeight: 44
-                            onClicked: library.load(1)
-                            function accessiblePressAction() {
-                                if (enabled && !pressed) clicked()
-                            }
                             Accessible.name: "Load Deck B"
                         }
                     }
