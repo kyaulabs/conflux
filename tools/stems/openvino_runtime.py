@@ -233,11 +233,32 @@ def fold_frequency_bins(model, ops):
     model.validate_nodes_and_infer_types()
 
 
+def expand_pointwise_channels(model, ops):
+    # The residual blocks mix channels independently at every time step.
+    # [out, in] @ [batch, in, time] keeps time contiguous for the following
+    # normalization, avoiding a pair of layout conversions per expansion.
+    for node in model.get_ordered_ops():
+        if node.get_type_name() != "Convolution":
+            continue
+        source, weights = node.input_values()
+        shape = tuple(weights.shape)
+        if shape not in ((96, 6, 1), (192, 12, 1), (384, 24, 1), (768, 48, 1)):
+            continue
+        if (list(node.get_strides()) != [1] or list(node.get_dilations()) != [1]
+                or list(node.get_pads_begin()) != [0] or list(node.get_pads_end()) != [0]):
+            continue
+        matrix = ops.reshape(weights, list(shape[:2]), False)
+        expanded = ops.matmul(matrix, source, False, False)
+        node.output(0).replace(expanded.output(0))
+    model.validate_nodes_and_infer_types()
+
+
 def compile_cpu(ov, package, threads, cache):
     graph, weights = model_bytes(package, runtime=ov)
     core = ov.Core()
     model = core.read_model(graph, weights)
     fold_frequency_bins(model, ov.opset13)
+    expand_pointwise_channels(model, ov.opset13)
     settings = {"INFERENCE_NUM_THREADS": threads, "NUM_STREAMS": 1,
                 "INFERENCE_PRECISION_HINT": "f32", "PERFORMANCE_HINT": "LATENCY"}
     if cache:
