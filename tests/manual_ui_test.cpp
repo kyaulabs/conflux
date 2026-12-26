@@ -7995,6 +7995,77 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
         QVERIFY(ui_->closeAudioSettings());
     }
 
+    void heldApplyTracksOutputSelection_data()
+    {
+        QTest::addColumn<bool>("recording");
+        QTest::addColumn<bool>("finalize");
+        QTest::newRow("new-default-master") << false << false;
+        QTest::newRow("recording-finished-with-new-default") << true << true;
+        QTest::newRow("recording-keeps-active-master") << true << false;
+    }
+
+    void heldApplyTracksOutputSelection()
+    {
+        QFETCH(bool, recording);
+        QFETCH(bool, finalize);
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.setReady(true);
+        ui_->endpoint.setActiveMasterPorts({"port1", "port2"});
+        if (recording) ui_->endpoint.setRecording(finalize ? "Finalizing" : "Recording", true);
+        QVERIFY(ui_->openAudioSettings());
+        ui_->endpoint.calls.clear();
+        auto* apply = ui_->item("audioRoutingApply");
+        QVERIFY(apply && apply->isEnabled());
+        const auto held = ui_->center(apply);
+        QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, held);
+        QVERIFY(apply->property("pressed").toBool());
+        ui_->endpoint.setDefaultMasterPorts({"port3", "port4"});
+        if (finalize) ui_->endpoint.setRecording("Complete", false);
+        ui_->endpoint.snapshotDeck(0, {{"positionSeconds", 3.0}});
+        QVERIFY(apply->isEnabled());
+        QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, held);
+        const bool pinned = recording && !finalize;
+        QCOMPARE(ui_->endpoint.calls.size(), pinned ? 1 : 0);
+
+        if (!pinned) {
+            // A new, deliberate activation can apply the new default.
+            auto* accessible = QAccessible::queryAccessibleInterface(apply);
+            QVERIFY(accessible && accessible->actionInterface());
+            accessible->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
+        }
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        const auto request = ui_->endpoint.calls.first().toMap();
+        QCOMPARE(request["action"].toString(), QString("routing"));
+        QCOMPARE(request["preserveMaster"].toBool(), pinned);
+    }
+
+    void heldApplyRejectsSecondActivation()
+    {
+        QVERIFY(ui_->openAudioSettings());
+        choosePort("cueLeftPort", 3);
+        choosePort("cueRightPort", 4);
+        auto* apply = ui_->item("audioRoutingApply");
+        QVERIFY(apply && apply->isEnabled());
+        ui_->endpoint.calls.clear();
+        const auto held = ui_->center(apply);
+        auto touch = QTest::touchEvent(ui_->window, touchDevice_.get(), false);
+        touchActive_ = true;
+        touch.press(0, held, ui_->window).commit();
+        QTRY_VERIFY(apply->property("pressed").toBool());
+        auto* accessible = QAccessible::queryAccessibleInterface(apply);
+        QVERIFY(accessible && accessible->actionInterface());
+        accessible->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
+        const auto beforeRelease = ui_->endpoint.calls.size();
+        touch.release(0, held, ui_->window).commit();
+        touchActive_ = false;
+        QTRY_VERIFY(!apply->property("pressed").toBool());
+        QCOMPARE(beforeRelease, 0);
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        const auto request = ui_->endpoint.calls.first().toMap();
+        QCOMPARE(request["cueLeft"].toString(), QString("port3"));
+        QCOMPARE(request["cueRight"].toString(), QString("port4"));
+    }
+
     void audioSettingsCanChangeOnlyCueWhileRecording()
     {
         ui_->endpoint.setActiveMasterPorts({"port1", "port2"});

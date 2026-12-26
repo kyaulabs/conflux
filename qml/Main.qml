@@ -1335,6 +1335,12 @@ ApplicationWindow {
         }
         readonly property var masterOptions: [{key: "", label: "Default master"}].concat(playbackOptions)
         readonly property var cueOptions: [{key: "", label: "Cue disabled"}].concat(playbackOptions)
+        readonly property bool preserveMaster: visible && deckController.recording.active
+        readonly property var implicitMaster: {
+            if (!visible || masterLeft) return []
+            const routing = deckController.audioRouting
+            return preserveMaster && !routing.masterLeft ? routing.activeMasterPorts : routing.defaultMasterPorts
+        }
         readonly property string routingValidationMessage: {
             if (!visible)
                 return ""
@@ -1344,18 +1350,15 @@ ApplicationWindow {
             const keys = [masterLeft, masterRight, cueLeft, cueRight].filter(key => key.length > 0)
             if (keys.some(key => optionIndex(playbackOptions, key) < 0))
                 return qsTr("An output is unavailable. Select another playback port.")
-            const routing = deckController.audioRouting
-            const keepActiveDefault = deckController.recording.active && !routing.masterLeft
-            const defaultMaster = keepActiveDefault ? routing.activeMasterPorts : routing.defaultMasterPorts
-            const master = masterLeft ? [masterLeft, masterRight] : defaultMaster
+            const master = masterLeft ? [masterLeft, masterRight] : implicitMaster
             if (!masterLeft)
                 keys.push(...master)
             if (keys.some((key, index) => keys.indexOf(key) !== index))
                 return qsTr("Master and cue must use distinct playback ports.")
             if (!pairUsesSameSink(masterLeft, masterRight) || !pairUsesSameSink(cueLeft, cueRight))
                 return qsTr("Choose both channels of each pair from the same output device.")
-            if (deckController.recording.active) {
-                const active = routing.activeMasterPorts
+            if (preserveMaster) {
+                const active = deckController.audioRouting.activeMasterPorts
                 if (active.length !== 2 || master[0] !== active[0] || master[1] !== active[1])
                     return qsTr("Stop recording before changing the master outputs.")
             }
@@ -1577,15 +1580,43 @@ ApplicationWindow {
                             Accessible.name: "Refresh playback ports"
                         }
                         Button {
+                            id: applyOutputs
                             objectName: "audioRoutingApply"
                             text: "APPLY OUTPUTS"
                             Layout.minimumHeight: 44
                             enabled: !deckController.busy && audioSettings.routingValidationMessage.length === 0
+
+                            // A device change or recording completion can redirect a held Apply.
+                            // Compare port keys, since playback updates also refresh the lists.
+                            property bool requestValid: false
+                            readonly property string implicitLeft: audioSettings.implicitMaster[0] ?? ""
+                            readonly property string implicitRight: audioSettings.implicitMaster[1] ?? ""
+                            onPressed: requestValid = true
+                            onCanceled: requestValid = false
+                            onEnabledChanged: if (!enabled) requestValid = false
+                            onImplicitLeftChanged: requestValid = false
+                            onImplicitRightChanged: requestValid = false
+                            Connections {
+                                target: audioSettings
+                                function onMasterLeftChanged() { applyOutputs.requestValid = false }
+                                function onMasterRightChanged() { applyOutputs.requestValid = false }
+                                function onCueLeftChanged() { applyOutputs.requestValid = false }
+                                function onCueRightChanged() { applyOutputs.requestValid = false }
+                                function onPreserveMasterChanged() { applyOutputs.requestValid = false }
+                            }
                             onClicked: {
+                                if (!requestValid) return
+                                requestValid = false
+                                apply()
+                            }
+                            function accessiblePressAction() {
+                                if (!pressed) apply()
+                            }
+                            function apply() {
                                 if (enabled)
                                     deckController.configureAudioRouting(audioSettings.masterLeft, audioSettings.masterRight,
                                                                          audioSettings.cueLeft, audioSettings.cueRight,
-                                                                         deckController.recording.active)
+                                                                         audioSettings.preserveMaster)
                             }
                             Accessible.name: "Apply master and headphone cue outputs"
                         }

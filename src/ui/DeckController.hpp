@@ -256,6 +256,7 @@ private:
     };
     struct InstallResult {
         std::unique_ptr<audio::LiveSession> session;
+        audio::RoutingConfig routing;
         QString error;
         std::array<bool, audio::RenderCore::deckCount> lostLiveOwners{};
     };
@@ -284,7 +285,7 @@ private:
                            QVariantList waveform = {});
     void loadLibrary(int deck, const QString& sourceId, bool stems);
     void installed();
-    void installSession(std::unique_ptr<audio::PreparedPlayback> retiredPlayback = {},
+    void installSession(audio::RoutingConfig routing, std::unique_ptr<audio::PreparedPlayback> retiredPlayback = {},
                         std::shared_ptr<const PreparedPcm> retiredClip = {});
     void publishReplacement();
     void collectReplacement();
