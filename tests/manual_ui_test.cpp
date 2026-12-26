@@ -3098,13 +3098,33 @@ private slots:
         QVERIFY(!jumpB->isEnabled());
         QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(jumpB));
         QCOMPARE(ui_->endpoint.calls.size(), 0);
-        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(jumpA));
+        // Reloading the same source keeps the button enabled but replaces
+        // the deck that owned the press. A fresh press must still work.
+        const auto point = ui_->center(jumpA);
+        QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        QVERIFY(jumpA->property("pressed").toBool());
+        QTest::mouseMove(ui_->window, point - QPoint(int(jumpA->width() / 2) + 5, 0));
+        QVERIFY(!jumpA->property("pressed").toBool());
+        ui_->endpoint.snapshotDeck(0, {{"sourceGeneration", qulonglong(2)}});
+        QTest::mouseMove(ui_->window, point);
+        QVERIFY(jumpA->property("pressed").toBool());
+        QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        QCOMPARE(ui_->endpoint.calls.size(), 0);
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
         QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
         ui_->endpoint.setSourceId(1, id);
         QTRY_VERIFY(jumpB->isEnabled());
         jumpB->forceActiveFocus();
         QTRY_VERIFY(jumpB->hasActiveFocus());
-        QTest::keyClick(ui_->window, Qt::Key_Space);
+        QTest::keyPress(ui_->window, Qt::Key_Space);
+        QVERIFY(jumpB->property("pressed").toBool());
+        ui_->endpoint.snapshotDeck(1, {{"sourceGeneration", qulonglong(2)}});
+        QTest::keyRelease(ui_->window, Qt::Key_Space);
+        QCOMPARE(ui_->endpoint.calls.size(), 1);
+        // Replacing only the other deck must preserve the held jump.
+        QTest::keyPress(ui_->window, Qt::Key_Space);
+        ui_->endpoint.snapshotDeck(0, {{"sourceGeneration", qulonglong(3)}});
+        QTest::keyRelease(ui_->window, Qt::Key_Space);
         QTRY_COMPARE(ui_->endpoint.calls.size(), 2);
         for (int deck = 0; deck < 2; ++deck) {
             const auto call = ui_->endpoint.calls[deck].toMap();
