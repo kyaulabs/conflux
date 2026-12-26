@@ -127,8 +127,44 @@ Item {
         return Math.floor(value / 60) + ":" + String(value % 60).padStart(2, "0")
     }
     onCanEditBpmChanged: { if (!canEditBpm && bpmEditor) bpmEditor.close() }
-    onSourceIdChanged: { hotCueDeleteMode = false; if (bpmEditor) bpmEditor.close(); if (jogInput) jogInput.finishScratch(); if (residentHoldDialog) residentHoldDialog.close() }
-    onSourceGenerationChanged: { if (jogInput) jogInput.finishScratch() }
+    // A key held through a track change can repeat without a new physical press.
+    property int repeatKey: 0
+    function acceptStepKey(event) {
+        event.accepted = true
+        if (!event.isAutoRepeat)
+            repeatKey = event.key
+        return repeatKey === event.key
+    }
+    function releaseStepKey(event) {
+        if (repeatKey !== event.key)
+            return
+        event.accepted = true
+        if (!event.isAutoRepeat)
+            repeatKey = 0
+    }
+    function stepHorizontal(slider, event) {
+        if (event.key !== Qt.Key_Left && event.key !== Qt.Key_Right)
+            return
+        if (acceptStepKey(event)) {
+            const increase = (event.key === Qt.Key_Right) !== slider.mirrored
+            slider.requestStep(increase ? slider.stepSize : -slider.stepSize)
+        }
+    }
+    Connections {
+        target: surface.Window.window
+        function onActiveFocusItemChanged() { surface.repeatKey = 0 }
+    }
+    onSourceIdChanged: {
+        repeatKey = 0
+        hotCueDeleteMode = false
+        if (bpmEditor) bpmEditor.close()
+        if (jogInput) jogInput.finishScratch()
+        if (residentHoldDialog) residentHoldDialog.close()
+    }
+    onSourceGenerationChanged: {
+        repeatKey = 0
+        if (jogInput) jogInput.finishScratch()
+    }
     onCanScratchChanged: { if (!canScratch && jogInput) jogInput.finishScratch() }
     onLoadProgressChanged: { if (waveform) waveform.requestPaint() }
     onShowingPreparationChanged: { if (waveform) waveform.requestPaint() }
@@ -588,17 +624,8 @@ Item {
                 if (enabled && visible && !seekInput.gestureActive)
                     surface.controller.jogFrames(surface.deckIndex, Math.round(seconds * 48000))
             }
-            Keys.onPressed: event => {
-                if (event.key !== Qt.Key_Left && event.key !== Qt.Key_Right)
-                    return
-                const increase = (event.key === Qt.Key_Right) !== mirrored
-                requestStep(increase ? stepSize : -stepSize)
-                event.accepted = true
-            }
-            Keys.onReleased: event => {
-                if (event.key === Qt.Key_Left || event.key === Qt.Key_Right)
-                    event.accepted = true
-            }
+            Keys.onPressed: event => surface.stepHorizontal(seek, event)
+            Keys.onReleased: event => surface.releaseStepKey(event)
             property bool inputReady: false
             property bool restoringAcknowledgement: false
             property real acknowledgedValue: 0
@@ -953,17 +980,8 @@ Item {
                     if (enabled && surface.deck.stemBank)
                         surface.controller.setStemGain(surface.deckIndex, index, delta, true)
                 }
-                Keys.onPressed: event => {
-                    if (event.key !== Qt.Key_Left && event.key !== Qt.Key_Right)
-                        return
-                    const increase = (event.key === Qt.Key_Right) !== mirrored
-                    requestStep(increase ? stepSize : -stepSize)
-                    event.accepted = true
-                }
-                Keys.onReleased: event => {
-                    if (event.key === Qt.Key_Left || event.key === Qt.Key_Right)
-                        event.accepted = true
-                }
+                Keys.onPressed: event => surface.stepHorizontal(stemLevel, event)
+                Keys.onReleased: event => surface.releaseStepKey(event)
                 property bool inputReady: false
                 property bool restoringAcknowledgement: false
                 property real acknowledgedValue: 1
@@ -1265,11 +1283,10 @@ Item {
                 direction = 1
             else if (event.key === Qt.Key_Left || event.key === Qt.Key_Down)
                 direction = -1
-            if (direction) {
+            if (direction && surface.acceptStepKey(event))
                 jog.step(direction * ((event.modifiers & Qt.ShiftModifier) ? 48000 : 480))
-                event.accepted = true
-            }
         }
+        Keys.onReleased: event => surface.releaseStepKey(event)
         Rectangle {
             anchors.fill: parent
             radius: width / 2
@@ -1664,22 +1681,25 @@ Item {
                 if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
                     return
                 const step = (event.modifiers & Qt.ShiftModifier) ? 1 : .1
+                let delta = 0
                 if (event.key === Qt.Key_Down || event.key === Qt.Key_Right)
-                    requestStep(step)
+                    delta = step
                 else if (event.key === Qt.Key_Up || event.key === Qt.Key_Left)
-                    requestStep(-step)
+                    delta = -step
                 else if (event.key === Qt.Key_PageDown)
-                    requestStep(1)
+                    delta = 1
                 else if (event.key === Qt.Key_PageUp)
-                    requestStep(-1)
-                else if (event.key === Qt.Key_Home)
-                    requestBpm(minimumValue)
-                else if (event.key === Qt.Key_End)
-                    requestBpm(maximumValue)
-                else
+                    delta = -1
+                else if (event.key !== Qt.Key_Home && event.key !== Qt.Key_End)
                     return
-                event.accepted = true
+                if (!surface.acceptStepKey(event))
+                    return
+                if (delta)
+                    requestStep(delta)
+                else
+                    requestBpm(event.key === Qt.Key_Home ? minimumValue : maximumValue)
             }
+            Keys.onReleased: event => surface.releaseStepKey(event)
             onValueChanged: {
                 if (restoringAcknowledgement)
                     return
