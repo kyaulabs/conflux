@@ -681,6 +681,7 @@ private:
                 integer(value.value("frame")) == pending_.frame, "Stem accepted generation or anchor differs");
             generation_ = returnedGeneration; loaded_ = active_ = true; sourceSeen_ = rawComplete_ = false;
             rawFirst_ = rawNext_ = convertedInput_ = pending_.frame; acceptedEpoch_ = pending_.epoch;
+            canPreroll_ = true;
             publishedEnd_ = pending_.target;
             auto record = observation(Kind::CommandAccepted);
             record.commandId = pending_.id; record.inputFirst44100 = pending_.frame;
@@ -753,7 +754,7 @@ private:
         std::uint64_t prerollRequestId = 0;
         if (value.contains("preroll_request_id")) {
             prerollRequestId = integer(value.value("preroll_request_id"));
-            require(inferenceReused && rawNext_ == rawFirst_ && rawNext_ >= hop &&
+            require(inferenceReused && canPreroll_ && rawNext_ >= hop &&
                 rawNext_ % hop < windowFrames - hop && prerollRequestId > 0 && prerollRequestId != requestId,
                 "Invalid cached stem preroll request");
         }
@@ -775,6 +776,7 @@ private:
         auto& lease = leases_[slot];
         lease.occupied = true; lease.generation = generation_; lease.sequence = ++lastSequence_;
         lease.first = rawNext_; lease.frames = frames; rawNext_ += frames;
+        canPreroll_ = inferenceReused; // A replay body can lack the next overlap.
         lease.fd = std::make_unique<Descriptor>(openCacheFile(serviceDirectory_->get(), file.toLatin1().constData()));
         lease.before = statusOf(lease.fd->get());
         require(lease.before.st_size >= 0 && std::uint64_t(lease.before.st_size) == frames * 32, "Live lease size differs");
@@ -1085,6 +1087,7 @@ private:
     QJsonObject runtimeReady_;
     bool ready_ = false, loaded_ = false, active_ = false, sourceSeen_ = false,
         rawComplete_ = false, finished_ = false, closing_ = false, closed_ = false;
+    bool canPreroll_ = false;
     bool diagnosticDrain_ = false, diagnosticReady_ = false;
     std::uint64_t packetReadyNs_ = 0, firstFullNs_ = 0;
     bool fullObserved_ = false;

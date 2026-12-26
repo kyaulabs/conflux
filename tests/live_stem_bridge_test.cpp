@@ -291,7 +291,9 @@ StemServiceFixture diagnosticDrainFixture(const QString& directory, const QByteA
         while not marker('.tail-release').exists() and not stop and time.monotonic() < deadline:
             time.sleep(.005)
 )PY");
-    replace("    if MODE in ['timing', 'timing-no-hop', 'timing-partial', 'timing-zero']:\n", R"PY(    if DRAIN_MODE == 'tail': event['hop_service_ms'] = 350.125 if chunks else .125
+    replace("    if MODE in ['timing', 'timing-no-hop', 'timing-partial', 'timing-zero']:\n", R"PY(    if DRAIN_MODE == 'tail':
+        event.update(inference_reused=True, overlap_ms=.125, hop_service_ms=350.125 if chunks else .125)
+        if chunks: event['preroll_request_id'] = 3
     if MODE in ['timing', 'timing-no-hop', 'timing-partial', 'timing-zero']:
 )PY");
     replace("            elif kind == 'ack':\n", R"PY(            elif kind == 'ack':
@@ -523,6 +525,7 @@ private slots:
                 "Diagnostic finish lost the native child exit status");
             const auto tail = std::ranges::find_if(rows, [](const auto& row) { return row.kind == ObservationKind::ChunkValidated && row.requestId == 2; });
             require(tail != rows.end() && tail->inputFirst44100 == hop && tail->inputFrames44100 == 211 && tail->final &&
+                tail->inferenceReused && tail->prerollRequestId == 3 &&
                 tail->hopServicePresent && tail->hopServiceMs == 350.125 &&
                 std::ranges::count_if(rows, [](const auto& row) { return row.kind == ObservationKind::ChunkValidated; }) == 2,
                 "Delayed final raw hop/timing disappeared from the diagnostic evidence");
