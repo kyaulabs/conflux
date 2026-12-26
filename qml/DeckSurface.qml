@@ -882,6 +882,20 @@ Item {
         modal: true
         width: Math.min(560, parent.width - 48)
         title: surface.deckName + " stem recovery"
+        readonly property string transportRevision: String(surface.residentHold.transportRevision)
+        onTransportRevisionChanged: {
+            if (opened && (arm.pressPending || resume.pressPending || cancel.pressPending))
+                close()
+        }
+        // A pointer can leave the button and return before release. Qt clears
+        // pressed while outside, but that gesture still belongs to the old revision.
+        component RecoveryButton: Button {
+            property bool pressPending: false
+            onPressed: pressPending = true
+            onReleased: pressPending = false
+            onCanceled: pressPending = false
+            onVisibleChanged: if (!visible) pressPending = false
+        }
         onVisibleChanged: if (visible && !surface.residentHold.configured) close()
         contentItem: Column {
             enabled: residentHoldDialog.opened
@@ -902,36 +916,39 @@ Item {
                 wrapMode: Text.WordWrap
                 width: residentHoldDialog.availableWidth
             }
-            Button {
+            RecoveryButton {
+                id: arm
                 objectName: "deck" + surface.deckIndex + "RecoveryArm"
                 text: surface.deck.playing ? "ENABLE RECOVERY" : "ENABLE FOR NEXT PLAY"
                 enabled: surface.canControl && Boolean(surface.residentHold.configured) && !surface.residentHold.active
                          && surface.residentHold.status !== "Pending"
                 onClicked: if (enabled) surface.controller.authorizeResidentHold(surface.deckIndex, surface.sourceId,
                     String(surface.residentHold.outputSession), String(surface.residentHold.rangeId),
-                    String(surface.residentHold.sourceGeneration), String(surface.residentHold.transportRevision))
+                    String(surface.residentHold.sourceGeneration), residentHoldDialog.transportRevision)
                 Accessible.name: text + " for " + surface.deckName
             }
-            Button {
+            RecoveryButton {
+                id: resume
                 objectName: "deck" + surface.deckIndex + "RecoveryExit"
                 text: "RESUME WHEN STEMS ARE READY"
                 enabled: surface.canControl && Boolean(surface.residentHold.active) && !surface.residentHold.exitPending
                          && !surface.residentHold.errorCode
                 onClicked: if (enabled) surface.controller.exitResidentHold(surface.deckIndex, surface.sourceId,
                     String(surface.residentHold.outputSession), String(surface.residentHold.rangeId),
-                    String(surface.residentHold.sourceGeneration), String(surface.residentHold.transportRevision))
+                    String(surface.residentHold.sourceGeneration), residentHoldDialog.transportRevision)
                 Accessible.name: "Return " + surface.deckName + " from the held position when stems are ready, at the end of this loop"
                 Accessible.description: surface.residentHold.errorCode
                     ? "Live stems reported an error. Use playback controls to turn recovery off."
                     : "Resume from the held position when stems are ready, at the end of this loop."
             }
-            Button {
+            RecoveryButton {
+                id: cancel
                 objectName: "deck" + surface.deckIndex + "RecoveryCancel"
                 text: "TURN RECOVERY OFF"
                 enabled: surface.canControl && Boolean(surface.residentHold.configured)
                 onClicked: if (enabled) surface.controller.cancelResidentHold(surface.deckIndex, surface.sourceId,
                     String(surface.residentHold.outputSession), String(surface.residentHold.rangeId),
-                    String(surface.residentHold.sourceGeneration), String(surface.residentHold.transportRevision))
+                    String(surface.residentHold.sourceGeneration), residentHoldDialog.transportRevision)
                 Accessible.name: "Turn stem recovery off for " + surface.deckName
             }
         }

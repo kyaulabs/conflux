@@ -8423,6 +8423,77 @@ Transition { NumberAnimation { property: "position"; duration: 350 } }
         QVERIFY(ui_->warnings.isEmpty());
     }
 
+    void recoveryPressCannotFollowTransport_data()
+    {
+        QTest::addColumn<QString>("control");
+        QTest::addColumn<QString>("input");
+        QTest::newRow("enable-space") << QString("Arm") << QString("space");
+        QTest::newRow("enable-touch") << QString("Arm") << QString("touch");
+        QTest::newRow("resume-mouse") << QString("Exit") << QString("mouse");
+        QTest::newRow("cancel-drag-back") << QString("Cancel") << QString("drag");
+    }
+
+    void recoveryPressCannotFollowTransport()
+    {
+        QFETCH(QString, control);
+        QFETCH(QString, input);
+        ui_->endpoint.loadState(0); ui_->endpoint.setReady(true);
+        QVariantMap hold{{"configured", true}, {"active", control == "Exit"}, {"outputSession", "1"},
+                         {"rangeId", "2"}, {"sourceGeneration", "3"}, {"transportRevision", "9007199254740992"}};
+        ui_->endpoint.snapshotDeck(0, {{"liveStems", true}, {"residentHold", hold}});
+        auto* open = ui_->item("deck0Recovery");
+        auto* dialog = ui_->object("deck0RecoveryDialog");
+        QVERIFY(open && dialog);
+        QTRY_VERIFY(open->isEnabled());
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(open));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        auto* button = ui_->item(qPrintable("deck0Recovery" + control));
+        QVERIFY(button && button->isEnabled());
+        button->forceActiveFocus();
+        QTRY_VERIFY(button->hasActiveFocus());
+        const auto point = ui_->center(button);
+        auto touch = QTest::touchEvent(ui_->window, touchDevice_.get(), false);
+        if (input == "space") {
+            QTest::keyPress(ui_->window, Qt::Key_Space);
+        } else if (input == "touch") {
+            touchActive_ = true;
+            touch.press(0, point, ui_->window).commit();
+        } else {
+            QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        }
+        QTRY_VERIFY(button->property("pressed").toBool());
+        ui_->endpoint.snapshotPosition(0, 1.25);
+        QVERIFY(button->property("pressed").toBool());
+        if (input == "drag") {
+            QTest::mouseMove(ui_->window, point - QPoint(0, 60));
+            QVERIFY(!button->property("pressed").toBool());
+        }
+        // Same deck, source, range and session. Only the playback intent changed.
+        hold["transportRevision"] = "9007199254740993";
+        ui_->endpoint.snapshotDeck(0, {{"residentHold", hold}});
+        if (input == "space") {
+            QTest::keyRelease(ui_->window, Qt::Key_Space);
+        } else if (input == "touch") {
+            touch.release(0, point, ui_->window).commit();
+            touchActive_ = false;
+        } else {
+            QTest::mouseMove(ui_->window, point);
+            QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        }
+        QVERIFY(ui_->endpoint.calls.isEmpty());
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(open));
+        QTRY_VERIFY(button->isVisible() && button->isEnabled());
+        hold["transportRevision"] = "9007199254740994";
+        ui_->endpoint.snapshotDeck(0, {{"residentHold", hold}});
+        QVERIFY(dialog->property("visible").toBool());
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(button));
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls.first().toMap()["revision"], hold["transportRevision"]);
+        QVERIFY(ui_->warnings.isEmpty());
+    }
+
     void recoveryControlsRouteExactTicketsAndCloseOnSourceChange()
     {
         const QString id(64, QLatin1Char('b'));
