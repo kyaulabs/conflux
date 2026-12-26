@@ -516,6 +516,24 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(complete["telemetry_dropped"], 0)
         harness.close_clean()
 
+    def test_long_worker_error_preserves_failure_after_startup_log(self):
+        def fail(event):
+            if event["event"] == "started":
+                event.update(event="error", message="native stem worker closed its output: " +
+                             "device initialized ✓\n" * 100 + "allocation failed")
+
+        harness = Harness(self, configure=lambda worker: setattr(worker, "mutate", fail)).start()
+        harness.event("ready")
+        harness.event("accepted", identifier=harness.send("load", frame=0))
+        message = harness.event("error")["message"]
+        harness.finish(error=True)
+        self.assertLessEqual(len(message), 1024)
+        self.assertTrue(message.startswith("stem service worker failed: native stem worker closed its output"))
+        # The bridge keeps the first 1024 bytes of the prefixed UTF-8 error.
+        cause = ("Live stem service: " + message).encode()[:1024].decode()
+        self.assertTrue(cause.endswith("allocation failed"))
+        self.assertFalse(any(event["event"] == "chunk" for event in harness.remaining()))
+
     def test_full_leases_do_not_hide_a_worker_start_or_failure(self):
         for fail in (False, True):
             with self.subTest(fail=fail):

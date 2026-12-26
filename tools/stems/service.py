@@ -349,7 +349,15 @@ class _Session:
                             **{key: event[key] for key in ("request_id", "window_start_frame", "preroll", "timestamp")}})
         elif kind == "error":
             message = event.get("message")
-            raise RuntimeError("stem service worker failed: " + (message[:1024] if isinstance(message, str) else "invalid error"))
+            if not isinstance(message, str):
+                message = "invalid error"
+            # Keep the cause after noisy startup logs. Fit the service diagnostic
+            # and leave room for the bridge prefix in its 1024-byte UTF-8 buffer.
+            detail = ("stem service worker failed: " + message).encode(errors="replace")
+            if len(detail) > 800:
+                head = detail[:128] + b" ... "
+                detail = head + detail[-(800 - len(head)):]
+            raise RuntimeError(detail.decode(errors="ignore"))
         elif kind not in ("control", "discarded"):
             raise RuntimeError("unexpected service worker telemetry")
         return True
