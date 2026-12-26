@@ -37,7 +37,6 @@ Item {
     readonly property var loop: deck.loop || ({})
     readonly property var hotCues: deck.hotCues || []
     property bool hotCueDeleteMode: false
-    onCanControlChanged: if (!canControl) hotCueDeleteMode = false
     readonly property var tempoState: deck.tempo || ({})
     readonly property var scratchState: deck.scratch || ({})
     // A second touch can arrive before the next controller snapshot.
@@ -163,6 +162,7 @@ Item {
     }
     onSourceGenerationChanged: {
         repeatKey = 0
+        hotCueDeleteMode = false
         if (jogInput) jogInput.finishScratch()
     }
     onCanScratchChanged: { if (!canScratch && jogInput) jogInput.finishScratch() }
@@ -1082,11 +1082,14 @@ Item {
         visible: !Boolean(surface.deck.stemBank)
         buttonObjectName: "deck" + surface.deckIndex + "HotCueDelete"
         text: "DELETE"
+        displayText: surface.hotCueDeleteMode ? "CANCEL" : text
+        accessibleToggle: true
         accessibleName: surface.deckName + " hot cue Delete mode"
         indicatorColor: Brand.ConfluxTheme.warning
         indicatorOn: surface.hotCueDeleteMode
         available: visible && surface.canControl && !surface.deck.sourceReadError
-        actionDescription: surface.hotCueDeleteMode ? "Delete is on. Choose one stored hot-cue pad, or press Delete again to cancel."
+        onAvailableChanged: if (!available) surface.hotCueDeleteMode = false
+        actionDescription: surface.hotCueDeleteMode ? "Delete is on. Choose one stored hot-cue pad or activate this button again to cancel."
                                                    : "Turn on Delete, then choose a stored hot-cue pad to clear it without moving playback."
         unavailableReason: "Load a track and wait for audio output before editing hot cues."
         onPressed: surface.hotCueDeleteMode = !surface.hotCueDeleteMode
