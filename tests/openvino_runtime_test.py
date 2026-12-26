@@ -242,6 +242,63 @@ class FrequencyLayoutTest(unittest.TestCase):
                 self.assertTrue(ov.Model([result], [source]).evaluate([output], [ov.Tensor(data)]))
                 np.testing.assert_array_equal(output.data, expected)
 
+    def test_gate_affine_keeps_distinct_channel_scales_and_only_splits_channels(self):
+        try:
+            import numpy as np
+            import openvino as ov
+        except ImportError:
+            self.skipTest("Optional OpenVINO runtime is not installed")
+
+        ops = ov.opset13
+        data = np.arange(96 * 8, dtype=np.float32).reshape(1, 96, 8) % 17
+        scale = np.arange(96, dtype=np.float32).reshape(1, 96, 1) - 48
+        bias = scale[:, ::-1].copy() + 2
+        source = ops.parameter(list(data.shape), np.float32)
+        offset = ops.add(ops.multiply(source, scale), bias)
+        channels = ops.split(offset, 1, 2)
+        times = ops.split(offset, 2, 2)
+        graph = ov.Model([*channels.outputs(), *times.outputs()], [source])
+        MODULE["split_gate_inputs"](graph, ops)
+        kinds = [r.input_value(0).get_node().get_type_name() for r in graph.get_results()]
+        self.assertEqual(kinds, ["Add", "Add", "Split", "Split"])
+        expected = data * scale + bias
+        arrays = [*np.split(expected, 2, axis=1), *np.split(expected, 2, axis=2)]
+        outputs = [ov.Tensor(ov.Type.f32, list(a.shape)) for a in arrays]
+        self.assertTrue(graph.evaluate(outputs, [ov.Tensor(data)]))
+        for output, array in zip(outputs, arrays, strict=True):
+            np.testing.assert_array_equal(output.data, array)
+
+    def test_gate_filters_keep_padding_and_bias_and_leave_wide_decoder_intact(self):
+        try:
+            import numpy as np
+            import openvino as ov
+        except ImportError:
+            self.skipTest("Optional OpenVINO runtime is not installed")
+
+        ops = ov.opset13
+        core = ov.Core()
+        settings = {"INFERENCE_NUM_THREADS": 1, "INFERENCE_PRECISION_HINT": "f32"}
+        for spatial in ((1,), (3,), (1, 1), (3, 3)):
+            with self.subTest(kernel=spatial):
+                shape = [1, 48] + [7] * len(spatial)
+                data = np.arange(np.prod(shape), dtype=np.float32).reshape(shape) % 13
+                source = ops.parameter(shape, np.float32)
+                dims = [96, 48, *spatial]
+                weights = np.arange(np.prod(dims), dtype=np.float32).reshape(dims) % 11 - 5
+                bias = np.arange(96, dtype=np.float32).reshape(1, 96, *([1] * len(spatial)))
+                unit = [1] * len(spatial)
+                pads = [size // 2 for size in spatial]
+                conv = ops.convolution(source, weights, unit, pads, pads, unit)
+                halves = ops.split(ops.add(conv, bias), 1, 2)
+                graph = ov.Model(halves.outputs(), [source])
+                expected = core.compile_model(graph, "CPU", settings)([data])
+                MODULE["split_gate_inputs"](graph, ops)
+                actual = core.compile_model(graph, "CPU", settings)([data])
+                for i, result in enumerate(graph.get_results()):
+                    producer = result.input_value(0).get_node()
+                    self.assertEqual(producer.get_type_name(), "Split" if spatial == (3, 3) else "Add")
+                    np.testing.assert_array_equal(actual[i], expected[i])
+
 
 class TransformTest(unittest.TestCase):
     def setUp(self):
