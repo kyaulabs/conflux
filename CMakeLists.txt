@@ -414,7 +414,8 @@ if(CONFLUX_BUILD_UI)
         target_compile_options(conflux-prepare-audio-check PRIVATE -Wall -Wextra -Wpedantic)
         set_tests_properties(deck-controller manual-ui PROPERTIES TIMEOUT 60
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_QUICK_CONTROLS_STYLE=Basic")
-        set_tests_properties(manual-ui PROPERTIES TIMEOUT 180)
+        # The full suite creates a fresh QML engine for each of over 400 cases.
+        set_tests_properties(manual-ui PROPERTIES TIMEOUT 240)
     endif()
     install(TARGETS conflux RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     install(FILES tools/timing/analyze_bpm.py tools/timing/analyze_harmony.py DESTINATION ${CMAKE_INSTALL_DATADIR}/conflux)
