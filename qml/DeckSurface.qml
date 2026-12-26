@@ -985,6 +985,18 @@ Item {
                 property bool inputReady: false
                 property bool restoringAcknowledgement: false
                 property real acknowledgedValue: 1
+                property bool discardDrag: false
+                function cancelDrag() {
+                    if (pressed) {
+                        discardDrag = true
+                        refreshAccepted()
+                    }
+                }
+                Connections {
+                    target: surface
+                    function onSourceIdChanged() { stemLevel.cancelDrag() }
+                    function onSourceGenerationChanged() { stemLevel.cancelDrag() }
+                }
                 function refreshAccepted() {
                     const current = surface.controller.decks[surface.deckIndex] || ({})
                     const gains = current.stemGains || []
@@ -992,7 +1004,7 @@ Item {
                     const previousGuard = restoringAcknowledgement
                     restoringAcknowledgement = true
                     acknowledgedValue = Number.isFinite(gain) ? Math.max(0, Math.min(1, gain)) : 1
-                    if (!pressed)
+                    if (!pressed || discardDrag)
                         value = acknowledgedValue
                     restoringAcknowledgement = previousGuard
                 }
@@ -1001,13 +1013,18 @@ Item {
                         return
                     const candidate = value
                     restoringAcknowledgement = true
-                    if (surface.canControl && surface.deck.stemBank && Number.isFinite(candidate)
+                    if (!discardDrag && surface.canControl && surface.deck.stemBank && Number.isFinite(candidate)
                         && (pressed || Math.abs(candidate - acknowledgedValue) > 1e-9))
                         surface.controller.setStemGain(surface.deckIndex, index, candidate)
                     refreshAccepted()
                     restoringAcknowledgement = false
                 }
-                onPressedChanged: { if (!pressed) refreshAccepted() }
+                onPressedChanged: {
+                    if (!pressed) {
+                        discardDrag = false
+                        refreshAccepted()
+                    }
+                }
                 Component.onCompleted: { inputReady = true; refreshAccepted() }
                 Connections {
                     target: surface.controller

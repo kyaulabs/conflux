@@ -5926,27 +5926,34 @@ private slots:
         QCOMPARE(ui_->endpoint.calls.size(), before + 4);
     }
 
-    void heldTempoDragStopsAtSourceChange_data()
+    void heldDeckSliderStopsAtSourceChange_data()
     {
         QTest::addColumn<int>("deck");
         QTest::addColumn<bool>("touch");
-        QTest::newRow("replace-mouse") << 0 << false;
-        QTest::newRow("replace-touch") << 0 << true;
-        QTest::newRow("reload-mouse") << 1 << false;
-        QTest::newRow("reload-touch") << 1 << true;
+        QTest::addColumn<bool>("stem");
+        for (bool stem : {false, true}) {
+            const auto name = stem ? "stem" : "tempo";
+            QTest::addRow("%s-replace-mouse", name) << 0 << false << stem;
+            QTest::addRow("%s-replace-touch", name) << 0 << true << stem;
+            QTest::addRow("%s-reload-mouse", name) << 1 << false << stem;
+            QTest::addRow("%s-reload-touch", name) << 1 << true << stem;
+        }
     }
 
-    void heldTempoDragStopsAtSourceChange()
+    void heldDeckSliderStopsAtSourceChange()
     {
-        QFETCH(int, deck); QFETCH(bool, touch);
+        QFETCH(int, deck); QFETCH(bool, touch); QFETCH(bool, stem);
         ui_->endpoint.loadState(deck);
         ui_->endpoint.setSourceId(deck, "original");
+        if (stem) ui_->endpoint.setOverviewStem(deck, "drums");
         ui_->endpoint.setReady(true);
-        auto* rail = ui_->item(QString("deck%1Tempo").arg(deck).toUtf8().constData());
+        const auto action = stem ? "stemGain" : "tempoBpm";
+        const auto control = stem ? "deck%1Stem0Gain" : "deck%1Tempo";
+        auto* rail = ui_->item(QString(control).arg(deck).toUtf8().constData());
         QVERIFY(rail);
-        QTRY_VERIFY(rail->isEnabled());
+        QTRY_VERIFY(rail->isEnabled() && rail->isVisible());
         const auto middle = ui_->center(rail);
-        const QPoint offset(0, int(rail->height() / 3));
+        const auto offset = stem ? QPoint(int(rail->width() / 3), 0) : QPoint(0, int(rail->height() / 3));
         auto contact = QTest::touchEvent(ui_->window, touchDevice_.get(), false);
         if (touch) {
             touchActive_ = true;
@@ -5958,14 +5965,20 @@ private slots:
         }
         QTRY_VERIFY(rail->property("pressed").toBool());
         QTRY_VERIFY(!ui_->endpoint.calls.isEmpty());
-        verifyCueCall(ui_->endpoint.calls.size() - 1, "tempoBpm", deck);
+        verifyCueCall(ui_->endpoint.calls.size() - 1, action, deck);
         const auto before = ui_->endpoint.calls.size();
 
         // Replace in a single snapshot, or reload the same track. The rail
         // stays enabled, so the original contact can still move and release.
-        auto tempo = UiEndpoint::tempoState(true);
-        tempo["percent"] = 2.5;
-        QVariantMap next{{"tempo", tempo}};
+        QVariantMap next;
+        const double expected = stem ? .25 : 123.;
+        if (stem) {
+            next["stemGains"] = QVariantList{expected, 1., 1., 1.};
+        } else {
+            auto tempo = UiEndpoint::tempoState(true);
+            tempo["percent"] = 2.5;
+            next["tempo"] = tempo;
+        }
         if (deck == 0) next["sourceId"] = "replacement";
         else next["sourceGeneration"] = qulonglong(2);
         ui_->endpoint.snapshotDeck(deck, next);
@@ -5979,13 +5992,13 @@ private slots:
         } else QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, middle);
         QTRY_VERIFY(!rail->property("pressed").toBool());
         QCOMPARE(ui_->endpoint.calls.size(), before);
-        QCOMPARE(acknowledged, 123.);
-        QCOMPARE(moved, 123.);
-        QCOMPARE(rail->property("value").toDouble(), 123.);
+        QCOMPARE(acknowledged, expected);
+        QCOMPARE(moved, expected);
+        QCOMPARE(rail->property("value").toDouble(), expected);
 
         QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, middle + offset);
         QTRY_VERIFY(ui_->endpoint.calls.size() > before);
-        verifyCueCall(ui_->endpoint.calls.size() - 1, "tempoBpm", deck);
+        verifyCueCall(ui_->endpoint.calls.size() - 1, action, deck);
     }
 
     void preparedLoopAndTempoControlsWorkTogether()
