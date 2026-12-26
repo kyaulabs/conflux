@@ -3119,6 +3119,72 @@ private slots:
         QCOMPARE(ui_->endpoint.calls.size(), 2); // Changing selection never loads or seeks.
     }
 
+    void heldSavedCueKeepsItsTarget_data()
+    {
+        QTest::addColumn<bool>("save");
+        QTest::addColumn<QString>("change");
+        QTest::newRow("save-position") << true << QString("cue");
+        QTest::newRow("recall-position") << false << QString("saved");
+        QTest::newRow("save-overwrite") << true << QString("saved");
+        QTest::newRow("recall-source") << false << QString("source");
+        QTest::newRow("save-reload") << true << QString("reload");
+        QTest::newRow("recall-reload") << false << QString("reload");
+        QTest::newRow("save-peer") << true << QString("peer");
+        QTest::newRow("recall-peer") << false << QString("peer");
+    }
+
+    void heldSavedCueKeepsItsTarget()
+    {
+        QFETCH(bool, save);
+        QFETCH(QString, change);
+        const int deck = save ? 0 : 1;
+        const QString source(64, QLatin1Char('a'));
+        ui_->endpoint.setLibrary({QVariantMap{{"id", source}, {"name", "Cue source"},
+            {"path", "/demo.wav"}, {"durationSeconds", 10.0}, {"available", true}}});
+        for (int i = 0; i < 2; ++i) {
+            ui_->endpoint.loadState(i);
+            ui_->endpoint.setSourceId(i, source);
+            ui_->endpoint.snapshotDeck(i, {{"savedCue", UiEndpoint::savedCueState(true, true, "12000", .25)}});
+        }
+        ui_->endpoint.setReady(true);
+        QVERIFY(ui_->openLibrary(deck));
+        auto* button = ui_->item(save ? "deck0SaveCue" : "deck1RecallCue");
+        QTRY_VERIFY(button && button->isEnabled() && button->isVisible());
+        const auto point = ui_->center(button);
+        if (save) {
+            button->forceActiveFocus();
+            QTRY_VERIFY(button->hasActiveFocus());
+            QTest::keyPress(ui_->window, Qt::Key_Space);
+        } else {
+            QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        }
+        QTRY_VERIFY(button->property("pressed").toBool());
+        if (change == "cue")
+            ui_->endpoint.snapshotDeck(deck, {{"cueSeconds", 2.}});
+        else if (change == "saved")
+            ui_->endpoint.snapshotDeck(deck, {{"savedCue", UiEndpoint::savedCueState(true, true, "96000", 2.)}});
+        else if (change == "source")
+            ui_->endpoint.setSourceId(deck, QString(64, QLatin1Char('b')));
+        else if (change == "reload")
+            ui_->endpoint.snapshotDeck(deck, {{"sourceGeneration", qulonglong(2)}});
+        else {
+            ui_->endpoint.snapshotDeck(1 - deck, {{"sourceGeneration", qulonglong(2)}, {"cueSeconds", 2.}});
+            ui_->endpoint.snapshotDeck(deck, {{"positionSeconds", 3.}});
+        }
+        QCoreApplication::processEvents();
+        if (save)
+            QTest::keyRelease(ui_->window, Qt::Key_Space);
+        else
+            QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        const QVariantMap expected{{"action", save ? "saveDeckCue" : "recallDeckCue"}, {"deck", deck}};
+        if (change != "peer") {
+            QVERIFY(ui_->endpoint.calls.isEmpty());
+            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, point);
+        }
+        QCOMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls.front().toMap(), expected);
+    }
+
     void savedDeckCueRoutesIndependentlyOfLibrarySelection()
     {
         const QString idA(64, QLatin1Char('a')), idB(64, QLatin1Char('b'));
@@ -3681,6 +3747,10 @@ private slots:
         QTest::addColumn<QByteArray>("control");
         QTest::addColumn<QVariantMap>("expected");
         const QString source(64, QLatin1Char('c'));
+        QTest::newRow("save") << QByteArray("deck0SaveCue")
+            << QVariantMap{{"action", "saveDeckCue"}, {"deck", 0}};
+        QTest::newRow("recall") << QByteArray("deck1RecallCue")
+            << QVariantMap{{"action", "recallDeckCue"}, {"deck", 1}};
         QTest::newRow("jump-A") << QByteArray("libraryCue0JumpA")
             << QVariantMap{{"action", "cueJump"}, {"deck", 0}, {"id", source}, {"index", 0}};
         QTest::newRow("jump-B") << QByteArray("libraryCue0JumpB")
@@ -3709,6 +3779,7 @@ private slots:
         for (int deck = 0; deck < 2; ++deck) {
             ui_->endpoint.loadState(deck);
             ui_->endpoint.setSourceId(deck, source);
+            ui_->endpoint.snapshotDeck(deck, {{"savedCue", UiEndpoint::savedCueState(true, true, "12000", .25)}});
         }
         ui_->endpoint.setReady(true);
         QVERIFY(ui_->openLibrary(0));

@@ -34,8 +34,7 @@ ApplicationWindow {
         if (path.startsWith("/")) return "file://" + path.split("/").map(encodeURIComponent).join("/")
         return path
     }
-    component FileActionButton: Button {
-        required property string sourcePath
+    component TargetButton: Button {
         property string sourceId: ""
         signal submitted()
 
@@ -44,7 +43,6 @@ ApplicationWindow {
         onPressed: requestValid = true
         onCanceled: requestValid = false
         onEnabledChanged: if (!enabled) requestValid = false
-        onSourcePathChanged: requestValid = false
         onSourceIdChanged: requestValid = false
         onClicked: {
             if (!requestValid) return
@@ -55,6 +53,21 @@ ApplicationWindow {
             if (enabled && !pressed) submitted()
         }
         function accessiblePressAction() { submit() }
+    }
+
+    component FileActionButton: TargetButton {
+        required property string sourcePath
+        onSourcePathChanged: requestValid = false
+    }
+
+    component SavedCueButton: TargetButton {
+        required property int deckIndex
+        readonly property var deck: deckController.decks[deckIndex]
+        readonly property string sourceGeneration: String(deck.sourceGeneration || "0")
+        readonly property string savedFrame: deck.savedCue ? deck.savedCue.frame : ""
+        sourceId: String(deck.sourceId || "")
+        onSourceGenerationChanged: requestValid = false
+        onSavedFrameChanged: requestValid = false
     }
 
     function browse(deck) {
@@ -960,23 +973,27 @@ ApplicationWindow {
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 8
-                                    Button {
+                                    SavedCueButton {
+                                        deckIndex: index
+                                        readonly property real cuePosition: deck.cueSeconds
+                                        onCuePositionChanged: requestValid = false
                                         objectName: "deck" + index + "SaveCue"
                                         text: "Save CUE " + deckName
                                         enabled: Boolean(saved.saveAvailable)
                                         palette.buttonText: deckColor
                                         Layout.minimumHeight: 44
-                                        onClicked: deckController.saveDeckCue(index)
+                                        onSubmitted: deckController.saveDeckCue(index)
                                         Accessible.name: "Save Deck " + deckName + " CUE to library"
                                         Accessible.description: enabled ? "Save the deck's acknowledged CUE without changing playback." : saved.saveReason || "Load a library source first."
                                     }
-                                    Button {
+                                    SavedCueButton {
+                                        deckIndex: index
                                         objectName: "deck" + index + "RecallCue"
                                         text: "Recall " + deckName
                                         enabled: Boolean(saved.recallAvailable)
                                         palette.buttonText: deckColor
                                         Layout.minimumHeight: 44
-                                        onClicked: deckController.recallDeckCue(index)
+                                        onSubmitted: deckController.recallDeckCue(index)
                                         Accessible.name: "Recall Deck " + deckName + " saved CUE"
                                         Accessible.description: enabled ? "Seek this deck to its saved library CUE." : saved.recallReason || "No saved cue for this source."
                                     }
