@@ -272,11 +272,10 @@ class _Session:
 
     def poll(self):
         """Consume at most one event and report progress, even for stale telemetry."""
-        worker_closed = self.worker.statistics().get("closed", False)
         full = all(lease is not None for lease in self.leases)
-        if full and not worker_closed:
-            return False  # Slots remain immutable; controls can still seek/cancel/ACK.
-        event = self.worker.poll(0)
+        # A paused reader can hold both slots indefinitely. Keep reporting
+        # inference starts and failures without consuming another chunk.
+        event = self.worker.poll(0, allow_chunk=not full)
         if event is None:
             if self.worker.statistics().get("closed", False):
                 raise RuntimeError("service worker stopped unexpectedly")
@@ -325,7 +324,7 @@ class _Session:
                             "source_format": "f32le", "mean": mean, "std": std})
         elif kind == "chunk":
             if full:
-                raise RuntimeError("closed service worker retained queued audio")
+                raise RuntimeError("service worker delivered audio without a free slot")
             self._chunk(event)
         elif kind == "complete":
             if (not self.source_ready or self.completed or not self.worker.is_current(event)

@@ -59,7 +59,7 @@ class FakeWorker:
         self.request_id = 0
         self.position = 0
         self.events = deque()
-        self.load_calls = self.poll_calls = self.close_calls = 0
+        self.load_calls = self.close_calls = 0
         self.closed = self.active = self.started = False
         self.allow_data = threading.Event()
         self.allow_data.set()
@@ -110,11 +110,10 @@ class FakeWorker:
             self.mutate(event)
         return event
 
-    def poll(self, timeout=0):
-        self.poll_calls += 1
+    def poll(self, timeout=0, *, allow_chunk=True):
         if self.events:
             return self._changed(self.events.popleft())
-        if not self.active or self.closed or not self.allow_data.is_set():
+        if not allow_chunk or not self.active or self.closed or not self.allow_data.is_set():
             return None
         if self.chunk_pending is not None:
             result, self.chunk_pending = self.chunk_pending, None
@@ -492,6 +491,61 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(complete["telemetry_dropped"], 0)
         harness.close_clean()
 
+    def test_full_leases_do_not_hide_a_worker_start_or_failure(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                self._check_full_leases(fail)
+
+    def _check_full_leases(self, fail):
+        release = threading.Event()
+
+        class Backend:
+            def start(self):
+                return ready("vulkan", 2)
+
+            def infer(self, samples, request_id):
+                if request_id == 3:
+                    if not release.wait(8):
+                        raise TimeoutError("test did not release the last request")
+                    if fail:
+                        raise RuntimeError("last inference failed")
+                return np.repeat(samples[None], len(STEMS), axis=0), {"elapsed_ms": 1.0}
+
+            def close(self):
+                pass
+
+        def factory(*args, **kwargs):
+            kwargs["_backend_factory"] = lambda *_: Backend()
+            return StemWorker(*args, **kwargs)
+
+        harness = Harness(self, frames=2 * HOP + 17, worker_factory=factory).start()
+        self.addCleanup(release.set)
+        harness.event("ready")
+        harness.event("accepted", identifier=harness.send("load", frame=0))
+        held = []
+        for request in (1, 2):
+            self.assertEqual(harness.event("started")["request_id"], request)
+            held.append(harness.event("chunk"))
+        self.assertEqual({c["slot"] for c in held}, {0, 1})
+        if fail:
+            release.set()
+            self.assertIn("last inference failed", harness.event("error")["message"])
+            self.assertEqual(harness.event("closed")["outstanding_slots"], 2)
+            harness.finish(error=True)
+        else:
+            self.assertEqual(harness.event("started")["request_id"], 3)
+            release.set()
+        for chunk in held:
+            self.assertEqual(digest(harness.directory / chunk["file"]), chunk["sha256"])
+        if not fail:
+            harness.event("accepted", identifier=harness.ack(held[0]))
+            last = harness.event("chunk")
+            self.assertEqual((last["frame_start"], last["frames"], last["slot"]), (2 * HOP, 17, held[0]["slot"]))
+            self.assertEqual(harness.event("complete")["frame_start"], 2 * HOP + 17)
+            for chunk in (held[1], last):
+                harness.event("accepted", identifier=harness.ack(chunk))
+            self.assertEqual(harness.close_clean()["outstanding_slots"], 0)
+
     def test_full_leases_survive_cancel_seek_and_old_ack_cannot_free_reuse(self):
         harness = Harness(self, 2 * HOP + 5).start()
         harness.event("ready")
@@ -500,12 +554,12 @@ class ServiceTest(unittest.TestCase):
         first_path = self.assert_chunk(harness, first, 0, HOP, False)
         second_path = self.assert_chunk(harness, second, HOP, HOP, False)
         old_bytes = {first_path: first_path.read_bytes(), second_path: second_path.read_bytes()}
-        polled_at_full = harness.workers[0].poll_calls
         cancelled = harness.event("accepted", identifier=harness.send("cancel"))
         sought = harness.event("accepted", identifier=harness.send("seek", frame=11))
         self.assertGreater(sought["generation"], cancelled["generation"])
         self.assertGreater(cancelled["generation"], accepted["generation"])
-        self.assertEqual(harness.workers[0].poll_calls, polled_at_full)
+        self.assertEqual(harness.workers[0].position, 11)
+        self.assertIsNone(harness.workers[0].chunk_pending)
         for path, content in old_bytes.items():
             self.assertEqual(path.read_bytes(), content)
         released = harness.event("accepted", identifier=harness.ack(first))
@@ -1177,12 +1231,12 @@ class ServiceTest(unittest.TestCase):
                         raise TimeoutError("test did not finish native fault cleanup")
                 return super()._drop_runtime(**kwargs)
 
-            def poll(self, timeout=0):
+            def poll(self, timeout=0, *, allow_chunk=True):
                 # Delay the service pickup of the queued error so its seek
                 # command can reach the worker before it consumes the error.
                 if report_queued and fault_received.is_set() and not finish_fault.is_set():
                     return None
-                return super().poll(timeout)
+                return super().poll(timeout, allow_chunk=allow_chunk)
 
         original, replacement = Backend(original_calls), Backend(replacement_calls)
         backends = iter((original, replacement))

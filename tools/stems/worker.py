@@ -978,7 +978,7 @@ class StemWorker:
                 and event.get("source_id") == self._source_id
                 and event.get("frame_start", -1) >= self._requested_start)
 
-    def poll(self, timeout=0):
+    def poll(self, timeout=0, *, allow_chunk=True):
         deadline = time.monotonic() + max(0, timeout)
         with self._condition:
             while True:
@@ -989,6 +989,10 @@ class StemWorker:
                         or self._events[0]["timestamp"] <= self._chunks[0]["timestamp"]):
                     return self._events.popleft()
                 if self._chunks:
+                    # A full service can still take earlier telemetry. Leave the
+                    # oldest audio in place, so even completion cannot pass it.
+                    if not allow_chunk:
+                        return None
                     consumed_at = time.monotonic()
                     if len(self._chunks) == self.max_ready:
                         self._queue_room_at = consumed_at
