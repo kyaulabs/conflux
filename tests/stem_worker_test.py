@@ -1879,7 +1879,7 @@ class WorkerTest(unittest.TestCase):
         self.event(worker, "complete", generation)
         self.assertEqual(backend.calls, len(reference) + 2)
 
-    def test_rewind_binds_rebuilt_overlap_to_cached_successor(self):
+    def _replay_with_missing_successor(self):
         raw = self.root / "clipped-successor.f32"
         np.resize(self.audio, (2 * HOP + OVERLAP + 137, CHANNELS)).astype("<f4").tofile(raw)
         worker, backend = self.worker(max_ready=1, _finalized_replay=True)
@@ -1890,6 +1890,34 @@ class WorkerTest(unittest.TestCase):
             replay = worker._finalized_hops
             self.assertNotIn(HOP, replay.tails)
             del replay.hops[2 * HOP]
+        return worker, backend, reference
+
+    def test_seek_near_pending_successor_keeps_overlap_rebuilt_during_replay(self):
+        for frame in (HOP, 2 * HOP + 17):
+            with self.subTest(frame=frame):
+                worker, backend, reference = self._replay_with_missing_successor()
+                calls = backend.calls
+                backend.blocked = True
+                backend.release()  # Rebuild the overlap, then hold the target.
+                replay = worker.seek(HOP)
+                first = self.event(worker, "chunk", replay)
+                np.testing.assert_array_equal(first["samples"], reference[1]["samples"])
+                self.assertTrue(backend.wait_call(calls + 2))
+
+                latest = worker.seek(frame)
+                backend.blocked = False
+                backend.release()
+                chunks = self.collect(worker, latest)
+                self.assertEqual(backend.calls, calls + 2)
+                self.assertEqual(chunks[-1]["request_id"], calls + 2)
+                np.testing.assert_array_equal(np.concatenate([c["samples"] for c in chunks], axis=1),
+                                              np.concatenate([c["samples"] for c in reference], axis=1)[:, frame:])
+                with worker._condition:
+                    self.assertLessEqual(worker._replay_cache_bytes_locked(), _CACHE_PCM_BYTES)
+                worker.close()
+
+    def test_rewind_binds_rebuilt_overlap_to_cached_successor(self):
+        worker, backend, reference = self._replay_with_missing_successor()
         # A late cue caches the weighted target without its missing overlap.
         clipped, = self.collect(worker, worker.seek(2 * HOP + OVERLAP))
         generation = worker.seek(HOP)

@@ -1760,8 +1760,21 @@ class StemWorker:
             else:
                 if index > target_window and previous is None:
                     previous, preroll_request = self._recover_overlap(command, finalized, source, index)
-                request_id, weighted, overlap_started, timings = self._weighted_for_window(
-                    command, source, start, target_window, preroll, cached)
+                try:
+                    request_id, weighted, overlap_started, timings = self._weighted_for_window(
+                        command, source, start, target_window, preroll, cached)
+                except _Superseded:
+                    # Keep a rebuilt tail only if the new seek uses its window.
+                    # The pending successor can then finish without a second preroll.
+                    if index > target_window and preroll_request is not None:
+                        with self._condition:
+                            latest = self._command
+                            if (not self._closed and latest is not None
+                                    and latest.source_generation == command.source_generation
+                                    and latest.start < source.frames
+                                    and _window_contributes_to_seek(index - 1, latest.start)):
+                                self._remember_overlap_locked(start - HOP, source, previous)
+                    raise
                 overlap_tail = weighted[1]
                 if preroll:
                     previous = overlap_tail
