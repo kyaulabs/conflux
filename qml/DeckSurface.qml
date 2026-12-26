@@ -175,7 +175,7 @@ Item {
         tempo.acknowledgedValue = known ? reference * (1 + (Number.isFinite(percent) ? percent : 0) / 100) : 0
         tempo.from = known ? 1.06 * reference : 1
         tempo.to = known ? .94 * reference : 0
-        if (!tempo.pressed)
+        if (!tempo.pressed || tempo.discardDrag)
             tempo.value = tempo.acknowledgedValue
         tempo.restoringAcknowledgement = previousGuard
     }
@@ -1624,11 +1624,24 @@ Item {
                                     : "BPM within six percent of the reference. Down increases speed; up decreases it. Arrows change 0.1 BPM, Shift changes 1 BPM. Master Tempo keeps musical pitch; Reset restores reference BPM."
             property bool restoringAcknowledgement: false
             property real acknowledgedValue: 0
+            // An atomic load can leave the native slider pressed across tracks.
+            property bool discardDrag: false
+            function cancelDrag() {
+                if (pressed) {
+                    discardDrag = true
+                    restoreAccepted()
+                }
+            }
+            Connections {
+                target: surface
+                function onSourceIdChanged() { tempo.cancelDrag() }
+                function onSourceGenerationChanged() { tempo.cancelDrag() }
+            }
             function sameBpm(a, b) {
                 return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-9
             }
             function restoreAccepted() {
-                if (pressed)
+                if (pressed && !discardDrag)
                     return
                 const previousGuard = restoringAcknowledgement
                 restoringAcknowledgement = true
@@ -1670,7 +1683,7 @@ Item {
             onValueChanged: {
                 if (restoringAcknowledgement)
                     return
-                if (!Number.isFinite(value)) {
+                if (discardDrag || !Number.isFinite(value)) {
                     restoreAccepted()
                     return
                 }
@@ -1684,7 +1697,12 @@ Item {
                     restoringAcknowledgement = false
                 }
             }
-            onPressedChanged: { if (!pressed) restoreAccepted() }
+            onPressedChanged: {
+                if (!pressed) {
+                    discardDrag = false
+                    restoreAccepted()
+                }
+            }
             background: Item {
                 x: 0
                 y: tempo.topPadding

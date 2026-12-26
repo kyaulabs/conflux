@@ -5855,6 +5855,68 @@ private slots:
         }
     }
 
+    void heldTempoDragStopsAtSourceChange_data()
+    {
+        QTest::addColumn<int>("deck");
+        QTest::addColumn<bool>("touch");
+        QTest::newRow("replace-mouse") << 0 << false;
+        QTest::newRow("replace-touch") << 0 << true;
+        QTest::newRow("reload-mouse") << 1 << false;
+        QTest::newRow("reload-touch") << 1 << true;
+    }
+
+    void heldTempoDragStopsAtSourceChange()
+    {
+        QFETCH(int, deck); QFETCH(bool, touch);
+        ui_->endpoint.loadState(deck);
+        ui_->endpoint.setSourceId(deck, "original");
+        ui_->endpoint.setReady(true);
+        auto* rail = ui_->item(QString("deck%1Tempo").arg(deck).toUtf8().constData());
+        QVERIFY(rail);
+        QTRY_VERIFY(rail->isEnabled());
+        const auto middle = ui_->center(rail);
+        const QPoint offset(0, int(rail->height() / 3));
+        auto contact = QTest::touchEvent(ui_->window, touchDevice_.get(), false);
+        if (touch) {
+            touchActive_ = true;
+            contact.press(0, middle, ui_->window).commit();
+            contact.move(0, middle - offset, ui_->window).commit();
+        } else {
+            QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, middle);
+            QTest::mouseMove(ui_->window, middle - offset);
+        }
+        QTRY_VERIFY(rail->property("pressed").toBool());
+        QTRY_VERIFY(!ui_->endpoint.calls.isEmpty());
+        verifyCueCall(ui_->endpoint.calls.size() - 1, "tempoBpm", deck);
+        const auto before = ui_->endpoint.calls.size();
+
+        // Replace in a single snapshot, or reload the same track. The rail
+        // stays enabled, so the original contact can still move and release.
+        auto tempo = UiEndpoint::tempoState(true);
+        tempo["percent"] = 2.5;
+        QVariantMap next{{"tempo", tempo}};
+        if (deck == 0) next["sourceId"] = "replacement";
+        else next["sourceGeneration"] = qulonglong(2);
+        ui_->endpoint.snapshotDeck(deck, next);
+        const auto acknowledged = rail->property("value").toDouble();
+        if (touch) contact.move(0, middle + offset, ui_->window).commit();
+        else QTest::mouseMove(ui_->window, middle + offset);
+        const auto moved = rail->property("value").toDouble();
+        if (touch) {
+            contact.release(0, middle, ui_->window).commit();
+            touchActive_ = false;
+        } else QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, middle);
+        QTRY_VERIFY(!rail->property("pressed").toBool());
+        QCOMPARE(ui_->endpoint.calls.size(), before);
+        QCOMPARE(acknowledged, 123.);
+        QCOMPARE(moved, 123.);
+        QCOMPARE(rail->property("value").toDouble(), 123.);
+
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, middle + offset);
+        QTRY_VERIFY(ui_->endpoint.calls.size() > before);
+        verifyCueCall(ui_->endpoint.calls.size() - 1, "tempoBpm", deck);
+    }
+
     void preparedLoopAndTempoControlsWorkTogether()
     {
         ui_->endpoint.loadState(0, 3.0);
