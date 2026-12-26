@@ -1849,10 +1849,10 @@ void DeckController::loaded()
     state_.playing[pendingDeck_] = false;
     state_.deckGain[pendingDeck_] = 1.0F;
     state_.cueSelected[pendingDeck_] = false;
-    installSession(std::move(stoppedPlaybacks_[pendingDeck_]), std::move(oldClip));
+    installSession(routingConfig_, std::move(stoppedPlaybacks_[pendingDeck_]), std::move(oldClip));
 }
 
-void DeckController::installSession(std::unique_ptr<audio::PreparedPlayback> retiredPlayback,
+void DeckController::installSession(audio::RoutingConfig routing, std::unique_ptr<audio::PreparedPlayback> retiredPlayback,
                                     std::shared_ptr<const PreparedPcm> retiredClip)
 {
     installationPending_ = true;
@@ -1885,8 +1885,9 @@ void DeckController::installSession(std::unique_ptr<audio::PreparedPlayback> ret
     pendingLoad_.reset();
     installCancellation_ = std::stop_source{};
     installer_.setFuture(QtConcurrent::run([clips = clips_, initial, tempo = state_.tempo, playbacks = std::move(playbacks),
-                                           stop = installCancellation_.get_token()]() mutable {
+                                           routing = std::move(routing), stop = installCancellation_.get_token()]() mutable {
         auto result = std::make_shared<InstallResult>();
+        result->routing = std::move(routing);
         try {
             // A prior constructor/prime exception may have consumed its owners
             // on this worker. Only finite leaves can be recreated. Live source
@@ -2131,7 +2132,7 @@ void DeckController::installed()
         std::string error;
         if (recorder_ && !recordingStopRequested_)
             session_->requestRecorder(recorder_.get());
-        if (!session_->start(error, routingConfig_)) {
+        if (!session_->start(error, result->routing)) {
             if (installingPreparation) preparationStatus_ = "Failed";
             stopSession();
             const auto detail = QString::fromStdString(error);
@@ -2887,6 +2888,7 @@ void DeckController::configureAudioRouting(const QString& masterLeft, const QStr
         fail("Wait for preparation before applying audio outputs.");
         return;
     }
+    const auto displayedDefault = routingSnapshot_.defaultMaster;
     if (session_) routingSnapshot_ = session_->routingSnapshot();
     else if (discovery_) routingSnapshot_ = discovery_->routingSnapshot();
     auto find = [&](const QString& key) -> std::optional<audio::PortIdentity> {
@@ -2921,6 +2923,16 @@ void DeckController::configureAudioRouting(const QString& masterLeft, const QStr
         return audio::samePortIdentity(selected->left, active->left) &&
             audio::samePortIdentity(selected->right, active->right);
     };
+    if (!selected.master) {
+        // PipeWire can change the default between the last UI poll and Apply.
+        if (!samePair(displayedDefault, resolved.master)) {
+            fail(tr("The default master changed. Check the outputs and apply again."));
+            return;
+        }
+        // Pin this application across asynchronous installation. Later loads
+        // still use the default selection stored in routingConfig_.
+        selected.master = resolved.master;
+    }
     const auto expectedCueStatus = resolved.cue ? audio::CueRouteStatus::Ready : audio::CueRouteStatus::Disabled;
     const bool unchanged = session_ && ready_ && routingSnapshot_.masterReady &&
         routingSnapshot_.cueStatus == expectedCueStatus && routingSnapshot_.cueReady == bool(resolved.cue) &&
@@ -2942,7 +2954,7 @@ void DeckController::configureAudioRouting(const QString& masterLeft, const QStr
     busy_ = true;
     stopSession();
     discovery_.reset();
-    installSession();
+    installSession(std::move(selected));
 }
 
 void DeckController::startRecording(const QUrl& url)
