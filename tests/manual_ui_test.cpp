@@ -4567,6 +4567,54 @@ private slots:
         QVERIFY2(ui_->warnings.isEmpty(), qPrintable(ui_->warnings.join('\n')));
     }
 
+    void hotCueDeleteStaysWithTheActivePads()
+    {
+        ui_->endpoint.loadState(0);
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        auto* left = ui_->item("deck0HotCueDelete");
+        auto* right = ui_->item("deck1HotCueDelete");
+        auto* pad = ui_->item("deck0HotCue0");
+        QVERIFY(left && right && pad);
+        QTRY_VERIFY(left->isEnabled() && right->isEnabled() && pad->isEnabled());
+        for (auto* button : {left, right})
+            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(button));
+        QTRY_VERIFY(!pad->isEnabled()); // Empty pads cannot be deleted.
+
+        // The same track can be installed again without a change of source ID.
+        ui_->endpoint.snapshotDeck(0, {{"sourceGeneration", qulonglong(2)}});
+        QTRY_VERIFY(pad->isEnabled());
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(pad));
+        QCOMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls.first().toMap(), (QVariantMap{{"action","hotCue"}, {"deck",0}, {"slot",0}}));
+        auto* other = QAccessible::queryAccessibleInterface(right);
+        QVERIFY(other && other->actionInterface() && other->state().checkable && other->state().checked);
+        other->actionInterface()->doAction(QAccessibleActionInterface::toggleAction());
+        QTRY_VERIFY(!other->state().checked);
+    }
+
+    void disabledHotCueDeleteCannotClearARecoveredPad()
+    {
+        ui_->endpoint.loadState(1);
+        ui_->endpoint.setReady(true);
+        const QVariantList points{QVariantMap{{"set", true}, {"seconds", 1.25}}};
+        ui_->endpoint.snapshotDeck(1, {{"hotCues", points}});
+        auto* remove = ui_->item("deck1HotCueDelete");
+        auto* pad = ui_->item("deck1HotCue0");
+        QVERIFY(remove && pad);
+        QTRY_VERIFY(remove->isEnabled() && pad->isEnabled());
+        remove->forceActiveFocus();
+        QTest::keyClick(ui_->window, Qt::Key_Space);
+        QTRY_VERIFY(remove->parentItem()->property("indicatorOn").toBool());
+        ui_->endpoint.snapshotDeck(1, {{"sourceReadError", true}});
+        QTRY_VERIFY(!remove->isEnabled() && !pad->isEnabled());
+        ui_->endpoint.snapshotDeck(1, {{"sourceReadError", false}});
+        QTRY_VERIFY(remove->isEnabled() && pad->isEnabled());
+        QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(pad));
+        QCOMPARE(ui_->endpoint.calls.size(), 1);
+        QCOMPARE(ui_->endpoint.calls.first().toMap(), (QVariantMap{{"action","hotCue"}, {"deck",1}, {"slot",0}}));
+    }
+
     void hotCueCaptureIsDisabledDuringLoopButRecallRemainsAvailable()
     {
         ui_->endpoint.loadState(0);
