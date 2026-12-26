@@ -1986,6 +1986,70 @@ private slots:
         QVERIFY(ui_->endpoint.calls.isEmpty());
     }
 
+    void heldFileActionRejectsChangedTarget_data()
+    {
+        QTest::addColumn<QByteArray>("buttonName");
+        QTest::addColumn<QByteArray>("fieldName");
+        QTest::newRow("import-track") << QByteArray("deck1Import") << QByteArray("deck1Path");
+        QTest::newRow("import-cues") << QByteArray("libraryCueImport") << QByteArray("libraryCuePath");
+        QTest::newRow("record-master") << QByteArray("recordingStart") << QByteArray("recordingPath");
+    }
+
+    void heldFileActionRejectsChangedTarget()
+    {
+        QFETCH(QByteArray, buttonName);
+        QFETCH(QByteArray, fieldName);
+        const bool recording = buttonName == "recordingStart";
+        const bool cues = buttonName == "libraryCueImport";
+        const QString first(64, 'a'), second(64, 'b');
+        if (recording) {
+            ui_->endpoint.loadState(0);
+            ui_->endpoint.setReady(true);
+            QVERIFY(ui_->openAudioSettings());
+        } else {
+            ui_->endpoint.setLibrary({
+                QVariantMap{{"id", first}, {"name", "First"}, {"path", "/first.wav"},
+                            {"durationSeconds", 90.0}, {"available", true}},
+                QVariantMap{{"id", second}, {"name", "Second"}, {"path", "/second.wav"},
+                            {"durationSeconds", 60.0}, {"available", true}}});
+            QVERIFY(ui_->openLibrary(1));
+            QTRY_VERIFY(ui_->item("libraryTrack0") && ui_->item("libraryTrack1"));
+            QTest::mouseClick(ui_->window, Qt::LeftButton, Qt::NoModifier, ui_->center(ui_->item("libraryTrack0")));
+            QTRY_COMPARE(ui_->object("libraryDrawer")->property("selectedId").toString(), first);
+        }
+        auto* field = ui_->item(fieldName.constData());
+        auto* button = ui_->item(buttonName.constData());
+        QVERIFY(field && button);
+        if (recording || cues)
+            QVERIFY(field->setProperty("text", cues ? "/set.cue" : "/first.wav"));
+        QTRY_VERIFY(button->isEnabled());
+        ui_->endpoint.calls.clear();
+        const auto position = ui_->center(button);
+        QTest::mousePress(ui_->window, Qt::LeftButton, Qt::NoModifier, position);
+        QTRY_VERIFY(button->property("pressed").toBool());
+        if (recording) {
+            QVERIFY(field->setProperty("text", "/second.wav"));
+        } else {
+            auto* track = QAccessible::queryAccessibleInterface(ui_->item("libraryTrack1"));
+            QVERIFY(track && track->actionInterface());
+            track->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
+            QTRY_COMPARE(ui_->object("libraryDrawer")->property("selectedId").toString(), second);
+        }
+        const QString expected = cues ? "/set.cue" : "/second.wav";
+        QCOMPARE(field->property("text").toString(), expected);
+        QVERIFY(button->isEnabled() && button->property("pressed").toBool());
+        QTest::mouseRelease(ui_->window, Qt::LeftButton, Qt::NoModifier, position);
+        QCOMPARE(ui_->endpoint.calls.size(), 0);
+
+        auto* fresh = QAccessible::queryAccessibleInterface(button);
+        QVERIFY(fresh && fresh->actionInterface());
+        fresh->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
+        QTRY_COMPARE(ui_->endpoint.calls.size(), 1);
+        const auto call = ui_->endpoint.calls.first().toMap();
+        QCOMPARE(call["url"].toUrl().toLocalFile(), expected);
+        if (cues) QCOMPARE(call["id"].toString(), second);
+    }
+
     void libraryImportsLiteralPaths_data()
     {
         QTest::addColumn<int>("deck");

@@ -34,6 +34,29 @@ ApplicationWindow {
         if (path.startsWith("/")) return "file://" + path.split("/").map(encodeURIComponent).join("/")
         return path
     }
+    component FileActionButton: Button {
+        required property string sourcePath
+        property string sourceId: ""
+        signal submitted()
+
+        // A second input can change the target while this press is held.
+        property bool requestValid: false
+        onPressed: requestValid = true
+        onCanceled: requestValid = false
+        onEnabledChanged: if (!enabled) requestValid = false
+        onSourcePathChanged: requestValid = false
+        onSourceIdChanged: requestValid = false
+        onClicked: {
+            if (!requestValid) return
+            requestValid = false
+            submit()
+        }
+        function submit() {
+            if (enabled && !pressed) submitted()
+        }
+        function accessiblePressAction() { submit() }
+    }
+
     function browse(deck) {
         library.selectedDeck = deck
         library.open()
@@ -550,10 +573,9 @@ ApplicationWindow {
             if (amplitude === 0) return "−∞ dBFS (silence)"
             return (20 * Math.log(amplitude) / Math.LN10).toFixed(2) + " dBFS"
         }
-        component DeckLoadButton: Button {
+        component DeckLoadButton: FileActionButton {
             required property int deckIndex
-            required property string sourcePath
-            readonly property string sourceId: library.selectedId
+            sourceId: library.selectedId
             readonly property bool stems: deckController.stemsAvailable && stemPreparation.checked
             readonly property bool withRange: stems && library.recoveryApproved
                                               && library.recoverySourceId === sourceId
@@ -563,23 +585,11 @@ ApplicationWindow {
             Layout.minimumWidth: 116
             Layout.minimumHeight: 44
 
-            // Another input can change the load request before this button is released.
-            property bool requestValid: false
-            onPressed: requestValid = true
-            onCanceled: requestValid = false
-            onEnabledChanged: if (!enabled) requestValid = false
-            onSourcePathChanged: requestValid = false
-            onSourceIdChanged: requestValid = false
             onStemsChanged: requestValid = false
             onWithRangeChanged: requestValid = false
             onRangeStartChanged: requestValid = false
             onRangeEndChanged: requestValid = false
-            onClicked: if (requestValid) load()
-            function accessiblePressAction() {
-                if (!pressed) load()
-            }
-            function load() {
-                if (!enabled) return
+            onSubmitted: {
                 if (sourceId.length > 0) {
                     if (withRange)
                         deckController.loadLibraryStemTrackWithRecoveryRange(deckIndex, sourceId, rangeStart, rangeEnd)
@@ -850,7 +860,7 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             Layout.minimumHeight: 44
                             onTextEdited: { library.cancelFileBrowse(); library.selectedId = "" }
-                            onAccepted: loadA.load()
+                            onAccepted: loadA.submit()
                             Accessible.name: "Deck A local audio path"
                         }
                         Button {
@@ -863,13 +873,14 @@ ApplicationWindow {
                             Accessible.name: "Browse for Deck A audio file"
                             Accessible.description: "Choose a file for this path. This does not load or add it to the library."
                         }
-                        Button {
+                        FileActionButton {
                             objectName: "deck0Import"
+                            sourcePath: sourceA.text
                             text: "ADD TO LIBRARY"
-                            enabled: deckController.libraryReady && !deckController.busy && sourceA.text.trim().length > 0
+                            enabled: deckController.libraryReady && !deckController.busy && sourcePath.trim().length > 0
                             Layout.minimumWidth: 156
                             Layout.minimumHeight: 44
-                            onClicked: deckController.importTrack(window.localUrl(sourceA.text))
+                            onSubmitted: deckController.importTrack(window.localUrl(sourcePath))
                             Accessible.name: "Add Deck A path to local library"
                             Accessible.description: "Save this track in the library without loading a deck."
                         }
@@ -901,7 +912,7 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             Layout.minimumHeight: 44
                             onTextEdited: { library.cancelFileBrowse(); library.selectedId = "" }
-                            onAccepted: loadB.load()
+                            onAccepted: loadB.submit()
                             Accessible.name: "Deck B local audio path"
                         }
                         Button {
@@ -914,13 +925,14 @@ ApplicationWindow {
                             Accessible.name: "Browse for Deck B audio file"
                             Accessible.description: "Choose a file for this path. This does not load or add it to the library."
                         }
-                        Button {
+                        FileActionButton {
                             objectName: "deck1Import"
+                            sourcePath: sourceB.text
                             text: "ADD TO LIBRARY"
-                            enabled: deckController.libraryReady && !deckController.busy && sourceB.text.trim().length > 0
+                            enabled: deckController.libraryReady && !deckController.busy && sourcePath.trim().length > 0
                             Layout.minimumWidth: 156
                             Layout.minimumHeight: 44
-                            onClicked: deckController.importTrack(window.localUrl(sourceB.text))
+                            onSubmitted: deckController.importTrack(window.localUrl(sourcePath))
                             Accessible.name: "Add Deck B path to local library"
                             Accessible.description: "Save this track in the library without loading a deck."
                         }
@@ -1104,8 +1116,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     Layout.minimumHeight: 44
                                     onTextEdited: { library.cancelCueBrowse(); library.cuePathSourceId = "" }
-                                    onAccepted: if (importCues.enabled)
-                                        deckController.importCueSheet(library.selectedId, window.localUrl(text))
+                                    onAccepted: importCues.submit()
                                     Accessible.name: "Cue-sheet path for selected library track"
                                 }
                                 Button {
@@ -1119,18 +1130,17 @@ ApplicationWindow {
                                     Accessible.name: "Browse for selected track CUE sheet"
                                     Accessible.description: "Choose a local CUE sheet without importing cues, loading or seeking a deck."
                                 }
-                                Button {
+                                FileActionButton {
                                     id: importCues
+                                    sourcePath: cuePath.text
+                                    sourceId: library.selectedId
                                     objectName: "libraryCueImport"
                                     text: "IMPORT CUES"
                                     enabled: library.canImportCues()
                                     opacity: enabled ? 1 : .4
                                     Layout.minimumWidth: 140
                                     Layout.minimumHeight: 44
-                                    onClicked: deckController.importCueSheet(library.selectedId, window.localUrl(cuePath.text))
-                                    function accessiblePressAction() {
-                                        if (enabled && !pressed) clicked()
-                                    }
+                                    onSubmitted: deckController.importCueSheet(sourceId, window.localUrl(sourcePath))
                                     Accessible.name: "Import cue sheet for selected library track"
                                 }
                             }
@@ -1669,20 +1679,21 @@ ApplicationWindow {
                         placeholderText: "/home/you/Music/my-set.wav"
                         selectByMouse: true
                         enabled: !deckController.recording.active
-                        onAccepted: if (recordStart.enabled) deckController.startRecording(window.localUrl(text))
+                        onAccepted: recordStart.submit()
                         Accessible.name: "New absolute stereo WAV recording path"
                     }
                     RowLayout {
                         Layout.fillWidth: true
-                        Button {
+                        FileActionButton {
                             id: recordStart
+                            sourcePath: recordingPath.text
                             objectName: "recordingStart"
                             text: "RECORD MASTER"
                             Layout.minimumHeight: 44
                             enabled: deckController.outputReady && !deckController.busy && !deckController.recording.active
-                                     && (recordingPath.text.trim().startsWith("/") || recordingPath.text.trim().startsWith("file:///"))
-                                     && recordingPath.text.trim().toLowerCase().endsWith(".wav")
-                            onClicked: if (enabled) deckController.startRecording(window.localUrl(recordingPath.text))
+                                     && (sourcePath.trim().startsWith("/") || sourcePath.trim().startsWith("file:///"))
+                                     && sourcePath.trim().toLowerCase().endsWith(".wav")
+                            onSubmitted: deckController.startRecording(window.localUrl(sourcePath))
                             Accessible.name: "Start stereo master recording to a new file"
                         }
                         Button {
