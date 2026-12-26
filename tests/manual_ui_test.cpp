@@ -5855,6 +5855,77 @@ private slots:
         }
     }
 
+    void heldDeckKeyStopsAtSourceChange_data()
+    {
+        QTest::addColumn<int>("deck");
+        QTest::addColumn<QByteArray>("control");
+        QTest::addColumn<QByteArray>("action");
+        for (const int deck : {0, 1}) {
+            const auto add = [deck](QByteArray control, QByteArray action) {
+                const auto name = "deck" + QByteArray::number(deck) + control;
+                QTest::newRow(name.constData()) << deck << name << action;
+            };
+            add("Seek", "jog");
+            add("Jog", "jog");
+            add("Tempo", "tempoBpmStep");
+            add("Stem0Gain", "stemGainStep");
+        }
+    }
+
+    void heldDeckKeyStopsAtSourceChange()
+    {
+        QFETCH(int, deck); QFETCH(QByteArray, control); QFETCH(QByteArray, action);
+        ui_->endpoint.loadState(deck);
+        ui_->endpoint.setSourceId(deck, "original");
+        ui_->endpoint.setOverviewStem(deck, "drums");
+        ui_->endpoint.setReady(true);
+        auto* target = ui_->item(control.constData());
+        QVERIFY(target);
+        QTRY_VERIFY(target->isEnabled() && target->isVisible());
+        target->forceActiveFocus();
+        QTRY_VERIFY(target->hasActiveFocus());
+        const auto key = Qt::Key_Left;
+        const auto repeat = [&] {
+            QKeyEvent release(QEvent::KeyRelease, key, Qt::NoModifier, QString(), true, 1);
+            QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier, QString(), true, 1);
+            QCoreApplication::sendEvent(ui_->window, &release);
+            QCoreApplication::sendEvent(ui_->window, &press);
+        };
+        const auto before = ui_->endpoint.calls.size();
+        QTest::keyPress(ui_->window, key);
+        repeat();
+        QCOMPARE(ui_->endpoint.calls.size(), before + 2);
+        verifyCueCall(before, action.constData(), deck);
+        verifyCueCall(before + 1, action.constData(), deck);
+
+        // A replacement or reload can arrive without a focus change.
+        if (deck == 0) ui_->endpoint.setSourceId(deck, "replacement");
+        else ui_->endpoint.snapshotDeck(deck, {{"sourceGeneration", qulonglong(2)}});
+        QVERIFY(target->hasActiveFocus());
+        repeat();
+        QTest::keyRelease(ui_->window, key);
+        QCOMPARE(ui_->endpoint.calls.size(), before + 2);
+        QTest::keyClick(ui_->window, key);
+        QCOMPARE(ui_->endpoint.calls.size(), before + 3);
+        verifyCueCall(before + 2, action.constData(), deck);
+
+        // A real release or an intervening focus change also ends the hold.
+        repeat();
+        QCOMPARE(ui_->endpoint.calls.size(), before + 3);
+        QTest::keyPress(ui_->window, key);
+        const auto next = "deck" + QByteArray::number(deck) + (control.endsWith("Tempo") ? "Jog" : "Tempo");
+        auto* other = ui_->item(next.constData());
+        QVERIFY(other && other->isEnabled());
+        other->forceActiveFocus();
+        QTRY_VERIFY(other->hasActiveFocus());
+        repeat();
+        target->forceActiveFocus();
+        QTRY_VERIFY(target->hasActiveFocus());
+        repeat();
+        QTest::keyRelease(ui_->window, key);
+        QCOMPARE(ui_->endpoint.calls.size(), before + 4);
+    }
+
     void heldTempoDragStopsAtSourceChange_data()
     {
         QTest::addColumn<int>("deck");
