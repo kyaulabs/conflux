@@ -1297,6 +1297,55 @@ private slots:
             }
     }
 
+    void fastLocalTempoBesideSteady375Bpm()
+    {
+        // Same adjoining passages as the worker summary test. Both clocks
+        // use eight-tick gaps and there is no unmeasured break between them.
+        for (const double target : {400., 395., 415.}) {
+            std::vector<unsigned> ticks;
+            for (unsigned i = 0; i <= 96; ++i)
+                ticks.push_back(unsigned(std::nearbyint(.31 + i * 3000. / target)));
+            for (unsigned i = 0; i < 24; ++i) ticks.push_back(ticks.back() + 8);
+            for (const bool reverse : {false, true}) {
+                library::BpmEstimate estimate{};
+                for (std::size_t i = 0; i < ticks.size(); ++i) {
+                    const auto tick = reverse ? ticks.back() - ticks[ticks.size() - 1 - i] : ticks[i];
+                    estimate.beats.push_back({tick * 960, false});
+                }
+                estimate.analysisFrames = estimate.beats.back().frame + 48000;
+                const library::BpmTiming timing(estimate);
+                for (std::size_t i = 0; i + 1 < ticks.size(); ++i) {
+                    const auto first = estimate.beats[i].frame;
+                    const auto end = estimate.beats[i + 1].frame;
+                    const bool plateau = reverse ? i < 24 : i >= 96;
+                    const auto result = timing.at(first);
+                    const auto direct = library::localTempoAt(estimate, end - 1);
+                    QCOMPARE(bool(result), plateau || target <= 400.);
+                    QCOMPARE(bool(direct), bool(result));
+                    if (!result) continue;
+                    QCOMPARE(direct->bpm, result->bpm);
+                    QCOMPARE(result->firstFrame, first);
+                    QCOMPARE(result->endFrame, end);
+                    if (plateau) QCOMPARE(result->bpm, 375.);
+                    else QVERIFY(std::abs(result->bpm - target) <= 1.5);
+                }
+            }
+        }
+    }
+
+    void fastLocalTempoKeepsCompatibleEightTickFlanks()
+    {
+        // At 376.8 BPM a single seven-tick gap separates two runs of 13
+        // eight-tick gaps. They still support a common clock.
+        library::BpmEstimate estimate{};
+        estimate.analysisFrames = 240000;
+        for (unsigned i = 0; i <= 27; ++i)
+            estimate.beats.push_back({unsigned(std::nearbyint(i * 3000. / 376.8)) * 960U});
+        const auto result = library::localTempoAt(estimate, estimate.beats[13].frame);
+        QVERIFY(result);
+        QVERIFY(std::abs(result->bpm - 376.8) <= 1.5);
+    }
+
     void localTempoRejectsQuantizedClocksBelowTheSupportedRange()
     {
         for (const double target : {19.9, 19.95, 20., 20.1, 21.})

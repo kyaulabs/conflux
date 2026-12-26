@@ -763,21 +763,13 @@ double displacedBeatPeriod(const std::vector<BpmBeat>& beats, std::size_t interv
     return period;
 }
 
-std::optional<double> edgeQuantizedPeriod(const std::vector<BpmBeat>& beats, std::size_t interval,
-                                          std::uint32_t shortPeriod) noexcept
+constexpr std::size_t minimumEdgeIntervals = 12;
+
+std::optional<double> fitEdgePeriod(const std::vector<BpmBeat>& beats, std::size_t left, std::size_t right,
+                                    std::uint32_t shortPeriod) noexcept
 {
     constexpr std::uint32_t tick = 48000U / 50U;
-    constexpr std::size_t flank = 16, minimumIntervals = 12;
-    const auto compatible = [&](std::size_t index) {
-        const auto span = beats[index + 1].frame - beats[index].frame;
-        return !beats[index + 1].unmeasuredBefore && (span == shortPeriod || span == shortPeriod + tick);
-    };
-    if (!compatible(interval)) return {};
-    auto left = interval;
-    auto right = interval + 1;
-    while (left > 0 && interval - left < flank && compatible(left - 1)) --left;
-    while (right < beats.size() - 1 && right - interval <= flank && compatible(right)) ++right;
-    if (right - left < minimumIntervals) return {};
+    if (right - left < minimumEdgeIntervals) return {};
 
     bool sawShort = false, sawLong = false;
     for (auto index = left; index < right; ++index) {
@@ -801,6 +793,43 @@ std::optional<double> edgeQuantizedPeriod(const std::vector<BpmBeat>& beats, std
     const auto supportedLow = std::max(low, double(minimumTempoPeriod));
     const auto supportedHigh = std::min(high, double(maximumTempoPeriod));
     return supportedLow <= supportedHigh ? (supportedLow + supportedHigh) / 2. : (low + high) / 2.;
+}
+
+std::optional<double> edgeQuantizedPeriod(const std::vector<BpmBeat>& beats, std::size_t interval,
+                                          std::uint32_t shortPeriod) noexcept
+{
+    constexpr std::uint32_t tick = 48000U / 50U;
+    constexpr std::size_t flank = 16;
+    const auto compatible = [&](std::size_t index) {
+        const auto span = beats[index + 1].frame - beats[index].frame;
+        return !beats[index + 1].unmeasuredBefore && (span == shortPeriod || span == shortPeriod + tick);
+    };
+    if (!compatible(interval)) return {};
+    auto left = interval;
+    auto right = interval + 1;
+    while (left > 0 && interval - left < flank && compatible(left - 1)) --left;
+    while (right < beats.size() - 1 && right - interval <= flank && compatible(right)) ++right;
+
+    if (shortPeriod < minimumTempoPeriod) {
+        // Like the worker, split off a sustained 375 BPM plateau only if
+        // one rounded clock cannot explain both passages. Look far enough
+        // beyond the local window to recognize a plateau at its edge.
+        auto begin = left, end = right;
+        while (begin && left - begin < minimumEdgeIntervals && compatible(begin - 1)) --begin;
+        while (end < beats.size() - 1 && end - right < minimumEdgeIntervals && compatible(end)) ++end;
+        auto first = begin, last = end;
+        while (first < last && beats[first + 1].frame - beats[first].frame != shortPeriod) ++first;
+        while (first < last && beats[last].frame - beats[last - 1].frame != shortPeriod) --last;
+        if (first == last) return {};
+        if (first - begin < minimumEdgeIntervals) first = begin;
+        if (end - last < minimumEdgeIntervals) last = end;
+        if ((first > begin || last < end) && !fitEdgePeriod(beats, begin, end, shortPeriod)) {
+            if (interval < first || interval >= last) return {};
+            left = std::max(left, first);
+            right = std::min(right, last);
+        }
+    }
+    return fitEdgePeriod(beats, left, right, shortPeriod);
 }
 
 std::optional<BpmTempoInterval> findTimingInterval(const BpmEstimate& estimate, std::uint64_t frame) noexcept
