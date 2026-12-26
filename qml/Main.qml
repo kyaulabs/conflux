@@ -1233,11 +1233,22 @@ ApplicationWindow {
                                                 Layout.minimumWidth: 88
                                                 Layout.minimumHeight: 44
                                                 property int heldJumpKey: 0
+                                                property bool pressPending: false
                                                 property bool discardClick: false
+                                                readonly property string sourceGeneration: String(deckController.decks[index].sourceGeneration || "0")
+                                                onSourceGenerationChanged: if (pressPending) discardClick = true
                                                 // Native Space and pointer clicks arrive on release, even
                                                 // if the Return/Enter press that owned the jump has ended.
-                                                onPressed: discardClick = heldJumpKey !== 0
-                                                onCanceled: discardClick = false
+                                                // Qt clears pressed when the pointer leaves the button.
+                                                onPressed: {
+                                                    pressPending = true
+                                                    discardClick = heldJumpKey !== 0
+                                                }
+                                                onReleased: pressPending = false
+                                                onCanceled: {
+                                                    pressPending = false
+                                                    discardClick = false
+                                                }
                                                 onClicked: {
                                                     if (discardClick) {
                                                         discardClick = false
@@ -1248,7 +1259,7 @@ ApplicationWindow {
                                                     deckController.jumpToImportedCue(index, library.selectedId, cueRow.index)
                                                 }
                                                 function acceptsJump() {
-                                                    return enabled && !pressed && !discardClick && heldJumpKey === 0
+                                                    return enabled && !pressPending && !discardClick && heldJumpKey === 0
                                                 }
                                                 function accessiblePressAction() {
                                                     if (acceptsJump()) clicked()

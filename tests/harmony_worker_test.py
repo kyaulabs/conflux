@@ -200,7 +200,7 @@ class HarmonyWorkerTest(unittest.TestCase):
                 _, rows, _ = records(np.concatenate((intro, with_chord[:tail])))
                 self.assertEqual(rows[1]["status"], "Estimated")
 
-    def test_one_noise_burst_does_not_turn_a_sustained_note_into_a_key(self):
+    def test_noise_bursts_do_not_turn_a_sustained_note_into_a_key(self):
         time = np.arange(h.WINDOW) / h.RATE
         for midi, harmonics, exponent in ((60, range(1, 17), .5), (21, range(2, 7), .2)):
             frequency = 440 * 2 ** ((midi - 69) / 12)
@@ -210,11 +210,12 @@ class HarmonyWorkerTest(unittest.TestCase):
             burst = np.random.default_rng(728).normal(0, .55, length) * np.hanning(length)
             # The same source transient affects one FFT window at 1.88 s
             # and two overlapping windows at 2.20 s.
-            for seconds in (1.88, 2.20):
-                with self.subTest(midi=midi, disturbance="unpitched", seconds=seconds):
-                    start = round(seconds * h.RATE)
+            for times in ((1.88,), (2.20,), (1.18, 2.55)):
+                with self.subTest(midi=midi, disturbance="unpitched", times=times):
                     wave = tone.copy()
-                    wave[start:start + length] += burst
+                    for seconds in times:
+                        start = round(seconds * h.RATE)
+                        wave[start:start + length] += burst
                     _, rows, _ = records(np.column_stack((wave, -.7 * wave)).astype("<f4"))
                     result, = rows
                     self.assertEqual((result["status"], result["reason"]),
@@ -222,17 +223,21 @@ class HarmonyWorkerTest(unittest.TestCase):
                     self.assertEqual((result["first_frame"], result["end_frame"]), (0, h.WINDOW))
                     self.assertEqual(result["confidence"], "Unknown")
                     self.assertEqual(len(result["candidates"]), 2)
-            start = round(1.88 * h.RATE)
-            with self.subTest(midi=midi, disturbance="distinct pitches"):
-                wave = tone.copy()
-                chord_length = round(.28 * h.RATE)
-                clip = np.arange(chord_length) / h.RATE
-                chord = .105 * sum(np.sin(2 * np.pi * 440 * 2 ** ((note - 69) / 12) * clip)
-                                   for note in (52, 55, 64))
-                wave[start:start + chord_length] += chord * np.hanning(chord_length)
-                _, rows, _ = records(np.column_stack((wave, -.7 * wave)).astype("<f4"))
-                result, = rows
-                self.assertEqual((result["status"], result["reason"]), ("Estimated", "profile-match"))
+            chord_length = round(.28 * h.RATE)
+            clip = np.arange(chord_length) / h.RATE
+            chord = .105 * sum(np.sin(2 * np.pi * 440 * 2 ** ((note - 69) / 12) * clip)
+                               for note in (52, 55, 64)) * np.hanning(chord_length)
+            for chord_time, noise_time in ((1.88, None), (1.18, 2.55), (2.55, 1.18)):
+                with self.subTest(midi=midi, chord=chord_time, noise=noise_time):
+                    wave = tone.copy()
+                    start = round(chord_time * h.RATE)
+                    wave[start:start + chord_length] += chord
+                    if noise_time is not None:
+                        start = round(noise_time * h.RATE)
+                        wave[start:start + length] += burst
+                    _, rows, _ = records(np.column_stack((wave, -.7 * wave)).astype("<f4"))
+                    result, = rows
+                    self.assertEqual((result["status"], result["reason"]), ("Estimated", "profile-match"))
 
     def test_channel_sign_and_gain_do_not_cancel_tonal_evidence(self):
         pcm=cadence();_,baseline,_=records(pcm)
