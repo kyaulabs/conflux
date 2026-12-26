@@ -20,7 +20,7 @@ import sys
 RATE, CHANNELS, MAX_FRAMES = 48000, 2, 33554432
 WINDOW, FFT, HOP = 192000, 32768, 16384
 MAX_OUTPUT = 128*1024
-RECIPE = "local-chroma-krumhansl-v9"
+RECIPE = "local-chroma-krumhansl-v10"
 # C-relative semitone order. These are raw profile weights, not probabilities.
 MAJOR = (6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88)
 MINOR = (6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17)
@@ -97,15 +97,22 @@ def single_pitch_evidence(blocks, frequencies):
     if len(pitches) != 2 or None not in pitches:
         return False
 
-    unresolved = [(start, spectrum) for start, tonic, spectrum in blocks if tonic is None]
-    first, last = unresolved[0][0], unresolved[-1][0]
-    # A short transient can disturb several overlapping FFT windows. Require
-    # a shared source range and a clean, non-overlapping anchor on each side.
-    if last - first >= FFT or first - blocks[0][0] < FFT or blocks[-1][0] - last < FFT:
-        return False
+    # A transient can affect several overlapping windows. Each run must
+    # share a source range. Only a clean pitch observation starts a new run.
     anchor = blocks[0][1]
-    return all(periodic_pitch(spectrum, frequencies, anchor_pitch=anchor) == anchor
-               for _, spectrum in unresolved)
+    run_start = None
+    for start, tonic, spectrum in blocks:
+        if tonic is not None:
+            run_start = None
+            continue
+        if run_start is None:
+            run_start = start
+        # Require non-overlapping anchors on both sides of every disturbance.
+        if start - run_start >= FFT or start - blocks[0][0] < FFT or blocks[-1][0] - start < FFT:
+            return False
+        if periodic_pitch(spectrum, frequencies, anchor_pitch=anchor) != anchor:
+            return False
+    return True
 
 
 def harmonic_peaks(samples):
