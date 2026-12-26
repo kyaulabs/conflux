@@ -215,6 +215,33 @@ class FrequencyLayoutTest(unittest.TestCase):
         np.testing.assert_array_equal(result[0].data, data[0].swapaxes(0, 1))
         np.testing.assert_array_equal(result[1].data, data[0].transpose(1, 2, 0).reshape(bins, channels, frames))
 
+    def test_pointwise_mix_preserves_batches_and_leaves_temporal_filters_alone(self):
+        try:
+            import numpy as np
+            import openvino as ov
+        except ImportError:
+            self.skipTest("Optional OpenVINO runtime is not installed")
+
+        ops = ov.opset13
+        for channels in (6, 12, 24, 48):
+            with self.subTest(channels=channels):
+                data = np.arange(2 * channels * 7, dtype=np.float32).reshape(2, channels, 7) % 13
+                weights = np.arange(16 * channels * channels, dtype=np.float32).reshape(-1, channels, 1) % 11 - 5
+                source = ops.parameter(list(data.shape), np.float32)
+                kernel = ops.constant(weights)
+                point = ops.convolution(source, kernel, [1], [0], [0], [1])
+                stride = ops.convolution(source, kernel, [2], [0], [0], [1])
+                padded = ops.convolution(source, kernel, [1], [1], [0], [1])
+                graph = ov.Model([point, stride, padded], [source])
+                MODULE["expand_pointwise_channels"](graph, ops)
+                result, *untouched = [port.input_value(0).get_node() for port in graph.get_results()]
+                self.assertEqual(result.get_type_name(), "MatMul")
+                self.assertEqual([node.get_type_name() for node in untouched], ["Convolution", "Convolution"])
+                expected = weights[:, :, 0] @ data
+                output = ov.Tensor(ov.Type.f32, list(expected.shape))
+                self.assertTrue(ov.Model([result], [source]).evaluate([output], [ov.Tensor(data)]))
+                np.testing.assert_array_equal(output.data, expected)
+
 
 class TransformTest(unittest.TestCase):
     def setUp(self):
